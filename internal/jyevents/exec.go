@@ -1,0 +1,160 @@
+package jyevents
+
+import (
+	"fmt"
+	"strconv"
+)
+
+// State 是执行事件时需要的玩家状态。
+// 对应原版数据库的 biaoji（标记）与 item（物品）两张表。
+type State struct {
+	Marks  map[int]int // 标记 id -> 值
+	Marks2 map[int]int // 标记2 空间
+	Items  map[int]int // 物品 id -> 数量
+	Attrs  map[string]int
+	Skills map[int]int // 武学 id -> 等级
+}
+
+// NewState 建一个空状态。
+func NewState() *State {
+	return &State{
+		Marks:  map[int]int{},
+		Marks2: map[int]int{},
+		Items:  map[int]int{},
+		Attrs:  map[string]int{},
+		Skills: map[int]int{},
+	}
+}
+
+// ErrGuard 表示 验证: 指令未通过，事件中止。
+var ErrGuard = fmt.Errorf("条件不满足")
+
+// Result 记录一次执行的过程与结果。
+type Result struct {
+	Applied []string // 已执行的指令
+	Guard   string   // 未通过的验证（若有）
+	Unknown []string // 不认识的指令
+}
+
+// Cond 判断一条 验证: 指令是否通过。
+//
+// 实测形态：验证:标记:51392 / 验证:时间:5200 / 验证:实战:200000000
+func (s *State) Cond(a Action) (bool, string) {
+	desc := "验证:" + joinArgs(a.Args)
+	if len(a.Args) < 2 {
+		return false, desc
+	}
+	name := a.Args[0]
+	want, err := strconv.Atoi(a.Args[1])
+	if err != nil {
+		return false, desc
+	}
+	switch name {
+	case "标记":
+		return s.Marks[want] != 0, desc
+	case "标记2":
+		return s.Marks2[want] != 0, desc
+	case "物品":
+		return s.Items[want] > 0, desc
+	default:
+		return s.Attrs[name] >= want, desc
+	}
+}
+
+func joinArgs(a []string) string {
+	out := ""
+	for i, x := range a {
+		if i > 0 {
+			out += ":"
+		}
+		out += x
+	}
+	return out
+}
+
+func atoi(s string) int {
+	v, _ := strconv.Atoi(s)
+	return v
+}
+
+// Run 按顺序执行事件脚本。遇到未通过的 验证: 立即中止并返回 ErrGuard。
+func (s *State) Run(e *Event) (*Result, error) {
+	r := &Result{}
+	if e == nil {
+		return r, fmt.Errorf("事件为空")
+	}
+	for _, a := range e.Actions {
+		switch a.Kind {
+		case "验证":
+			ok, desc := s.Cond(a)
+			if !ok {
+				r.Guard = desc
+				return r, ErrGuard
+			}
+			r.Applied = append(r.Applied, "验证通过:"+desc)
+
+		case "标记":
+			if len(a.Args) >= 2 {
+				s.Marks[atoi(a.Args[0])] = atoi(a.Args[1])
+				r.Applied = append(r.Applied, "标记 "+a.Args[0]+"="+a.Args[1])
+			}
+
+		case "标记2":
+			if len(a.Args) >= 2 {
+				s.Marks2[atoi(a.Args[0])] = atoi(a.Args[1])
+				r.Applied = append(r.Applied, "标记2 "+a.Args[0]+"="+a.Args[1])
+			}
+
+		case "物品", "物品2":
+			if len(a.Args) >= 2 {
+				id, n := atoi(a.Args[0]), atoi(a.Args[1])
+				s.Items[id] += n
+				if s.Items[id] <= 0 {
+					delete(s.Items, id)
+				}
+				r.Applied = append(r.Applied, "物品 "+a.Args[0]+" "+signed(n))
+			}
+
+		case "武功":
+			if len(a.Args) >= 2 {
+				id, lv := atoi(a.Args[0]), atoi(a.Args[1])
+				if lv <= 0 {
+					delete(s.Skills, id)
+				} else {
+					s.Skills[id] = lv
+				}
+				r.Applied = append(r.Applied, "武功 "+a.Args[0]+" 等级 "+a.Args[1])
+			}
+
+		case "武功熟练度":
+			if len(a.Args) >= 2 {
+				key := "熟练度:" + a.Args[0]
+				s.Attrs[key] += atoi(a.Args[1])
+				r.Applied = append(r.Applied, key+" "+a.Args[1])
+			}
+
+		case "属", "基本", "名声", "历练", "金钱", "饱食", "熟练", "技能", "属性":
+			if len(a.Args) >= 2 {
+				// 属:名声:20  → 属性名在 Args[0]，增量在 Args[1]
+				name, n := a.Args[0], atoi(a.Args[1])
+				s.Attrs[name] += n
+				r.Applied = append(r.Applied, name+" "+signed(n))
+			}
+
+		case "反向":
+			// 语义未确认，先记录不执行
+			r.Unknown = append(r.Unknown, "反向:"+joinArgs(a.Args))
+
+		default:
+			r.Unknown = append(r.Unknown, a.Kind+":"+joinArgs(a.Args))
+		}
+	}
+	return r, nil
+}
+
+func signed(n int) string {
+	if n >= 0 {
+		return "+" + strconv.Itoa(n)
+	}
+	return strconv.Itoa(n)
+}
