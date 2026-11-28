@@ -142,8 +142,21 @@ func (s *State) Run(e *Event) (*Result, error) {
 			}
 
 		case "反向":
-			// 语义未确认，先记录不执行
-			r.Unknown = append(r.Unknown, "反向:"+joinArgs(a.Args))
+			// 反编译 sf_6b_FUN_0063be2f.c:3022：命中 DAT_00cb2ee8（GBK "反向"）后，
+			// 写 DAT_00dd8518[门派ID-1].field_1000 = 1，即置门派反向标记位。
+			// 事件表里 22 条全部是 `反向:0:0`，参数恒为 0:0；全表无 `验证:反向`，
+			// 该标记不参与事件守卫，服务端用 Attrs["反向"] 承载并可持久化。
+			s.Attrs["反向"] = 1
+			r.Applied = append(r.Applied, "反向 标记置位")
+
+		case "输":
+			// 唯一一条 3304/116：`输:金钱:-500`，参数形态与属性类一致，
+			// 语义是「输掉」= 属性增量（负数为扣除）。
+			if len(a.Args) >= 2 {
+				name, n := a.Args[0], atoi(a.Args[1])
+				s.Attrs[name] += n
+				r.Applied = append(r.Applied, name+" 输 "+signed(n))
+			}
 
 		default:
 			r.Unknown = append(r.Unknown, a.Kind+":"+joinArgs(a.Args))

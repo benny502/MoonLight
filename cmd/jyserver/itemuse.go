@@ -1,0 +1,202 @@
+package main
+
+// 吃药 / 吃东西：C→S 的使用物品请求。
+//
+// 私服抓包与文档里都没留下这条请求的样本，所以这里做「宽容解析」：
+// 依次尝试 偏移 0/1/2 × 宽度 4/2，取第一个能在 药品.csv 里查到的 id。
+// 药品 id 都是 5 位数（u16 范围），所以 u16/u32 两种写法都能命中。
+//
+// 只要命中就按 药品.csv 的 44 列执行：
+//
+//	精/气/神/内 的当前与上限、饱食、饮水 → vitals（0x7B 下发）
+//	学点/实战/名声/杀气 → evState.Attrs（0x7B 下发）
+//	毒/内伤/流血等状态位 → 暂不实现（没有对应的状态机，宁可不动）
+//
+// 注意：客户端物品栏本身没有可靠下发（0x1E 物品区未定案），
+// 所以「背包里有没有」默认不校验（config: item_use_check=0），
+// 免得测试时因为服务端账本对不上而吃不了药。
+
+import (
+	"encoding/binary"
+	"fmt"
+	"strings"
+
+	"jyserver/internal/jydata"
+	"jyserver/internal/jyevents"
+	"jyserver/internal/jyproto"
+)
+
+// findMedicine 在请求载荷里找出一个药品。
+// 返回 药品、id、数量（数量找不到时返回 1）。
+func findMedicine(args []byte) (*jydata.Medicine, int, int) {
+	if setup.tables == nil {
+		return nil, 0, 0
+	}
+	for _, off := range []int{0, 1, 2, 3} {
+		if off+2 > len(args) {
+			continue
+		}
+		// 先按 u32（有些客户端把 itemID 放在 u32 槽里）
+		if off+4 <= len(args) {
+			if id := int(binary.LittleEndian.Uint32(args[off:])); id > 0 && id <= 0xFFFF {
+				if m := setup.tables.Medicine[uint32(id)]; m != nil {
+					return m, id, countAfter(args, off+4)
+				}
+			}
+		}
+		if id := int(binary.LittleEndian.Uint16(args[off:])); id > 0 {
+			if m := setup.tables.Medicine[uint32(id)]; m != nil {
+				return m, id, countAfter(args, off+2)
+			}
+		}
+	}
+	return nil, 0, 0
+}
+
+// countAfter 取「物品 id 之后」的数量字段（u16 或 u32），不像就返回 1。
+func countAfter(args []byte, off int) int {
+	if off+2 <= len(args) {
+		if n := int(binary.LittleEndian.Uint16(args[off:])); n > 0 && n <= 99 {
+			return n
+		}
+	}
+	return 1
+}
+
+// handleUseItem 处理「使用物品」。主命令字是 C→S 0x0B（文档 49 抓包定案，需回声帧），
+// 另外 0x0C / 0x0E 也挂着同一个处理器作兜底，
+// 哪个是真的，看日志里哪条先出现即可（另外两条不会命中药品表，只是记一行日志）。
+func handleUseItem(c *Conn, args []byte) {
+	// 只收短包：使用物品的载荷就是「物品 id + 数量」这种量级。
+	// 长包多半是别的命令借用了同号，别乱吃药。
+	if len(args) == 0 || len(args) > 16 {
+		c.log.Printf("[#%d] 0x0B/0x0C/0x0E 长包（%d 字节），不当使用物品处理", c.id, len(args))
+		return
+	}
+	med, id, count := findMedicine(args)
+	if med == nil {
+		c.log.Printf("[#%d] 使用物品请求（未匹配到药品）：%s", c.id, jyproto.Hex(args))
+		return
+	}
+	if count <= 0 {
+		count = 1
+	}
+	if count > 99 {
+		count = 99
+	}
+
+	if cfg.ItemUseCheck {
+		c.mu.Lock()
+		have := 0
+		if c.evState != nil {
+			have = c.evState.Items[id]
+		}
+		c.mu.Unlock()
+		if have < count {
+			c.log.Printf("[#%d] 使用 %s：背包只有 %d 个，拒绝", c.id, med.Name, have)
+			c.sendSysMsg("你身上没有" + med.Name + "。")
+			return
+		}
+		c.mu.Lock()
+		c.evState.Items[id] -= count
+		if c.evState.Items[id] <= 0 {
+			delete(c.evState.Items, id)
+		}
+		c.mu.Unlock()
+	}
+
+	d := vitalsDelta{
+		Jing: int(med.Jing) * count, JingMax: int(med.MaxJing) * count,
+		Qi: int(med.Qi) * count, QiMax: int(med.MaxQi) * count,
+		Shen: int(med.Shen) * count, ShenMax: int(med.MaxShen) * count,
+		Nei: int(med.Nei) * count, NeiMax: int(med.MaxNei) * count,
+		Food: int(med.Food) * count, Water: int(med.Water) * count,
+	}
+	v, vChanged := c.addVitals(d)
+
+	// 学点/实战/名声/杀气 走原有的属性刷新通道
+	extra := map[string]int{}
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	if med.Study != 0 {
+		c.evState.Attrs["学点"] += int(med.Study) * count
+		extra["学点"] = c.evState.Attrs["学点"]
+	}
+	if med.Combat != 0 {
+		c.evState.Attrs["实战经验"] += int(med.Combat) * count
+		extra["实战经验"] = c.evState.Attrs["实战经验"]
+	}
+	if med.Fame != 0 {
+		c.evState.Attrs["名声"] += int(med.Fame) * count
+		extra["名声"] = c.evState.Attrs["名声"]
+	}
+	if med.Killing != 0 {
+		c.evState.Attrs["杀气"] += int(med.Killing) * count
+		extra["杀气"] = c.evState.Attrs["杀气"]
+	}
+	c.mu.Unlock()
+
+	if vChanged {
+		if err := c.sendVitals(v); err != nil {
+			c.log.Printf("[#%d] 吃药后下发 0x7B 失败: %v", c.id, err)
+		}
+	}
+	if len(extra) > 0 {
+		if err := c.sendAttrRefresh(extra); err != nil {
+			c.log.Printf("[#%d] 吃药后属性刷新失败: %v", c.id, err)
+		}
+	}
+
+	text := describeMedicine(med, count)
+
+	// 回 0x0B 确认帧。真服抓包（2026-11-28 21:48）：
+	//
+	//	C→S 0x0B 8C 6D 00 00 C8 01 03 00 00 00 0E   （大还丹 id=28044 在前 4 字节）
+	//	S→C 0x0B 8C 6D 00 00 C8 01                  （原样回前 6 字节）
+	//
+	// 后面的 456(0x01C8) 语义未定，所以不自己编，直接把客户端报的 6 字节抄回去。
+	if len(args) >= 6 {
+		if err := c.send(cmdUseItem0B, args[:6]); err != nil {
+			c.log.Printf("[#%d] 吃药回 0x0B 确认失败: %v", c.id, err)
+		}
+	}
+
+	c.sendSysMsg(fmt.Sprintf("你服下 %s%s。", med.Name, text))
+	c.log.Printf("[#%d] 使用物品 %d（%s）×%d%s → %s",
+		c.id, id, med.Name, count, text, describeVitals(v))
+}
+
+// describeMedicine 把药品效果压成一句短文本（只列非零项）。
+func describeMedicine(m *jydata.Medicine, count int) string {
+	var parts []string
+	add := func(label string, v int32) {
+		if v == 0 {
+			return
+		}
+		if count > 1 {
+			parts = append(parts, fmt.Sprintf("%s%+d", label, v*int32(count)))
+			return
+		}
+		parts = append(parts, fmt.Sprintf("%s%+d", label, v))
+	}
+	add("精", m.Jing)
+	add("精上限", m.MaxJing)
+	add("气", m.Qi)
+	add("气上限", m.MaxQi)
+	add("神", m.Shen)
+	add("神上限", m.MaxShen)
+	add("内力", m.Nei)
+	add("内力上限", m.MaxNei)
+	add("饱食", m.Food)
+	add("饮水", m.Water)
+	add("学点", m.Study)
+	add("实战", m.Combat)
+	add("名声", m.Fame)
+	add("杀气", m.Killing)
+	if len(parts) == 0 {
+		return ""
+	}
+	return "（" + strings.Join(parts, "、") + "）"
+}

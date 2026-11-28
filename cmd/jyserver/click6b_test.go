@@ -1,6 +1,8 @@
 package main
 
-import "testing"
+import (
+	"testing"
+)
 
 // 0x6B 的 NPC 编号在 @8，用它查表（实测三例）
 func TestClickNpcIDParsing(t *testing.T) {
@@ -14,7 +16,10 @@ func TestClickNpcIDParsing(t *testing.T) {
 		{"83 00 00 00 08 0B 31 00 08 00 00 00 36 01 00 00 00 00 00 00 00", 131, 8},
 	}
 	for _, c := range cases {
-		b := parseHexArgs2(c.hex)
+		b, err := parseHex(c.hex)
+		if err != nil {
+			t.Fatalf("%s 解析失败: %v", c.hex, err)
+		}
 		ent := uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
 		npc := uint32(b[8]) | uint32(b[9])<<8 | uint32(b[10])<<16 | uint32(b[11])<<24
 		if ent != c.ent || npc != c.npcID {
@@ -45,12 +50,4 @@ func TestMasterAtEvent(t *testing.T) {
 	if m := masterAtEvent(2825, 5); m == nil || m.Name != "别人" {
 		t.Fatalf("地图要参与匹配，实际 %+v", m)
 	}
-}
-
-func parseHexArgs2(s string) []byte {
-	b, err := parseHexArgs(s)
-	if err != nil {
-		panic(err)
-	}
-	return b
 }

@@ -1,0 +1,274 @@
+package main
+
+// 掉落与拾取：地面物品表、掉落生成、手动拾取、VIP 自动拾取。
+//
+// 链路（逆向分析-44，双向实测）：
+//
+//	S→C 0xE4 <x><y><itemID:u16>   物品出现在地面
+//	S→C 0x77 <itemID:u32><耐久><数量>  入包
+//	S→C 0xE8 <jyid:u32><x><y>     地面物品消失
+//	C→S 0xE4 <x><y>               手动拾取请求（只带坐标，一格一件）
+//
+// 自动拾取是私服自实现：掉落瞬间直接补发 0x77 + 0xE8（+ 可选 0x1A 固定串），
+// 客户端全程零参与。开关命令 C→S 0xC7 实测载荷固定 04 40 63 78 67 88。
+
+import (
+	"math/rand"
+
+	"jyserver/internal/jyproto"
+)
+
+// 掉落/拾取相关命令字。
+const (
+	cmdDropShowE4  = 0xE4 // S→C 地面出现；C→S 手动拾取（同号双向）
+	cmdItemIn77    = 0x77 // S→C 入包
+	cmdDropGoneE8  = 0xE8 // S→C 地面消失
+	cmdSysText1A   = 0x1A // S→C 系统栏文本（前缀 0x64）
+	cmdVipToggleC7 = 0xC7 // C→S 自动拾取开关（私服扩展）
+)
+
+// sysTextPrefix 是 0x1A 载荷的固定前缀 'd'（实测 `64 56 49 50 …`）。
+const sysTextPrefix = 0x64
+
+// groundKey 把 (x,y) 压成一个 key。坐标各 8 位，一格只放一件。
+func groundKey(x, y byte) uint16 { return uint16(x)<<8 | uint16(y) }
+
+// dropForKills 为每个被击杀目标生成掉落。
+//
+// 目标只带 eid，mob_id 由 mobForEID 解析（当前实现见该函数注释）。
+// 每件物品独立判定掉宝率；落点围绕玩家 ±3 格。
+func (c *Conn) dropForKills(eids []uint32) {
+	if setup.tables == nil {
+		return
+	}
+	for _, eid := range eids {
+		mobID := c.mobForEID(eid)
+		d := setup.tables.Drops[mobID]
+		if d == nil {
+			c.log.Printf("[#%d] 掉落：eid=0x%08x 未找到 mob=%d 的掉落表，跳过", c.id, eid, mobID)
+			continue
+		}
+		for _, item := range d.Slots {
+			if item == 0 {
+				continue
+			}
+			if !dropRoll(d.Rate) {
+				continue
+			}
+			x, y := c.dropPos()
+			x, y = c.groundPut(x, y, uint16(item))
+			c.sendDropShow(x, y, uint16(item))
+			if c.autoPickupOn() && cfg.pickupAllowed(item) {
+				c.pickUp(uint16(item), x, y, true)
+			}
+		}
+	}
+}
+
+// mobForEID 把战斗实体 id 解析成 mob_id。
+//
+// 现状：客户端从不告诉服务端 mob_id（0xDA 只给 eid + 6 字节坐标/种类附加），
+// 真实私服靠「自己 spawn 怪时记下 eid→mob」来反查；本服务端尚未实现刷怪，
+// 所以暂时统一回落到配置项 default_mob。接入刷怪后只需替换本函数。
+func (c *Conn) mobForEID(eid uint32) uint32 {
+	return cfg.DefaultMobID
+}
+
+// dropRoll 判定一次掉宝率。Rate 是百分比（老虎=100 必掉）。
+func dropRoll(rate uint32) bool {
+	if rate == 0 {
+		return false
+	}
+	if rate >= 100 {
+		return true
+	}
+	return rand.Intn(100) < int(rate)
+}
+
+// dropPos 返回一个围绕玩家的落点（±3 格，夹在 0..255）。
+func (c *Conn) dropPos() (byte, byte) {
+	c.mu.Lock()
+	px, py := int(c.lastX), int(c.lastY)
+	c.mu.Unlock()
+	return clampByte(px + rand.Intn(7) - 3), clampByte(py + rand.Intn(7) - 3)
+}
+
+// clampByte 把坐标夹到 0..255。
+func clampByte(v int) byte {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return byte(v)
+}
+
+// groundPut 把物品放到地面表。目标格被占则就近找空格，找不到就覆盖。
+func (c *Conn) groundPut(x, y byte, itemID uint16) (byte, byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ground == nil {
+		c.ground = map[uint16]uint16{}
+	}
+	if _, busy := c.ground[groundKey(x, y)]; !busy {
+		c.ground[groundKey(x, y)] = itemID
+		return x, y
+	}
+	for dy := -2; dy <= 2; dy++ {
+		for dx := -2; dx <= 2; dx++ {
+			nx, ny := int(x)+dx, int(y)+dy
+			if nx < 0 || nx > 255 || ny < 0 || ny > 255 {
+				continue
+			}
+			if _, busy := c.ground[groundKey(byte(nx), byte(ny))]; !busy {
+				c.ground[groundKey(byte(nx), byte(ny))] = itemID
+				return byte(nx), byte(ny)
+			}
+		}
+	}
+	c.ground[groundKey(x, y)] = itemID
+	return x, y
+}
+
+// groundGet 取某格的地面物品。
+func (c *Conn) groundGet(x, y byte) (uint16, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	itemID, ok := c.ground[groundKey(x, y)]
+	return itemID, ok
+}
+
+// sendDropShow 发 S→C 0xE4：物品出现在地面（x, y, itemID:u16）。
+func (c *Conn) sendDropShow(x, y byte, itemID uint16) {
+	if err := c.send(cmdDropShowE4, buildDropShow(x, y, itemID)); err != nil {
+		c.log.Printf("[#%d] 发 0xE4 失败: %v", c.id, err)
+	}
+}
+
+// buildDropShow 构造 4 字节地面出现包：<x><y><itemID:u16>。
+func buildDropShow(x, y byte, itemID uint16) []byte {
+	return []byte{x, y, byte(itemID), byte(itemID >> 8)}
+}
+
+// buildItemIn 构造 6 字节入包包：<itemID:u32><耐久><数量>。
+//
+// 真值：生虎肉 `e7 ac 00 00 28 01`（耐久40 数量1）、羊毛 `18 ad 00 00 c8 01`（200）。
+func buildItemIn(itemID uint16, durability, count byte) []byte {
+	return []byte{byte(itemID), byte(itemID >> 8), 0, 0, durability, count}
+}
+
+// buildDropGone 构造 6 字节地面消失包：<jyid:u32><x><y>。
+func buildDropGone(jyid uint32, x, y byte) []byte {
+	return []byte{
+		byte(jyid), byte(jyid >> 8), byte(jyid >> 16), byte(jyid >> 24),
+		x, y,
+	}
+}
+
+// pickUp 执行一次拾取（手动与自动共用）。
+//
+// 顺序照抓包：0x77 入包 → 0xE8 地面消失（同一包连发）→ 自动时才发 0x1A。
+// 手动拾取**不发**任何文本：实测服务端在当事人连接上不下发“得到了”广播，
+// 客户端自己会弹提示（文档 44 §6.4）。
+func (c *Conn) pickUp(itemID uint16, x, y byte, auto bool) {
+	c.mu.Lock()
+	if c.ground == nil {
+		c.ground = map[uint16]uint16{}
+	}
+	delete(c.ground, groundKey(x, y))
+	jyid := c.account
+	c.mu.Unlock()
+
+	dura := itemDurability(itemID)
+	if err := c.send(cmdItemIn77, buildItemIn(itemID, dura, 1)); err != nil {
+		c.log.Printf("[#%d] 发 0x77 失败: %v", c.id, err)
+	}
+	if err := c.send(cmdDropGoneE8, buildDropGone(jyid, x, y)); err != nil {
+		c.log.Printf("[#%d] 发 0xE8 失败: %v", c.id, err)
+	}
+	if auto && !cfg.PickupSilent {
+		c.sendSysText("VIP自動撿寶﹗")
+	}
+	if auto {
+		c.log.Printf("[#%d] 拾取（自动）：item=%d (%d,%d) 耐久=%d", c.id, itemID, x, y, dura)
+	} else {
+		c.log.Printf("[#%d] 拾取（手动）：item=%d (%d,%d) 耐久=%d", c.id, itemID, x, y, dura)
+	}
+}
+
+// itemDurability 取物品耐久（0x77 的第 5 字节）。
+//
+// 实测生虎肉 40、虎皮/羊毛 200，与物品表一致；表里查不到时退化成 1，
+// 不填 0（0 会让客户端显示为已损坏）。
+func itemDurability(itemID uint16) byte {
+	id := uint32(itemID)
+	if setup.tables != nil {
+		if e := setup.tables.Equipment[id]; e != nil && e.Durability > 0 {
+			return clampByte(int(e.Durability))
+		}
+		if m := setup.tables.Medicine[id]; m != nil && m.Durability > 0 {
+			return clampByte(int(m.Durability))
+		}
+	}
+	return 1
+}
+
+// sendSysText 发 S→C 0x1A：系统栏文本（前缀 0x64 + Big5）。
+func (c *Conn) sendSysText(s string) {
+	b, err := jyproto.ToBig5(s)
+	if err != nil {
+		c.log.Printf("[#%d] 0x1A 文本转 Big5 失败：%v", c.id, err)
+		return
+	}
+	p := make([]byte, 0, len(b)+1)
+	p = append(p, sysTextPrefix)
+	p = append(p, b...)
+	if err := c.send(cmdSysText1A, p); err != nil {
+		c.log.Printf("[#%d] 发 0x1A 失败: %v", c.id, err)
+	}
+}
+
+// handlePickupE4 处理 C→S 0xE4：手动拾取请求。
+//
+// 载荷只有 2 字节坐标，没有 itemID —— 服务端按格子查地面表，
+// 所以长度不是 2 的一律忽略（S→C 同号但方向不同，不会走到这里）。
+func handlePickupE4(c *Conn, args []byte) {
+	if len(args) != 2 {
+		c.log.Printf("[#%d] 0xE4 上行长度 %d 非拾取请求，忽略", c.id, len(args))
+		return
+	}
+	x, y := args[0], args[1]
+	itemID, ok := c.groundGet(x, y)
+	if !ok {
+		c.log.Printf("[#%d] 拾取 (%d,%d)：该格没有物品", c.id, x, y)
+		return
+	}
+	c.pickUp(itemID, x, y, false)
+}
+
+// handleVipToggleC7 处理 C→S 0xC7：自动拾取开关。
+//
+// 实测客户端只会发「暂停」，载荷固定 `04 40 63 78 67 88`，服务端回
+// `0x1A 暫停VIP功能﹗`。这里做成**切换**，玩家再按一次就能开回来
+// （不改客户端的前提下，这是唯一能重新打开的入口）。
+func handleVipToggleC7(c *Conn, args []byte) {
+	c.mu.Lock()
+	c.vipAuto = !c.vipAuto
+	on := c.vipAuto
+	c.mu.Unlock()
+	if on {
+		c.log.Printf("[#%d] 自动拾取：开启", c.id)
+		c.sendSysText("開啟VIP功能﹗")
+		return
+	}
+	c.log.Printf("[#%d] 自动拾取：暂停", c.id)
+	c.sendSysText("暫停VIP功能﹗")
+}
+
+// autoPickupOn 报告自动拾取是否开启。
+func (c *Conn) autoPickupOn() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.vipAuto
+}

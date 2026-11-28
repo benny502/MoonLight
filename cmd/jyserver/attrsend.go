@@ -1,0 +1,350 @@
+package main
+
+// S3 · 属性/物品变更下发；S4 依 C1 战斗抓包校正 0x7B 语义。
+//
+// 真值依据：
+//   - 0x7B 是**属性绝对值批量刷新**（C1 抓包 39 条，六项 attr id 与 DB 逐字节相等），
+//     每条 6 字节 <u8 attrID><u8 01><u32 值>，可连排多条。旧解读「医疗 funcCode 316 /
+//     flag 1499」是把 `3c 01` 误读成 u16 的产物，已废弃。
+//   - 0x1E 角色数据仍是客户端面板的权威来源；金钱槽在 len-778（end-relative，
+//     已由 1413/1428 两个真实样本钉死）。可变长物品区会把后续字段整体推后，
+//     因此绝不写绝对偏移。
+//   - 物品槽位（0x1E 里的 5 字节记录数组）布局未定案（文档 13），
+//     不强行改写；物品变更写进 evState.Items，用 0x14 系统讯息反馈。
+//
+// 白名单仍全空：这些函数只有被 handler 显式调用才会产生副作用。
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+
+	"jyserver/internal/jydata"
+	"jyserver/internal/jyevents"
+	"jyserver/internal/jyproto"
+)
+
+// attrFromEnd 是 0x1E 载荷里各属性距包尾的字节数（end-relative）。
+//
+// 来源：chardata.go 旧布局偏移 + 0x155 平移，与 chardata_patch.go 的注释一致：
+//
+//	offKillAura 0x119→0x26E, offStudyPts 0xF3→0x248, offMoney 0x126→0x27B
+//	offFame 0x12A→0x27F, offExp 0x16B→0x2C0
+//
+// 由 1413 模板换算成距末尾：1413-0x27B=778（金钱，已实测）。
+// 其余按同一平移量推导：名声 774 / 历练 709 / 杀气 791 / 学点 829。
+// 3 字节字段（名声/历练/杀气）按旧布局注释是 3 字节小端有符号值。
+type attrSlot struct {
+	FromEnd int
+	Width   int // 2=u16, 3=u24, 4=u32
+	Signed  bool
+}
+
+var attrSlots = map[string]attrSlot{
+	"金钱":    {778, 4, false},
+	"钱":     {778, 4, false},
+	"money": {778, 4, false},
+	"名声":    {774, 3, true},
+	"名聲":    {774, 3, true},
+	"fame":  {774, 3, true},
+	"历练":    {709, 3, true},
+	"歷練":    {709, 3, true},
+	"exp":   {709, 3, true},
+	"杀气":    {791, 3, true},
+	"殺氣":    {791, 3, true},
+	"kill":  {791, 3, true},
+	"学习点数":  {829, 2, false},
+	"學點":    {829, 2, false},
+	"study": {829, 2, false},
+}
+
+// patchCharAttrs 在 0x1E 载荷上按 end-relative 偏移写属性，返回新切片。
+// 只写 attrs 里出现且已定义槽位的属性；未知属性名返回错误（防止静默漏改）。
+func patchCharAttrs(raw []byte, attrs map[string]int) ([]byte, error) {
+	if len(raw) < jyproto.MinCharDataNew {
+		return nil, fmt.Errorf("0x1E 载荷 %d 字节，新布局至少 %d", len(raw), jyproto.MinCharDataNew)
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	for name, val := range attrs {
+		slot, ok := attrSlots[name]
+		if !ok {
+			return nil, fmt.Errorf("属性 %q 没有 0x1E 槽位定义", name)
+		}
+		off := len(out) - slot.FromEnd
+		if off < 0 || off+slot.Width > len(out) {
+			return nil, fmt.Errorf("属性 %q 槽位越界（载荷 %d 字节）", name, len(out))
+		}
+		writeAttrLE(out[off:], val, slot.Width)
+	}
+	return out, nil
+}
+
+// writeAttrLE 写小端整数（1/2/3/4 字节），负数按补码截断。
+func writeAttrLE(b []byte, v int, width int) {
+	u := uint64(int64(v))
+	for i := 0; i < width && i < len(b); i++ {
+		b[i] = byte(u >> (8 * i))
+	}
+}
+
+// readAttrLE 读小端整数（用于 golden 自检与测试）。
+func readAttrLE(b []byte, width int, signed bool) int {
+	var u uint64
+	for i := 0; i < width && i < len(b); i++ {
+		u |= uint64(b[i]) << (8 * i)
+	}
+	if signed && width < 8 {
+		bits := uint(8 * width)
+		if u&(1<<(bits-1)) != 0 {
+			u |= ^uint64(0) << bits // 符号位扩展到 64 位
+		}
+		return int(int64(u))
+	}
+	if u > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int(u)
+}
+
+// 0x7B 的 attr id 真值（C1 战斗抓包，六项与数据库逐字节吻合）。
+//
+// 每条 6 字节定长：<u8 attrID><u8 0x01><u32 绝对值小端>，可连排任意条。
+// 客户端 handler FUN_00665518 每条 Copy(idx=2,cnt=5)+Delete(1,6)，即 6 字节一条。
+//
+// 与 DB 的对应（基线 10:41:35 的 0x7B 与 renwu 行逐字段相等）：
+//
+//	0x18 → dangqianxue 当前气血 57967
+//	0x1B → dangqiannei 当前内力 426
+//	0x28 → study_count 学点     45000
+//	0x2B → combat_exp  实战经验 106689600
+//	0x37 → kill_val    杀气     92700
+//	0x3C → jy_money    金钱     299
+const (
+	AttrIDHP     byte = 0x18 // 气（气血）：0x1E 模板 108/108，面板「气」
+	AttrIDStudy  byte = 0x28 // study_count
+	AttrIDCombat byte = 0x2B // combat_exp
+	AttrIDKill   byte = 0x37 // kill_val
+	AttrIDMoney  byte = 0x3C // jy_money
+)
+
+// attrFlagSet 是每条记录第 2 字节的固定值（抓包 39 条 0x7B 全为 0x01）。
+const attrFlagSet = 0x01
+
+// AttrEntry 是一条属性绝对值。
+type AttrEntry struct {
+	ID    byte
+	Value int64
+}
+
+// attrIDByName 把事件引擎的属性名映射到 0x7B 的 attr id。
+// 只收已验证过 DB 对应的六项；未列出的属性不发 0x7B（宁可少发，不发错）。
+var attrIDByName = map[string]byte{
+	"气血":   AttrIDHP,
+	"气":    AttrIDHP,
+	"学点":   AttrIDStudy,
+	"学习点数": AttrIDStudy,
+	"实战":   AttrIDCombat,
+	"实战经验": AttrIDCombat,
+	"杀气":   AttrIDKill,
+	"金钱":   AttrIDMoney,
+	// 内力单独发也无副作用（0x1C 是当前值，上限在 0x1D，互不干扰）。
+	// 但「精/气/神」成对维护，统一由 vitals.go 的 sendVitals 发，
+	// 所以这里不再映射，免得两条路径打架。
+	"内力": AttrIDNei,
+}
+
+// buildAttrAck7B 构造 0x7B 属性刷新包（属性绝对值批量下发）。
+//
+// 真值样本（10:45:49.122，一次击杀结算，24 字节四条）：
+//
+//	2b 01 98 f6 5b 06 | 28 01 f4 b0 00 00 | 37 01 80 6a 01 00 | 3c 01 8f 01 00 00
+//	实战 106690200      学点 45300          杀气 92800           金钱 399
+//
+// 医疗回执同格式：3c 01 fc ae db 05 = 金钱 0x05DBAEFC。
+// （旧实现把 3c 01 读成 u16 得 316，误当成 funcCode；实为 attr id + flag。）
+func buildAttrAck7B(entries ...AttrEntry) []byte {
+	out := make([]byte, 0, 6*len(entries))
+	for _, e := range entries {
+		out = append(out,
+			e.ID,
+			attrFlagSet,
+			byte(e.Value), byte(e.Value>>8), byte(e.Value>>16), byte(e.Value>>24),
+		)
+	}
+	return out
+}
+
+// attrsTo7B 把「属性名→绝对值」转成 0x7B 条目；未知属性名跳过并在第二返回值里报出。
+func attrsTo7B(attrs map[string]int) ([]AttrEntry, []string) {
+	order := []byte{AttrIDCombat, AttrIDStudy, AttrIDKill, AttrIDMoney, AttrIDHP, AttrIDNei}
+	byID := make(map[byte]int64, len(attrs))
+	var unknown []string
+	for name, v := range attrs {
+		id, ok := attrIDByName[name]
+		if !ok {
+			unknown = append(unknown, name)
+			continue
+		}
+		byID[id] = int64(v)
+	}
+	out := make([]AttrEntry, 0, len(byID))
+	for _, id := range order {
+		if v, ok := byID[id]; ok {
+			out = append(out, AttrEntry{ID: id, Value: v})
+		}
+	}
+	sort.Strings(unknown)
+	return out, unknown
+}
+
+// cmdAttr7B 是属性绝对值刷新的命令字。
+const cmdAttr7B = 0x7B
+
+// sendAttrRefresh 只下发 0x7B 属性刷新（比整包 0x1E 轻，且是私服真实行为）。
+//
+// 私服在每次击杀结算后就是「一条短 0x7B + 一条 24 字节四属性 0x7B」，
+// 实测 39 条全部走这条通道，没有重发 0x1E。未知属性名跳过并发日志。
+func (c *Conn) sendAttrRefresh(attrs map[string]int) error {
+	entries, unknown := attrsTo7B(attrs)
+	if len(unknown) > 0 {
+		c.log.Printf("[#%d] 0x7B 跳过未定义 attr id 的属性：%s", c.id, strings.Join(unknown, ","))
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	if err := c.send(cmdAttr7B, buildAttrAck7B(entries...)); err != nil {
+		return fmt.Errorf("下发 0x7B: %w", err)
+	}
+	c.log.Printf("[#%d] 属性刷新 0x7B（%d 条）：%s", c.id, len(entries), describeAttrs(attrs))
+	return nil
+}
+
+// sendAttrChange 把 evState.Attrs 中的属性写进 0x1E 载荷并整包重发。
+//
+// 定位：这是「面板重进/重登」级别的兜底刷新。逐次小额变更应优先用
+// sendAttrRefresh（0x7B），因为那才是私服的实测行为。
+//
+// 为什么整包重发而非单字段包：0x1E 是客户端面板的唯一权威来源
+// （文档 00 §三实测，发旧布局整包丢弃）；单字段 S→C 模板在反编译里
+// 只找到 C→S 方向，没有可靠的 S→C 单属性包布局，宁可重发整包。
+//
+// attrs 为空时不做任何事（避免无谓刷屏）。
+func (c *Conn) sendAttrChange(attrs map[string]int) error {
+	if len(attrs) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	name, title := c.charName, c.charTitle
+	mapID, x, y := c.lastMap, c.lastX, c.lastY
+	c.mu.Unlock()
+
+	payload, err := buildCharPayload(name, title, mapID, x, y, setup.money)
+	if err != nil {
+		return fmt.Errorf("构造 0x1E 基包: %w", err)
+	}
+	payload, err = patchCharAttrs(payload, attrs)
+	if err != nil {
+		return fmt.Errorf("打属性补丁: %w", err)
+	}
+	if err := c.send(cmdCharData, payload); err != nil {
+		return fmt.Errorf("下发 0x1E: %w", err)
+	}
+	c.log.Printf("[#%d] 属性变更下发 0x1E（%d 字节）：%s", c.id, len(payload), describeAttrs(attrs))
+	return nil
+}
+
+// describeAttrs 生成可读的属性变更摘要（按固定顺序，日志稳定）。
+func describeAttrs(attrs map[string]int) string {
+	order := []string{"金钱", "名声", "历练", "杀气", "学习点数"}
+	parts := make([]string, 0, len(attrs))
+	for _, k := range order {
+		if v, ok := attrs[k]; ok {
+			parts = append(parts, fmt.Sprintf("%s=%d", k, v))
+		}
+	}
+	// 剩余未列出的键（调试用）
+	var rest []string
+	for k := range attrs {
+		found := false
+		for _, o := range order {
+			if k == o {
+				found = true
+			}
+		}
+		if !found {
+			rest = append(rest, k)
+		}
+	}
+	if len(rest) > 0 {
+		parts = append(parts, "其它:"+strings.Join(rest, ","))
+	}
+	return strings.Join(parts, " ")
+}
+
+// sendItemChange 更新物品数量并给一条 0x14 反馈。
+//
+// 物品槽位布局未定案（文档 13：0x1E 里是 5 字节记录数组，条数可变、无长度前缀），
+// 强行写槽会推后名字/坐标造成整包错位。因此这里只更新 evState.Items，
+// 并用系统讯息告知；真机验证物品栏刷新后再补 0x1E 物品区写入。
+func (c *Conn) sendItemChange(items map[int]int, tables *jydata.Tables) error {
+	if len(items) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(items))
+	for id, delta := range items {
+		if delta == 0 {
+			continue
+		}
+		// 写回状态
+		c.mu.Lock()
+		if c.evState == nil {
+			c.evState = jyevents.NewState()
+		}
+		c.evState.Items[id] += delta
+		if c.evState.Items[id] <= 0 {
+			delete(c.evState.Items, id)
+		}
+		c.mu.Unlock()
+
+		name := itemDisplayName(id, tables)
+		if name == "" {
+			name = fmt.Sprintf("#%d", id)
+		}
+		if delta > 0 {
+			lines = append(lines, fmt.Sprintf("获得 %s ×%d", name, delta))
+		} else {
+			lines = append(lines, fmt.Sprintf("失去 %s ×%d", name, -delta))
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	text := strings.Join(lines, "；")
+	safe := jyproto.SanitizeForBig5(text)
+	p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, safe)
+	if err != nil {
+		return fmt.Errorf("构造 0x14 失败: %w", err)
+	}
+	if err := c.send(0x14, p); err != nil {
+		return fmt.Errorf("下发 0x14 失败: %w", err)
+	}
+	c.log.Printf("[#%d] 物品变更反馈: %s", c.id, text)
+	return nil
+}
+
+// itemDisplayName 用 S2 的装备/药品表查物品名（ID 池见 S2 报告）。
+func itemDisplayName(id int, tables *jydata.Tables) string {
+	if tables == nil {
+		return ""
+	}
+	uid := uint32(id)
+	if eq, ok := tables.Equipment[uid]; ok && eq.Name != "" {
+		return eq.Name
+	}
+	if med, ok := tables.Medicine[uid]; ok && med.Name != "" {
+		return med.Name
+	}
+	return ""
+}

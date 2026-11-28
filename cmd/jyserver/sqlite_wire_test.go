@@ -32,7 +32,7 @@ func TestRealtimePositionSurvivesRelogin(t *testing.T) {
 	const acc = 41234
 
 	// —— 第一次连接：走两步 ——
-	c1 := &Conn{id: 1, account: acc, log: lg}
+	c1 := &Conn{id: 1, account: acc, log: lg, entered: true}
 	c1.loadPlayerState() // 没有记录，应当什么都不改
 	if c1.lastMap != 0 {
 		t.Fatalf("首次登录不该有位置，实际 %d", c1.lastMap)
@@ -104,7 +104,7 @@ func TestFullStateThroughSQLite(t *testing.T) {
 	}
 	defer lg.Close()
 
-	c := &Conn{id: 3, account: 777, log: lg}
+	c := &Conn{id: 3, account: 777, log: lg, entered: true}
 	c.lastMap = 2802
 	c.lastX, c.lastY = 4729, 3697
 	c.charName = []byte{0xB4, 0xFA, 0xB8, 0xD5, 0xAA, 0xCC}
@@ -130,5 +130,36 @@ func TestFullStateThroughSQLite(t *testing.T) {
 	}
 	if c2.evState.Attrs["善恶"] != 500 || c2.evState.Skills[57501] != 1 {
 		t.Fatal("属性/武学没回来")
+	}
+}
+
+// TestPersistSkippedBeforeEntered 没走到 0x19 的连接（登录到一半就断）绝不能写存档，
+// 否则会把整份存档覆盖成空表 —— 2026-11-28 真机上「已学武学全消失」就可能是这条路径。
+func TestPersistSkippedBeforeEntered(t *testing.T) {
+	dir := t.TempDir()
+	st, err := jystore.Open(filepath.Join(dir, "jy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldStore, oldDir := setup.store, setup.saveDir
+	setup.store, setup.saveDir = st, ""
+	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
+
+	lg, err := NewLogger(filepath.Join(dir, "t.log"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lg.Close()
+
+	c := &Conn{id: 5, account: 888, log: lg} // entered 未置位
+	c.lastMap = 2801
+	c.evState = kvToState(&jystore.Player{Skills: map[string]int{"8006": 5}})
+	c.persist()
+
+	if pl, ok, err := st.Load(888); err != nil {
+		t.Fatalf("读库失败: %v", err)
+	} else if ok && (len(pl.Skills) > 0 || pl.Map != 0) {
+		t.Fatalf("未进入游戏的连接不该落库，实际 map=%d skills=%v", pl.Map, pl.Skills)
 	}
 }

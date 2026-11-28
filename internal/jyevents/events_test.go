@@ -142,3 +142,68 @@ func TestRunAllCollectUnknown(t *testing.T) {
 		}
 	}
 }
+
+// S1：反向 指令静态定案 —— 22 条全为 `反向:0:0`，命中后置门派反向标记。
+// 反编译证据：sf_6b_FUN_0063be2f.c:3022 比较 DAT_00cb2ee8（GBK"反向"），
+// 命中后写 DAT_00dd8518[门派ID-1].field_1000 = 1。
+func TestReverseInstruction(t *testing.T) {
+	// 合成指令
+	st := NewState()
+	r, err := st.Run(&Event{Actions: []Action{{Kind: "反向", Args: []string{"0", "0"}}}})
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if len(r.Unknown) != 0 {
+		t.Fatalf("反向不应进 Unknown: %v", r.Unknown)
+	}
+	if st.Attrs["反向"] != 1 {
+		t.Fatalf("反向标记未置位: %v", st.Attrs)
+	}
+
+	// 真实事件 101/4：`反向:0:0`
+	sc := loadTestScript(t)
+	e, ok := sc.Get(101, 4)
+	if !ok {
+		t.Fatal("找不到地图101事件4")
+	}
+	st2 := NewState()
+	r2, err := st2.Run(e)
+	if err != nil {
+		t.Fatalf("执行真实事件失败: %v", err)
+	}
+	if len(r2.Unknown) != 0 || st2.Attrs["反向"] != 1 {
+		t.Fatalf("真实反向事件未生效: applied=%v unknown=%v attrs=%v",
+			r2.Applied, r2.Unknown, st2.Attrs)
+	}
+}
+
+// S1：输 指令 —— 唯一一条 3304/116 `输:金钱:-500`，语义为属性增量（负数为扣除）。
+func TestLoseInstruction(t *testing.T) {
+	st := NewState()
+	r, err := st.Run(&Event{Actions: []Action{{Kind: "输", Args: []string{"金钱", "-500"}}}})
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if len(r.Unknown) != 0 {
+		t.Fatalf("输不应进 Unknown: %v", r.Unknown)
+	}
+	if st.Attrs["金钱"] != -500 {
+		t.Fatalf("扣钱未生效: %v", st.Attrs)
+	}
+
+	// 真实事件 3304/116
+	sc := loadTestScript(t)
+	e, ok := sc.Get(3304, 116)
+	if !ok {
+		t.Fatal("找不到地图3304事件116")
+	}
+	st2 := NewState()
+	r2, err := st2.Run(e)
+	if err != nil {
+		t.Fatalf("执行真实事件失败: %v", err)
+	}
+	if len(r2.Unknown) != 0 || st2.Attrs["金钱"] != -500 {
+		t.Fatalf("真实输事件未生效: applied=%v unknown=%v attrs=%v",
+			r2.Applied, r2.Unknown, st2.Attrs)
+	}
+}

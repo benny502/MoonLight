@@ -1,0 +1,222 @@
+// Package jydata 定义私服 14 张数据表的纯内存结构，与协议层完全解耦。
+//
+// 数据来源：私服 data/ 的 gb18030 CSV；本仓库 cmd/jyserver/data/ 下为
+// s2_convert_tables.py 转出的 UTF-8 副本（Go 标准库无 GB18030 解码器）。
+//
+// 本包只放数据结构与查询方法，不做任何网络收发。
+package jydata
+
+// Equipment 装备数据.csv（24 列，17442 条）。
+type Equipment struct {
+	ItemID         uint32
+	Type1, Type2   uint32
+	Name           string // itenae
+	Weight         float64
+	SpecialType    uint32
+	EffectiveValue uint32
+	Attack         uint32
+	Defense        uint32
+	Durability     uint32
+	Price          uint32
+	Bleed          uint32
+	Strength       uint32 // 臂力
+	Courage        uint32 // 胆识
+	Comprehension  uint32 // 悟性
+	Fortune        uint32 // 富源
+	Constancy      uint32 // 定力
+	Agility        uint32 // 机敏
+	Constitution   uint32 // 根骨
+	Commodity      uint32 // 商品
+	Broadcast      uint32 // 是否广播
+	Trade          uint32 // 交易
+	Escort         uint32 // 托镖
+	Store          uint32 // 存放
+}
+
+// SkillCoef 武学系数.csv（19 列，848 条）。
+type SkillCoef struct {
+	ID                  uint32
+	Type                uint32
+	BaseSchool          uint32
+	Name                string
+	GBKName             string
+	EquipPos            string
+	School              string
+	MaxLevel            uint32
+	Attr                string
+	Gender              uint32
+	Proficiency         float64
+	Attack              uint32
+	Defense             uint32
+	UseEffect           string
+	PassiveEffect       string
+	MartialMaxLevel     uint32
+	Gather, Crit, Dodge uint32
+}
+
+// Mob MOB数据.csv（18 列，6745 条）。
+type Mob struct {
+	ID                  uint32
+	Big5Name, GBKName   string
+	Combat              uint32
+	HP, Attack, Defense uint32
+	Dodge, Hit          uint32
+	MoveRange, Gather   uint32
+	School              uint32
+	SkillID             uint32
+	Level               uint32
+	Reserved            [3]string
+	DeathTrigger        string
+}
+
+// Drop NPC掉落.csv（9 列，6397 条）。A~F 为六组掉落物品 id。
+type Drop struct {
+	ID    uint32
+	Name  string
+	Slots [6]uint32
+	Rate  uint32
+}
+
+// Medicine 药品.csv（44 列，937 条）。
+type Medicine struct {
+	ID                                   uint32
+	Name                                 string
+	Durability, Weight, Price            uint32
+	Jing, MaxJing, Qi, MaxQi             int32
+	Shen, MaxShen, Nei, MaxNei           int32
+	Attack, PermAttack, Defense, PermDef int32
+	Fame, Exp, SkillProf, TechProf       int32
+	Poison, Water, Food, Study, Combat   int32
+	Killing                              int32
+	Drunk, Deviation, InternalInjury     int32
+	Bleeding, Confusion, Paralysis       int32
+	QiDisorder, LovePoison, SnakePoison  int32
+	Strength, Courage, Comprehension     int32
+	Fortune, Constancy, Agility          int32
+	Constitution                         int32
+	MaxUse                               int32
+}
+
+// Mark 标记.csv（3 列，6124 条）。第一列是行序号，第二列 `id:名称` 才是事件引用的标记 id。
+type Mark struct {
+	RowID uint32
+	ID    uint32
+	Name  string
+	Type  uint32
+}
+
+// MallItem 商城.csv（3 列，87 条）。
+type MallItem struct {
+	ID    uint32
+	Name  string
+	Price uint32
+}
+
+// Quiz 答题.csv（3 列，324 条）。
+type Quiz struct {
+	ID       uint32
+	Question string
+	Answer   string
+}
+
+// Exchange 兑换.csv（5 列，7 条）。
+type Exchange struct {
+	Seq    uint32
+	Need   string // `物品id:数量;…`
+	Give   uint32
+	Desc   string
+	Points uint32
+}
+
+// AntiCheat 防挂验证.csv（19 列，145 条）：学习某武功的静态条件。
+type AntiCheat struct {
+	SkillCode     uint32
+	Cond          [3]uint32
+	Level         [3]uint32
+	Strength      uint32
+	Courage       uint32
+	Comprehension uint32
+	Fortune       uint32
+	Constancy     uint32
+	Agility       uint32
+	Constitution  uint32
+	Fame          uint32
+	Exp           uint32
+	Combat        uint32
+	OnlineTime    uint32
+	School        uint32
+}
+
+// Tables 是 10 张新接入表的内存索引，按 id 查。
+type Tables struct {
+	Equipment  map[uint32]*Equipment
+	Skills     map[uint32]*SkillCoef
+	Mobs       map[uint32]*Mob
+	Drops      map[uint32]*Drop
+	Medicine   map[uint32]*Medicine
+	Marks      map[uint32]*Mark
+	Mall       map[uint32]*MallItem
+	Quizzes    map[uint32]*Quiz
+	Exchanges  map[uint32]*Exchange
+	AntiCheats map[uint32]*AntiCheat
+}
+
+// NewTables 建空索引。
+func NewTables() *Tables {
+	return &Tables{
+		Equipment:  map[uint32]*Equipment{},
+		Skills:     map[uint32]*SkillCoef{},
+		Mobs:       map[uint32]*Mob{},
+		Drops:      map[uint32]*Drop{},
+		Medicine:   map[uint32]*Medicine{},
+		Marks:      map[uint32]*Mark{},
+		Mall:       map[uint32]*MallItem{},
+		Quizzes:    map[uint32]*Quiz{},
+		Exchanges:  map[uint32]*Exchange{},
+		AntiCheats: map[uint32]*AntiCheat{},
+	}
+}
+
+// Counts 返回 10 张表各自的载入条数，供冷启动日志逐表对账。
+func (t *Tables) Counts() map[string]int {
+	if t == nil {
+		return nil
+	}
+	return map[string]int{
+		"装备数据":  len(t.Equipment),
+		"武学系数":  len(t.Skills),
+		"MOB数据": len(t.Mobs),
+		"NPC掉落": len(t.Drops),
+		"药品":    len(t.Medicine),
+		"标记":    len(t.Marks),
+		"商城":    len(t.Mall),
+		"答题":    len(t.Quizzes),
+		"兑换":    len(t.Exchanges),
+		"防挂验证":  len(t.AntiCheats),
+	}
+}
+
+// ItemExists 判断 id 是否在「标记/物品」共用 ID 池中。
+// S1 审计已证实私服标记与物品共用 ID 池（例 62202 在标记表却当物品用）。
+func (t *Tables) ItemExists(id uint32) bool {
+	if t == nil {
+		return false
+	}
+	if _, ok := t.Equipment[id]; ok {
+		return true
+	}
+	if _, ok := t.Medicine[id]; ok {
+		return true
+	}
+	_, ok := t.Marks[id]
+	return ok
+}
+
+// Skill 按 id 取武学系数。
+func (t *Tables) Skill(id uint32) (*SkillCoef, bool) {
+	if t == nil {
+		return nil, false
+	}
+	v, ok := t.Skills[id]
+	return v, ok
+}

@@ -3,26 +3,33 @@ package main
 // JY Online 最小服务端
 //
 // 用法：
-//   jyserver.exe -port 6731
-//   jyserver.exe -port 6731 -v            # 打印每个包的十六进制
-//   jyserver.exe -port 6731 -reply-ok "00 01"
+//   jyserver.exe                    # 监听 6732，日志写 jyserver.log
+//   jyserver.exe -port 6731         # 端口 = 6732 + 客户端参数（loginp.exe -1 → 6731）
+//   jyserver.exe -v                 # 额外打印原始密文/明文十六进制
 //
 // 客户端连过来时：
 //   登录器(双).exe  ->  maina\loginp.exe -1  ->  端口 = 6732 + (-1) = 6731
 //
-// 目前只实现了 cmd=0x01（登录）的解析与校验；其余命令先记录不回复。
-// 登录成功时的响应格式还未掌握（只抓到过失败响应 F4 44 06 01 00 00），
-// 所以 -reply-ok 可以随时改，等拿到真实成功响应再定。
+// 除 -port / -bind / -v 之外没有任何开关：数据文件、存档、日志位置都是固定的，
+// 见下面的常量区与 dataDir()。数据文件放在 data/ 下：
+//
+//	商人.csv          商店 id → 商品列表
+//	师傅.csv          师傅 id → 武功清单（级数/代码）
+//	masters_tech.tsv  师傅的坐标/事件号/主编号
+//	事件.csv          事件表（地图 + 事件 id → 效果）
+//
+// 日志只有两类流水：每个客户端上行包一行 `C->S cmd=.. len=.. args=..`，
+// 每个服务端下行包一行 `S->C cmd=.. len=.. payload=..`；心跳/位置同步类
+// 高频包按 200 条汇总一行。此外只保留启动摘要、错误与业务结果（每件事最多一行）。
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +39,49 @@ import (
 	"jyserver/internal/jyproto"
 	"jyserver/internal/jystore"
 )
+
+// ---------- 固定配置 ----------
+//
+// 这些值原来是命令行开关，现已写死；改行为请改这里，不要再加实验用开关。
+const (
+	serverKey     = 0x9F   // 初始异或密钥（收发双向）
+	moneyDefault  = 100000 // 服务端记账基准（与 0x1E 下发的金钱一致）
+	menuPoorID    = 12     // 金钱 <300 时的「不满足页」npcId
+	admitDialogID = 2      // 拜师付款确认页的对话 id（「要學武不難…300 兩」，选项 [1,2]）
+	admitOKID     = 2      // 付款后「武學之道」页的对话 id
+	// studyPoints 是「存档里没有学习点数时」的兜底初值。
+	// D0 实测（2026-11-26，私服角色 332211）：0x68 回执剩余点数
+	// 第一组 0xAFC7=44999、第二组 0xAFC6=44998，各消 1 点，倒推基线 0xAFC8=45000，
+	// 与 DB study_count=45000 完全一致 → 学习点数就是 study_count，每消 1 点减 1，存 evState.Attrs。
+	studyPoints = 45000
+	// 0x68 回执末 2 字节曾按「常量 0xDB92」处理（D0 两组实测都是 0xDB92，
+	// 官服样本是 0xFD），现已更正：它是**当前精**。
+	// D0 那两次消点时角色精正好 56210 = 0xDB92，官服那一次 253 = 0xFD，
+	// 两者都是「当时的精」，不是协议常量 —— 硬发 0xDB92 会把面板精顶到 56210。
+	// 现在改为发 c.vSnapshot().Jing，见 handleLearn5E。
+	// ack82Entity 已删除：D0 实测 0x82 前 4 字节 = 账号 jyid（b3 11 05 00 = 332211），
+	// 旧常量 101750 是官服另一次登录的账号，不是协议常量。账号未知时发 0。
+	eventMapDefault = 0 // 0x6B 包里没带地图时的查事件兜底地图 id
+
+	// 拜师隐藏事件：地图 2824 的 @8=4 就是「跟蒋从良拜师」。
+	// 原来由 -admit-alias 提供，现已写死（客户端 @8 与私服事件表不同源，只能实测）。
+	admitMapID  = 2824  // 武馆所在地图
+	admitHidden = 4     // 客户端事件编号 @8
+	admitMaster = 39023 // 蒋从良在 师傅.csv 里的 ItemID
+
+	logFileName = "jyserver.log" // 日志文件（固定）
+	saveDirName = "saves"        // 存档目录（固定）
+	dbFileName  = "jy.db"        // 存档库（固定，saves/jy.db）
+	dataDirName = "data"         // 数据目录（固定）
+
+	shopCSVName   = "商人.csv"
+	masterCSVName = "师傅.csv"
+	mastersName   = "masters_tech.tsv"
+	eventsCSVName = "事件.csv"
+)
+
+// markAdmitted 是「已拜师」标记号（写进事件状态，存档会持久化）。
+const markAdmitted = 50564
 
 // ---------- 日志 ----------
 
@@ -81,23 +131,25 @@ type Conn struct {
 	keyOut byte // 加密发给客户端的数据
 	df     jyproto.Deframer
 	log    *Logger
-	rec    *os.File // 可选：把包记录成 JSONL
 
-	mu      sync.Mutex
-	authed  bool
+	mu     sync.Mutex
+	authed bool
+	// entered 表示已经走到 0x19（登录就绪、存档已载入、0x1E 已下发）。
+	// 只有走到这一步的连接才允许写存档，否则一条「登录到一半就断」的空连接
+	// 会把整份存档覆盖成空表（曾经把已学武学全抹掉）。
+	entered bool
 	account uint32
-	rekeyed bool
 
-	dramaPlayed  bool            // 剧情是否已播过（每连接一次）
-	dramaSeqIdx  int             // 「点一次播一组」的下一组下标；-1=未开始
 	lastX, lastY uint16          // 客户端最近一次 0x06 上报的坐标
 	lastMap      uint16          // 当前地图（登录/换图时更新）
 	charName     []byte          // 本连接实际使用的名字（Big5），用于存档
 	charTitle    []byte          // 同上，称号
 	evState      *jyevents.State // 事件状态（标记/物品/属性/武学），每连接一份
-	sceneSent    bool            // NPC 场景是否已下发（-npcs-follow 由首个 0x06 触发）
 	lastPosSave  time.Time       // 上次实时落库的时间（节流用）
 	closed       bool            // 连接是否已关闭（send 直接失败，后台协程据此退出）
+
+	// 心跳/位置同步类高频包的条数（不逐包打印，每 200 条汇总一行）
+	noisyCount int64
 
 	// 传送门防振荡：官服落点离反向触发门只有 60~80 像素，
 	// 精确落在门上会导致客户端每 20ms 发一次反向换图，来回弹。
@@ -110,11 +162,32 @@ type Conn struct {
 	last5DMap        uint16
 	last5DX, last5DY uint16
 
-	// 两步菜单：点 NPC 先发「0 个选项」的 0x7D（客户端播剧情对话），
-	// 等客户端发 0x72（对话结束）再把菜单选项发过去。
-	pendingMenuID   uint16
-	menuSentAt      time.Time // 上次下发 NPC 菜单的时间（关菜单可能触发一次换图）
-	pendingMenuOpts []byte
+	// 0x7D 菜单/对话状态
+	menuSentAt  time.Time // 上次下发 NPC 菜单的时间（关菜单可能触发一次换图）
+	uiCloseAt   time.Time // 上次收到「关闭对话框」(0x24 05 02) 的时间
+	moneyNow    int       // 服务端自己的金钱账（基准 = moneyDefault）
+	moneyInit   bool
+	lastDlgID   uint16    // 最近一次 0x7D 用的 npcId（0x72 翻页时用它回 N=0）
+	last6B      []byte    // 上一条 0x6B 的原始载荷（同载荷重发去重用）
+	last6BAt    time.Time // 上一条 0x6B 的时间
+	quickMenuAt time.Time // 上次「关框后快速点击」放行的时间（抑制连续补发用）
+	dlgStage    int       // 拜师流程：0=无 1=已发菜单 2=已发付款页 3=已完成
+	dlgStageAt  time.Time // 进入当前阶段的时间（超时自动复位）
+	dlgDoneAt   time.Time // 拜师流程完成的时间（3 秒内屏蔽点击，防自动补发顶掉成功页）
+	admitAskAt  time.Time // 上次发「缴付300两」确认对话的时间
+
+	// 战斗与掉落（C1 接入，见 battle.go / drop.go）
+	battleEids []uint32          // 本次战斗的敌人 eid 列表（C→S 0xDA 上报）
+	battleSeq  uint32            // 0xD8 ack 的递减计数器（初值 0xE280）
+	ground     map[uint16]uint16 // 地面物品：key=x<<8|y → itemID，一格一件
+	vipAuto    bool              // 自动拾取是否开启（C→S 0xC7 切换）
+
+	// 状态恢复（见 vitals.go / regen.go）
+	vitTickOn bool // 定时器是否已启动（防止重复起协程）
+	vitTickN  int  // 定时器累计拍数（只用于日志降噪）
+
+	// 存档（见 save.go）
+	autoSaveOn bool // 定时自动存档协程是否已启动
 }
 
 var connSeq int64
@@ -122,13 +195,60 @@ var connSeq int64
 // s2cWarned 记录已经提示过的「客户端不处理」命令字，避免刷屏。
 var s2cWarned sync.Map
 
+// noisyCmds 是心跳/位置同步这类高频包：不逐包打印，只计数汇总。
+//
+// 0xA9 是周期性状态、0xBC/0xBD 是公告广播，其余是位置播报/场景内同步。
+var noisyCmds = map[byte]bool{
+	0xA9: true,
+	0x05: true,
+	0x32: true,
+	0x60: true,
+	0x8A: true,
+	0xBC: true,
+	0xBD: true,
+}
+
+// noisyEvery 是心跳/同步包的汇总间隔（条）。
+const noisyEvery = 200
+
+// countNoisy 记一个心跳/同步包，每 200 条打一行汇总。
+func (c *Conn) countNoisy(cmd byte) {
+	n := atomic.AddInt64(&c.noisyCount, 1)
+	if n%noisyEvery == 0 {
+		c.log.Printf("[#%d] 心跳/同步包 %d 条（cmd=0x%02X 等）", c.id, n, cmd)
+	}
+}
+
+// flushNoisy 在连接结束时把不满 200 条的余数补一行（否则短会话看不到汇总）。
+func (c *Conn) flushNoisy() {
+	n := atomic.SwapInt64(&c.noisyCount, 0)
+	if n%noisyEvery == 0 {
+		return
+	}
+	c.log.Printf("[#%d] 心跳/同步包 %d 条（cmd=0xA9 等）", c.id, n)
+}
+
+// s2cSharedButHandled 收集「跳转表里标成 shared、但实测客户端确实会处理」的命令字。
+//
+// 依据 C1 抓包（逆向分析-44）：0xE4 地面出现、0xE8 地面消失、0xD8 战斗 ack
+// 在客户端都有可见行为，走的是共用分支 FUN_00665c50，不是「静默丢弃」。
+// 不放进这张表就会在每次掉落时误报一条「客户端没有处理函数」。
+var s2cSharedButHandled = map[byte]bool{
+	0xD8: true,
+	0xE4: true,
+	0xE8: true,
+}
+
 // send 组包并加密后写出。args 不含命令字。
 //
 // 若该命令字在客户端收包分发器里没有真正的分支（见 internal/jyproto/s2c.go，
 // 证据来自 loginp_unpacked.exe 的 256 项跳转表），客户端会静默丢弃这个包 —
 // 这里提示一次，省得又陷入"客户端卡住但没有任何报错"的排查。
 func (c *Conn) send(cmd byte, args []byte) error {
-	if !jyproto.S2CHasHandler(cmd) {
+	if c.sock == nil { // 单测里构造的空连接：不组包、不写日志
+		return fmt.Errorf("连接未建立")
+	}
+	if !jyproto.S2CHasHandler(cmd) && !s2cSharedButHandled[cmd] {
 		if _, seen := s2cWarned.LoadOrStore(cmd, true); !seen {
 			c.log.Printf("[#%d] 注意：客户端对 S2C 0x%02X 没有处理函数（%s），此包会被丢弃",
 				c.id, cmd, jyproto.S2CDescribe(cmd))
@@ -138,14 +258,12 @@ func (c *Conn) send(cmd byte, args []byte) error {
 	if err != nil {
 		return err
 	}
-	// 服务端发出的每个包都打一行（带字段注解），方便和客户端的请求逐条对照。
-	// 0x01 双向同号：S→C 是登录响应，不能按「登录请求」解析（否则会把状态字读成账号）。
-	if cmd == jyproto.CmdLogin {
-		c.log.Printf("[#%d] S->C LOGIN 响应 %d 字节 %s", c.id, len(args), jyproto.Hex(args))
+	if noisyCmds[cmd] {
+		c.countNoisy(cmd)
 	} else {
-		c.log.Printf("[#%d] S->C %s", c.id, jyproto.Describe(cmd, args))
+		c.log.Printf("[#%d] S->C cmd=0x%02X len=%d payload=%s",
+			c.id, cmd, len(args), jyproto.Hex(args))
 	}
-	c.record("S2C", cmd, args)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -162,31 +280,12 @@ func (c *Conn) isClosed() bool {
 	return c.closed
 }
 
-// record 把包写进 JSONL，便于事后分析
-func (c *Conn) record(dir string, cmd byte, args []byte) {
-	if c.rec == nil {
-		return
-	}
-	rec := map[string]any{
-		"t":    time.Now().Format(time.RFC3339Nano),
-		"conn": c.id,
-		"dir":  dir,
-		"cmd":  cmd,
-		"args": hex.EncodeToString(args),
-		"desc": jyproto.Describe(cmd, args),
-	}
-	if b, err := json.Marshal(rec); err == nil {
-		c.mu.Lock()
-		c.rec.Write(append(b, '\n'))
-		c.mu.Unlock()
-	}
-}
-
 func (c *Conn) serve() {
 	defer func() {
 		c.mu.Lock()
 		c.closed = true
 		c.mu.Unlock()
+		c.flushNoisy()
 		c.persist() // 断线存档（多用户：一人一份文件）
 		c.sock.Close()
 		c.log.Printf("[#%d] 连接关闭（%s）", c.id, c.sock.RemoteAddr())
@@ -220,12 +319,15 @@ func (c *Conn) serve() {
 				c.log.Printf("[#%d]               ^%02X = %s", c.id, c.keyIn, truncHex(plain, 48))
 			}
 			for _, p := range c.df.Feed(plain) {
-				c.mu.Lock()
-				cm, cx, cy := c.lastMap, c.lastX, c.lastY
-				c.mu.Unlock()
-				c.log.Printf("[#%d] C->S %s   〔服务端记录：地图 %d (%d,%d)〕",
-					c.id, jyproto.Describe(p.Cmd, p.Payload), cm, cx, cy)
-				c.record("C2S", p.Cmd, p.Payload)
+				if noisyCmds[p.Cmd] {
+					c.countNoisy(p.Cmd)
+				} else {
+					c.mu.Lock()
+					mapNow, x, y := c.lastMap, c.lastX, c.lastY
+					c.mu.Unlock()
+					c.log.Printf("[#%d] C->S cmd=0x%02X len=%d args=%s   〔地图 %d (%d,%d)〕",
+						c.id, p.Cmd, len(p.Payload), jyproto.Hex(p.Payload), mapNow, x, y)
+				}
 				c.handle(p)
 			}
 			if c.df.Bad > 0 {
@@ -241,122 +343,85 @@ func (c *Conn) serve() {
 	}
 }
 
+// ---------- 数据目录 ----------
+
+// dataDir 返回数据目录：先看可执行文件同目录下的 data/，
+// 再退回 ./cmd/jyserver/data（仓库内运行）与 ./data。找不到返回 ""。
+func dataDir() string {
+	var cands []string
+	if exe, err := os.Executable(); err == nil {
+		cands = append(cands, filepath.Join(filepath.Dir(exe), dataDirName))
+	}
+	cands = append(cands,
+		filepath.Join("cmd", "jyserver", dataDirName),
+		dataDirName,
+	)
+	for _, d := range cands {
+		if st, err := os.Stat(d); err == nil && st.IsDir() {
+			return d
+		}
+	}
+	return ""
+}
+
+// loadData 从 dir 读全部数据文件，填进 setup。
+// 任何一个文件缺失/解析失败都直接报错退出 —— 数据是必需项，不再有「空表兜底」。
+func loadData(dir string) error {
+	shops, names, err := loadShopCSV(filepath.Join(dir, shopCSVName))
+	if err != nil {
+		return fmt.Errorf("%s: %w", shopCSVName, err)
+	}
+	setup.shops, setup.shopNames = shops, names
+
+	masters, err := loadMasters(filepath.Join(dir, mastersName))
+	if err != nil {
+		return fmt.Errorf("%s: %w", mastersName, err)
+	}
+	setup.masters = masters
+
+	skills, byMap, err := loadMasterSkills(filepath.Join(dir, masterCSVName))
+	if err != nil {
+		return fmt.Errorf("%s: %w", masterCSVName, err)
+	}
+	setup.masterSkills, setup.masterByMap = skills, byMap
+
+	events, err := jyevents.LoadFile(filepath.Join(dir, eventsCSVName))
+	if err != nil {
+		return fmt.Errorf("%s: %w", eventsCSVName, err)
+	}
+	setup.events = events
+
+	// S2：其余 10 张静态表（私服 gb18030 原表的 UTF-8 副本）
+	tables, err := loadTables(dir)
+	if err != nil {
+		return fmt.Errorf("静态数据表: %w", err)
+	}
+	setup.tables = tables
+	return nil
+}
+
 // ---------- 启动 ----------
 
-var sceneMinDelayMS int
-
-// parseIDList 解析 "147124,230460" 这种逗号分隔的 id 列表。
-func parseIDList(s string) []uint32 {
-	var out []uint32
-	for _, part := range strings.Split(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if v, err := strconv.ParseUint(part, 0, 32); err == nil && v != 0 {
-			out = append(out, uint32(v))
-		}
-	}
-	return out
-}
-
-// channelDesc 描述剧情走哪条文本通道。
-func channelDesc(with14, withA9 bool) string {
-	switch {
-	case with14 && withA9:
-		return "0x14+0xA9（注意：0xA9 会触发「報名失敗」弹窗）"
-	case with14:
-		return "仅 0x14（系统讯息/公告）"
-	case withA9:
-		return "仅 0xA9（会弹「報名失敗」，仅供实验）"
-	default:
-		return "无（不会显示）"
-	}
-}
-
 func main() {
-	port := flag.Int("port", 6731, "监听端口")
+	port := flag.Int("port", 6732, "监听端口")
 	bind := flag.String("bind", "0.0.0.0", "绑定地址")
-	keyStr := flag.String("key", "0x9F", "初始异或密钥（双向）")
-	logPath := flag.String("log", "jyserver.log", "日志文件，空字符串表示不写文件")
-	recordPath := flag.String("record", "", "把收到的包记录到 JSONL 文件")
-	replyOK := flag.String("reply-ok",
-		"010000000008D0A1C0EEB7C9B5B608C0FDCEDED0E9B7A200000000000000",
-		"登录成功时 cmd=0x01 的参数（十六进制）。默认值来自实证：\n"+
-			"[u32 1][u8 0][u8 长度][GBK \"小李飞刀\"][u8 长度][GBK \"例无虚发\"][7×00]")
-	replyFail := flag.String("reply-fail", "00 00", "登录失败时 cmd=0x01 的参数（十六进制）")
-	sendChar := flag.Bool("char", true, "登录成功后下发 cmd=0x1E 角色数据包")
-	charName := flag.String("char-name", "", "角色名（空则用模板里的）")
-	charTitle := flag.String("char-title", "", "称号（空则用模板里的）")
-	charNameHex := flag.String("char-name-hex", "", "角色名的 Big5 原始字节（十六进制），优先于 -char-name")
-	charTitleHex := flag.String("char-title-hex", "", "称号的 Big5 原始字节（十六进制）")
-	sceneFile := flag.String("scene-file", "", "场景剧本文件：登录后按行回放的原始包（十六进制）")
-	sceneDelay := flag.Int("scene-delay", 0, "剧本每包之间的最小间隔（毫秒）。客户端处理不过来会直接断开，实测 2 秒灌 1345 包会被掐")
-	npcFile := flag.String("npcs", "", "NPC 表文件：服务端据此自己生成 0x40（名册）+ 0x02（坐标），不再依赖抓包")
-	npcAt := flag.String("npcs-at", "", "把 NPC 摆到指定坐标附近，格式 \"x,y\"（客户端左下角显示的就是这个坐标）")
-	npcsFollow := flag.Bool("npcs-follow", false, "等客户端第一条移动报点(0x06)后，按真实坐标把 NPC 放到玩家身边（推荐）")
-	saveDir := flag.String("save-dir", "saves", "按账号存/读独立存档的目录（空=不存档）")
-	dbFile := flag.String("db", "", "SQLite 存档（如 saves/jy.db）：实时存位置 + 全量状态；空=用旧的 JSON")
-	forwardFrom := flag.Int("forward-from", 0, "额外监听这个端口并转发到 -port（客户端端口是硬编码的，用它兼容）")
-	shopFile := flag.String("shop", "", "商人表（商人.csv）：按商店 id 返回商品列表；空=用内置默认目录")
-	xymapFile := flag.String("xymap", "", "板块移动表（xymap.tsv）：把 0x5D 的触发点翻译成落点")
-	forcePos := flag.Bool("force-pos", false, "登录后额外发一次 0x08，强制把角色放到存档位置（救卡死用）")
-	skill70 := flag.Bool("skill70", true, "点师傅后是否发 0x70 更新武学面板（排查时可关掉做对比）")
-	money := flag.Int64("money", 100000, "登录时写进 0x1E 的金钱（偏移 0x126，u32）；-1=不改")
-	sceneOrder := flag.String("scene-order", "official", "落地序列包顺序：official（89→08→…→31，默认）或 legacy（08→31→…→89）")
-	mastersFile := flag.String("masters", "", "师傅表（masters_tech.tsv）：点 NPC 时按坐标匹配师傅并记下武学")
-	masterCSV := flag.String("master-csv", "", "师傅会的武功表（师傅.csv）：配合 -masters 决定学哪些武功")
-	selfID := flag.String("self-id", "", "玩家自己的实体 id，可逗号分隔多个候选（如 147124,230460）；空=不发送自身")
-	charTemplate := flag.String("char-template", "", "原样发送这个文件作为 0x1E 载荷（用于试新布局，如 testdata/char_1e_official.bin）")
-	charPos := flag.String("char-pos", "", "改写 0x1E 里的地图/坐标，格式 \"地图,x,y\"（需配合 -char-template）")
-	dramaFile := flag.String("drama", "", "剧情树 JSON（_re/out/drama_tree.json）：登录后播放一组原版台词")
-	dramaGroup := flag.Int("drama-group", 0, "播放剧情树的第几组（0 = 第一组）")
-	dramaDelay := flag.Int("drama-delay", 300, "剧情每句之间的间隔（毫秒）")
-	dramaOnly := flag.String("drama-only", "", "只走一条文本通道：14 或 a9；空 = 两条都发（便于分辨哪条在当前客户端有效）")
-	dramaAfter := flag.Int("drama-after", 1500, "0x19 之后等多久还没收到客户端 0x31 就兜底播剧情（毫秒）")
-	dramaProbe := flag.Bool("drama-probe", false, "探针模式：同一句台词按 0x14 的每个候选子命令（02/05..0C）各发一遍，用来分辨哪个是对话框")
-	reply88Flag := flag.String("reply-88", "", "点实体(0x71)后回 0x88 的载荷（十六进制）；空=官服原样 01 00 00 00 00 00")
-	reply88ProbeFlag := flag.Bool("reply-88-probe", false, "探针：每点一次实体就换一个 0x88 载荷（探测文本 id 在哪一位）")
-	dramaSeqFlag := flag.Int("drama-seq", -1, "点一次实体播下一组原版台词（值=起始组号，-1=关闭）")
-	dramaAutoFlag := flag.Int("drama-auto", 0, "登录后自动连播全部剧情，值=每组间隔毫秒（0=关闭）")
-	eventsFile := flag.String("events", "", "事件脚本 CSV（事件.csv）：0x6B 点击时查事件、判断该不该触发")
-	eventMap := flag.Int("event-map", 0, "查事件用的地图 id（事件表的 key 是 map+eventid）")
-	reply6b := flag.String("reply-6b", "", "对 0x6B 点击实体的应答：空=不回，echo=回显，其它=十六进制参数")
-	verbose := flag.Bool("v", false, "打印每个包的十六进制")
+	verbose := flag.Bool("v", false, "额外打印原始密文/明文十六进制")
+	configPath := flag.String("config", "", "config.ini 路径（留空则自动查找）")
 	flag.Parse()
 
-	key, err := parseByte(*keyStr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "密钥解析失败: %v\n", err)
-		os.Exit(2)
-	}
-	okArgs, err := parseHex(*replyOK)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "-reply-ok 解析失败: %v\n", err)
-		os.Exit(2)
-	}
-	failArgs, err := parseHex(*replyFail)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "-reply-fail 解析失败: %v\n", err)
-		os.Exit(2)
+	// 配置必须在建连之前就绪：vipAuto 的初值取自 cfg.AutoPickup。
+	if p := loadServerConfig(configCandidates(*configPath)); p != "" {
+		fmt.Fprintf(os.Stderr, "配置：%s（%s）\n", p, describeConfig())
+	} else {
+		fmt.Fprintf(os.Stderr, "配置：%s\n", describeConfig())
 	}
 
-	log, err := NewLogger(*logPath, *verbose)
+	log, err := NewLogger(logFileName, *verbose)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "打开日志失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "打开日志 %s 失败: %v\n", logFileName, err)
 		os.Exit(2)
 	}
 	defer log.Close()
-
-	var rec *os.File
-	if *recordPath != "" {
-		rec, err = os.OpenFile(*recordPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "打开记录文件失败: %v\n", err)
-			os.Exit(2)
-		}
-		defer rec.Close()
-	}
 
 	setup.handlers = map[byte]Handler{
 		jyproto.CmdLogin: handleLogin,
@@ -366,283 +431,78 @@ func main() {
 		cmdInfo20:        handleInfo20,
 		cmdClick6B:       handleClick6B,
 		cmdClick71:       handleClick71,
-		cmdDialogDone72:  handleDialogDone72, // 关闭对话 → 弹菜单（两步菜单）    // 实测的「点实体」请求
+		cmdDialogDone72:  handleDialogDone72, // 关闭对话 → 推进对话记录
+		cmdUI24:          handleUI24,         // 界面开关（05 01 打开 / 05 02 关闭）
 		cmdMove06:        handleMove06,       // 移动报点（u16 x,y,…）
 		cmdTeleport5D:    handleTeleport5D,   // 换地图请求（地图,x,y）
 		cmdBoundary6F:    handleBoundary6F,   // 走到地图边界换图（地图,x,y）
 		cmdEnter08:       handleEnter08,      // 落地/进入地图请求（选传送目的地后发）
 		cmdShop09:        handleShop09,       // 请求商品列表
 		cmdBuy0A:         handleBuy0A,        // 购买
+		cmdLearn5E:       handleLearn5E,      // 消点（向师傅投入学习点数）
+		cmdRestReq57:     handleRest57,       // 客栈住店三步握手（03/01/02）
 		// C->S 0x31：客户端场景初始化完成（与 S2C 0x31 同号，实测带本机 IP + 服务器名）
 		cmdSceneOK: handleClientInit,
+		// C1 战斗/掉落/拾取（逆向分析-42/43/44）
+		cmdUnitStateD7:  handleUnitStateD7,  // 单位状态同步 → 回 0xD8 ack
+		cmdCombatAckD8:  handleAtkReportD8,  // 攻击/结算上报 → 回 0xD8 ack
+		cmdBattleInitDA: handleBattleInitDA, // 进战斗：敌人 eid 列表
+		cmdKillReportDF: handleKillReportDF, // 击杀上报 → 掉落 + ack + 0x7B 结算
+		cmdDropShowE4:   handlePickupE4,     // 手动拾取（只带坐标）
+		cmdVipToggleC7:  handleVipToggleC7,  // 自动拾取开关
+		// 使用物品（吃药）：真实命令字 = 0x0B（文档 49，含回声帧）；0x0C/0x0E 仅作兜底保留。
+		cmdUseItem0B: handleUseItem,
+		cmdUseItem0C: handleUseItem,
+		cmdUseItem0E: handleUseItem,
 	}
-	setup.replyOK = okArgs
-	setup.replyFail = failArgs
-	reply6B = *reply6b
-	reply88 = *reply88Flag
-	reply88Probe = *reply88ProbeFlag
-	if *charTemplate != "" {
-		b, e := os.ReadFile(*charTemplate)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "-char-template 读取失败: %v\n", e)
-			os.Exit(2)
-		}
-		setup.rawCharTemplate = b
-		log.Printf("  0x1E 将原样发送 %s（%d 字节）", *charTemplate, len(b))
+	setup.replyOK, _ = parseHex("010000000008D0A1C0EEB7C9B5B608C0FDCEDED0E9B7A200000000000000")
+	setup.replyFail, _ = parseHex("00 00")
+	setup.money = moneyDefault
+	setup.saveDir = saveDirName
+
+	dir := dataDir()
+	if dir == "" {
+		fmt.Fprintf(os.Stderr, "找不到数据目录：需要 %s/（或可执行文件同目录下的 %s/）\n",
+			filepath.Join("cmd", "jyserver", dataDirName), dataDirName)
+		os.Exit(2)
 	}
-	setup.npcsFollow = *npcsFollow
-	setup.saveDir = *saveDir
-	if *dbFile != "" {
-		st, e := jystore.Open(*dbFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "-db 打开失败: %v\n", e)
-			os.Exit(2)
-		}
-		defer st.Close()
-		setup.store = st
-		n, _ := st.Count()
-		log.Printf("  SQLite 存档 %s：现有 %d 个玩家（位置实时落库，断线存全量）", *dbFile, n)
-	}
-	setup.forcePos = *forcePos
-	setup.sceneOrder = *sceneOrder
-	setup.skill70 = *skill70
-	if *mastersFile != "" {
-		ms, e := loadMasters(*mastersFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "-masters 读取失败: %v\n", e)
-			os.Exit(2)
-		}
-		setup.masters = ms
-		if *masterCSV != "" {
-			sk, byMap, e2 := loadMasterSkills(*masterCSV)
-			if e2 != nil {
-				fmt.Fprintf(os.Stderr, "-master-csv 读取失败: %v\n", e2)
-				os.Exit(2)
-			}
-			setup.masterSkills, setup.masterByMap = sk, byMap
-			log.Printf("  师傅武功表 %s：%d 位师傅、%d 张地图", *masterCSV, len(sk), len(byMap))
-		}
-		nMap := map[uint16]int{}
-		for _, x := range ms {
-			nMap[x.Map]++
-		}
-		log.Printf("  师傅表 %s：%d 位师傅，分布在 %d 张地图", *mastersFile, len(ms), len(nMap))
-	}
-	// 防振荡需要 xymap（落点/反向门坐标）。用户命令里经常忘记写 -xymap，
-	// 于是自动在常见相对路径里找一个，找到就用并打日志说明。
-	if *xymapFile == "" {
-		for _, cand := range []string{
-			`..\out\jyk\xymap.tsv`,
-			`..\..\out\jyk\xymap.tsv`,
-			`out\jyk\xymap.tsv`,
-		} {
-			if _, err := os.Stat(cand); err == nil {
-				*xymapFile = cand
-				log.Printf("  未指定 -xymap，自动使用 %s（传送门防振荡需要它）", cand)
-				break
-			}
-		}
-	}
-	if *xymapFile != "" {
-		xm, e := loadXYMap(*xymapFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "-xymap 读取失败: %v\n", e)
-			os.Exit(2)
-		}
-		setup.xymap = xm
-		log.Printf("  板块移动表 %s：%d 条（过界会落到表里的落点）", *xymapFile, len(xm))
-	}
-	if *shopFile != "" {
-		sh, nm, e := loadShopCSV(*shopFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "-shop 读取失败: %v\n", e)
-			os.Exit(2)
-		}
-		setup.shops, setup.shopNames = sh, nm
-		log.Printf("  商人表 %s：%d 个商人（按商店 id 返回各自商品）", *shopFile, len(sh))
-	}
-	setup.dramaSeq = *dramaSeqFlag
-	setup.dramaAuto = *dramaAutoFlag
-	if reply88Probe {
-		log.Printf("  点实体响应 0x88：**探针模式**，每点一次换一个载荷（共 %d 个候选）", len(probe88))
-	} else if reply88 != "" {
-		log.Printf("  点实体响应 0x88：固定载荷 %s", reply88)
-	} else {
-		log.Printf("  点实体响应 0x88：官服原样 01 00 00 00 00 00")
-	}
-	setup.sendCharData = *sendChar
-	setup.charName = *charName
-	setup.charTitle = *charTitle
-	setup.sceneFile = *sceneFile
-	if *sceneFile != "" {
-		sc, e := LoadSceneScript(*sceneFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "剧本加载失败: %v\n", e)
-			os.Exit(2)
-		}
-		sceneMinDelayMS = *sceneDelay
-		setup.scene = sc
-		log.Printf("  剧本 %s：%d 个包", sc.Source, len(sc.Packets))
-		log.Printf("    %s", sc.CmdList(24))
-		log.Printf("    时间跨度 %.1f 秒", float64(sc.SpanMS)/1000)
-	}
-	if *npcFile != "" {
-		list, e := loadNPCs(*npcFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "NPC 表加载失败: %v\n", e)
-			os.Exit(2)
-		}
-		if *npcAt != "" {
-			var e error
-			list, e = applyNpcAnchor(list, *npcAt)
-			if e != nil {
-				fmt.Fprintf(os.Stderr, "-npcs-at 参数错误: %v\n", e)
-				os.Exit(2)
-			}
-			log.Printf("  NPC 位置已按 -npcs-at=%s 均匀铺开", *npcAt)
-		}
-		if ids := parseIDList(*selfID); len(ids) > 0 {
-			list = withSelfEntity(list, ids, *npcAt)
-			log.Printf("  已把玩家自身实体候选 %v 加入下发列表（真身出现即命中）", ids)
-		}
-		setup.npcs = list
-		log.Printf("  NPC 表 %s：%d 个实体（服务端自己生成 0x40 + 0x02）", *npcFile, len(list))
-	}
-	if *dramaFile != "" {
-		list, e := loadDrama(*dramaFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "剧情树加载失败: %v\n", e)
-			os.Exit(2)
-		}
-		if _, e := pickGroup(list, *dramaGroup); e != nil {
-			fmt.Fprintf(os.Stderr, "剧情树: %v\n", e)
-			os.Exit(2)
-		}
-		setup.drama = list
-		setup.dramaGroup = *dramaGroup
-		setup.dramaDelay = *dramaDelay
-		setup.dramaAfter = *dramaAfter
-		setup.dramaProbe = *dramaProbe
-		g := list[*dramaGroup]
-		switch strings.ToLower(*dramaOnly) {
-		case "14":
-			setup.dramaWith14 = true
-		case "a9":
-			setup.dramaWithA9 = true
-		default:
-			// 默认**只走 0x14**：0xA9 sub=2 已被实测证伪——
-			// 客户端把它当成「报名」请求，每发一次就弹一个「報名失敗！」窗口。
-			setup.dramaWith14, setup.dramaWithA9 = true, false
-		}
-		log.Printf("  剧情树 %s：%d 组，登录后播放第 %d 组「%s」（%d 句，通道 %s）",
-			*dramaFile, len(list), *dramaGroup, g.Title, len(g.Nodes),
-			channelDesc(setup.dramaWith14, setup.dramaWithA9))
-	}
-	if *eventsFile != "" {
-		sc, e := jyevents.LoadFile(*eventsFile)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "事件脚本加载失败: %v\n", e)
-			os.Exit(2)
-		}
-		setup.events = sc
-		setup.eventMap = *eventMap
-		log.Printf("  事件脚本 %s：%d 条（跳过 %d 行），查表地图 id=%d",
-			*eventsFile, sc.Len(), sc.Bad(), *eventMap)
-	}
-	if *charNameHex != "" {
-		if b, e := parseHex(*charNameHex); e == nil {
-			setup.charName = string(b)
-		} else {
-			fmt.Fprintf(os.Stderr, "-char-name-hex 解析失败: %v\\n", e)
-			os.Exit(2)
-		}
-	}
-	if *charTitleHex != "" {
-		if b, e := parseHex(*charTitleHex); e == nil {
-			setup.charTitle = string(b)
-		} else {
-			fmt.Fprintf(os.Stderr, "-char-title-hex 解析失败: %v\\n", e)
-			os.Exit(2)
-		}
+	if err := loadData(dir); err != nil {
+		fmt.Fprintf(os.Stderr, "数据加载失败: %v\n", err)
+		os.Exit(2)
 	}
 
-	// 给了 -char-template 又给了名字/外号/坐标，就在模板上按定宽槽打补丁。
-	// 三条约束见 internal/jyproto/chardata_patch.go：总长不变、空余补 0、长度字节要改。
-	if setup.rawCharTemplate != nil {
-		patch := jyproto.CharPatch{}
-		// 注意：槽里存的是 **Big5 原始字节**。
-		// -char-name-hex 给的已经是 Big5 字节；-char-name 是 UTF-8，
-		// 必须先转 Big5，否则客户端按 Big5 解就是乱码（这个坑踩过）。
-		if *charNameHex != "" {
-			patch.Name = []byte(setup.charName)
-		} else if *charName != "" {
-			b, e := jyproto.ToBig5(*charName)
-			if e != nil {
-				fmt.Fprintf(os.Stderr, "-char-name 转 Big5 失败: %v\n", e)
-				os.Exit(2)
-			}
-			patch.Name = b
-		}
-		if *charTitleHex != "" {
-			patch.Title = []byte(setup.charTitle)
-		} else if *charTitle != "" {
-			b, e := jyproto.ToBig5(*charTitle)
-			if e != nil {
-				fmt.Fprintf(os.Stderr, "-char-title 转 Big5 失败: %v\n", e)
-				os.Exit(2)
-			}
-			patch.Title = b
-		}
-		if *charPos != "" {
-			parts := strings.Split(*charPos, ",")
-			if len(parts) != 3 {
-				fmt.Fprintf(os.Stderr, "-char-pos 格式应为 \"地图,x,y\"，例如 4000,4689,1341\n")
-				os.Exit(2)
-			}
-			vals := make([]uint32, 3)
-			for i, t := range parts {
-				v, e := strconv.ParseUint(strings.TrimSpace(t), 0, 32)
-				if e != nil {
-					fmt.Fprintf(os.Stderr, "-char-pos 第 %d 项不是整数: %v\\n", i+1, e)
-					os.Exit(2)
-				}
-				vals[i] = uint32(v)
-			}
-			patch.Map, patch.X, patch.Y = &vals[0], &vals[1], &vals[2]
-		}
-		if *money >= 0 {
-			mv := uint32(*money)
-			patch.Money = &mv
-		}
-		if !patch.Empty() {
-			nb, e := jyproto.PatchCharData(setup.rawCharTemplate, patch)
-			if e != nil {
-				fmt.Fprintf(os.Stderr, "改写 0x1E 模板失败: %v\\n", e)
-				os.Exit(2)
-			}
-			setup.rawCharTemplate = nb
-			nm, tt, mp, cx, cy, _ := jyproto.ReadCharSlots(nb)
-			log.Printf("  已改写 0x1E：名字=%q 外号=%q 地图=%d 坐标=(%d,%d) 金钱=%d（偏移 0x126）（总长仍 %d 字节）",
-				nm, tt, mp, cx, cy, *money, len(nb))
-		}
+	if err := os.MkdirAll(saveDirName, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "建存档目录 %s 失败: %v\n", saveDirName, err)
+		os.Exit(2)
 	}
+	dbPath := filepath.Join(saveDirName, dbFileName)
+	st, err := jystore.Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "打开存档库 %s 失败: %v\n", dbPath, err)
+		os.Exit(2)
+	}
+	defer st.Close()
+	setup.store = st
+	players, _ := st.Count()
 
 	log.Printf("=== JY 服务端启动 ===")
-	log.Printf("  监听 %s:%d  初始密钥 0x%02X", *bind, *port, key)
-	log.Printf("  登录成功响应 cmd=0x01 [%s]，失败响应 [%s]", jyproto.Hex(okArgs), jyproto.Hex(failArgs))
+	log.Printf("  监听 %s:%d  初始密钥 0x%02X  记账金钱 %d 两", *bind, *port, serverKey, moneyDefault)
+	log.Printf("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
+		dir, len(setup.shops), len(setup.masters), len(setup.masterSkills), setup.events.Len())
+	// S2：14/14 表逐表对账（固定顺序，便于人工核对私服原表行数）
+	c := setup.tables.Counts()
+	log.Printf("  静态表 14/14：装备 %d / 武学系数 %d / MOB %d / 掉落 %d / 药品 %d",
+		c["装备数据"], c["武学系数"], c["MOB数据"], c["NPC掉落"], c["药品"])
+	log.Printf("              标记 %d / 商城 %d / 答题 %d / 兑换 %d / 防挂验证 %d",
+		c["标记"], c["商城"], c["答题"], c["兑换"], c["防挂验证"])
+	absDB, _ := filepath.Abs(dbPath)
+	log.Printf("  存档 %s：现有 %d 个玩家（位置实时落库，学武/消点立刻落库，另有 60s 兜底）", absDB, players)
 	log.Printf("  客户端请用：登录器(双).exe  →  maina\\loginp.exe -1  →  端口 %d", *port)
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *bind, *port))
 	if err != nil {
 		log.Printf("!! 监听失败: %v", err)
 		os.Exit(1)
-	}
-	if *forwardFrom > 0 && *forwardFrom != *port {
-		if fln, e := startPortForward(fmt.Sprintf("%s:%d", *bind, *forwardFrom), *port, log.Printf); e != nil {
-			log.Printf("  !! 转发端口 %d 监听失败: %v", *forwardFrom, e)
-		} else {
-			defer fln.Close()
-		}
 	}
 	log.Printf("  已就绪，等待客户端……")
 
@@ -654,27 +514,18 @@ func main() {
 		}
 		id := int(atomic.AddInt64(&connSeq, 1))
 		c := &Conn{
-			id:     id,
-			sock:   sock,
-			keyIn:  key,
-			keyOut: key,
-			log:    log,
-			rec:    rec,
+			id:        id,
+			sock:      sock,
+			keyIn:     serverKey,
+			keyOut:    serverKey,
+			log:       log,
+			battleSeq: combatCounterStart,
+			ground:    map[uint16]uint16{},
+			vipAuto:   cfg.AutoPickup,
 		}
 		log.Printf("[#%d] 新连接来自 %s", id, sock.RemoteAddr())
 		go c.serve()
 	}
-}
-
-func parseByte(s string) (byte, error) {
-	v, err := parseHex(s)
-	if err != nil {
-		return 0, err
-	}
-	if len(v) != 1 {
-		return 0, fmt.Errorf("需要恰好 1 字节，得到 %d", len(v))
-	}
-	return v[0], nil
 }
 
 func parseHex(s string) ([]byte, error) {
@@ -691,7 +542,7 @@ func parseHex(s string) ([]byte, error) {
 	return hex.DecodeString(s)
 }
 
-// truncHex 只打印前 n 字节，超长的包不刷屏
+// truncHex 只打印前 n 字节，超长的包不刷屏（-v 用）
 func truncHex(b []byte, n int) string {
 	if len(b) <= n {
 		return jyproto.Hex(b)

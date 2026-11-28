@@ -1,0 +1,308 @@
+package main
+
+// 服务端可调参数：全部来自 config.ini。
+//
+// 原则：**缺文件、缺段、缺键一律回落内置默认值**。
+// 服务端此前没有配置文件也能跑，加配置不能变成「少一个 ini 就起不来」。
+//
+// 键名为什么用 ASCII：私服原版 config.ini 是 GBK 编码，键名是中文
+// （`[ServerSet] 打点倍数=10`），Go 源码里的 UTF-8 字面量直接比会永远不等。
+// 所以这里同时支持两种：ASCII 键（本工程自己的写法）和 GBK 键（私服原文件）。
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// pickupMode 是自动拾取的过滤模式。
+type pickupMode int
+
+const (
+	pickupAll   pickupMode = iota // 不过滤，全部自动捡
+	pickupBlack                   // 黑名单：列出的**不**自动捡，留在地上
+	pickupWhite                   // 白名单：只有列出的自动捡
+)
+
+func (m pickupMode) String() string {
+	switch m {
+	case pickupBlack:
+		return "黑名单"
+	case pickupWhite:
+		return "白名单"
+	default:
+		return "不过滤"
+	}
+}
+
+// serverConfig 汇总服务端可调参数。
+type serverConfig struct {
+	HitMultiplier int             // 打点倍数：单杀实战 = 60 × 倍数（文档 43 §十二）
+	GateRatio     float64         // 收益门槛：怪实战 / 玩家实战 低于此值 → 无经验三件套
+	AutoPickup    bool            // 上线即开自动拾取
+	PickupMode    pickupMode      // 过滤模式
+	PickupItems   map[uint32]bool // 过滤物品集合
+	PickupSilent  bool            // true 时不刷「VIP自動撿寶﹗」
+	DefaultMobID  uint32          // 战斗默认怪：服务端尚未刷怪时的临时 mob 来源
+	Source        string          // 实际读到的配置文件；空串表示全部走默认值
+
+	// 战斗消耗与状态恢复（文档 48）
+	JingPerKill    int  // 每杀一只扣多少「精」
+	TickSeconds    int  // 状态定时器间隔（秒），0 = 关闭
+	JingRegen      int  // 每拍回多少精（饱食 > 0 时）
+	QiRegen        int  // 每拍回多少气
+	ShenRegen      int  // 每拍回多少神
+	NeiRegen       int  // 每拍回多少内力
+	FoodDrain      int  // 每拍扣多少饱食
+	WaterDrain     int  // 每拍扣多少饮水
+	StarveJingLoss int  // 饱食为 0 时每拍掉多少精
+	FoodAttrID     byte // 饱食的 0x7B attr id（0 = 不下发，未钉死）
+	WaterAttrID    byte // 饮水的 0x7B attr id（0 = 不下发）
+	RestEnabled    bool // 客栈休息是否开启
+	RestFee        int  // 住店费用（两）
+	ItemUseCheck   bool // 吃药是否校验背包数量
+}
+
+// defaultServerConfig 是官方/私服现状对应的默认值。
+func defaultServerConfig() serverConfig {
+	return serverConfig{
+		HitMultiplier: 10,   // 私服 config.ini 现值，必须与实测 600 = 60×10 对齐
+		GateRatio:     0.05, // 观测边界 0.0041(零) ~ 0.682(满额) 之间，待实测校准
+		AutoPickup:    false,
+		PickupMode:    pickupAll,
+		PickupItems:   map[uint32]bool{},
+
+		JingPerKill:    5,
+		TickSeconds:    15,
+		JingRegen:      5,
+		QiRegen:        2,
+		ShenRegen:      1,
+		NeiRegen:       1,
+		FoodDrain:      1,
+		WaterDrain:     1,
+		StarveJingLoss: 2,
+		FoodAttrID:     0x34, // 抓包钉死：过夜回包 34 01 64 …= 饱食 100
+		WaterAttrID:    0x36, // 抓包钉死：过夜回包 36 01 64 …= 饮水 100
+		RestEnabled:    true,
+		RestFee:        10,
+		ItemUseCheck:   false,
+	}
+}
+
+var cfg = defaultServerConfig()
+
+// pickupAllowed 判断某物品是否允许自动捡。
+func (c serverConfig) pickupAllowed(itemID uint32) bool {
+	switch c.PickupMode {
+	case pickupBlack:
+		return !c.PickupItems[itemID]
+	case pickupWhite:
+		return c.PickupItems[itemID]
+	default:
+		return true
+	}
+}
+
+// gbk 键名（私服 config.ini 的原始字节，GBK 编码）。
+var gbkHitMultiplier = []byte{0xB4, 0xF2, 0xB5, 0xE3, 0xB1, 0xB6, 0xCA, 0xFD} // 打点倍数
+
+// loadServerConfig 依次尝试候选路径，读到第一个存在的文件即用，其余忽略。
+// 返回实际使用的路径（空串表示全部走默认值）。
+func loadServerConfig(cands []string) string {
+	for _, p := range cands {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		cfg = defaultServerConfig()
+		applyConfig(data)
+		cfg.Source = p
+		return p
+	}
+	cfg = defaultServerConfig()
+	return ""
+}
+
+// configCandidates 返回配置文件的候选路径（按优先级）。
+func configCandidates(extra string) []string {
+	var out []string
+	if extra != "" {
+		out = append(out, extra)
+	}
+	if exe, err := os.Executable(); err == nil {
+		out = append(out, filepath.Join(filepath.Dir(exe), "config", "config.ini"))
+	}
+	out = append(out,
+		filepath.Join("cmd", "jyserver", "config", "config.ini"),
+		filepath.Join("config", "config.ini"),
+	)
+	return out
+}
+
+// applyConfig 解析 INI 文本并覆盖 cfg 的对应项。
+//
+// 支持的最小语法：`[段]`、`键=值`、`;`/`#` 注释。值两端的空白被裁掉。
+// 段名与键名都按小写比较；GBK 的「打点倍数」用字节比对。
+func applyConfig(data []byte) {
+	section := ""
+	for _, raw := range bytes.Split(data, []byte("\n")) {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 || line[0] == ';' || line[0] == '#' {
+			continue
+		}
+		if line[0] == '[' {
+			end := bytes.IndexByte(line, ']')
+			if end > 1 {
+				section = strings.ToLower(strings.TrimSpace(string(line[1:end])))
+			}
+			continue
+		}
+		eq := bytes.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := bytes.TrimSpace(line[:eq])
+		val := strings.TrimSpace(string(line[eq+1:]))
+
+		switch {
+		case bytes.Equal(key, gbkHitMultiplier) || strings.EqualFold(string(key), "hit_multiplier"):
+			if n, err := strconv.Atoi(val); err == nil && n > 0 {
+				cfg.HitMultiplier = n
+			}
+		case strings.EqualFold(string(key), "gate_ratio"):
+			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
+				cfg.GateRatio = f
+			}
+		case strings.EqualFold(string(key), "default_mob"):
+			if n, err := strconv.ParseUint(val, 10, 32); err == nil {
+				cfg.DefaultMobID = uint32(n)
+			}
+		case strings.EqualFold(string(key), "enabled"):
+			cfg.AutoPickup = truthy(val)
+		case strings.EqualFold(string(key), "silent"):
+			cfg.PickupSilent = truthy(val)
+		case strings.EqualFold(string(key), "filter_mode"):
+			switch strings.ToLower(val) {
+			case "black", "黑名单":
+				cfg.PickupMode = pickupBlack
+			case "white", "白名单":
+				cfg.PickupMode = pickupWhite
+			default:
+				cfg.PickupMode = pickupAll
+			}
+		case strings.EqualFold(string(key), "filter_items"):
+			cfg.PickupItems = parseItemSet(val)
+		case strings.EqualFold(string(key), "jing_per_kill"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.JingPerKill = n
+			}
+		case strings.EqualFold(string(key), "tick_seconds"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.TickSeconds = n
+			}
+		case strings.EqualFold(string(key), "jing_regen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.JingRegen = n
+			}
+		case strings.EqualFold(string(key), "qi_regen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.QiRegen = n
+			}
+		case strings.EqualFold(string(key), "shen_regen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.ShenRegen = n
+			}
+		case strings.EqualFold(string(key), "nei_regen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.NeiRegen = n
+			}
+		case strings.EqualFold(string(key), "food_drain"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.FoodDrain = n
+			}
+		case strings.EqualFold(string(key), "water_drain"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.WaterDrain = n
+			}
+		case strings.EqualFold(string(key), "starve_jing_loss"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.StarveJingLoss = n
+			}
+		case strings.EqualFold(string(key), "food_attr_id"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.FoodAttrID = byte(n)
+			}
+		case strings.EqualFold(string(key), "water_attr_id"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.WaterAttrID = byte(n)
+			}
+		case strings.EqualFold(string(key), "rest_enabled"):
+			cfg.RestEnabled = truthy(val)
+		case strings.EqualFold(string(key), "rest_fee"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.RestFee = n
+			}
+		case strings.EqualFold(string(key), "item_use_check"):
+			cfg.ItemUseCheck = truthy(val)
+		}
+		_ = section // 段名只用于可读性，键名已足够唯一
+	}
+}
+
+// parseNonNeg 解析非负整数；负值/非数字一律视为「没写」，保留默认。
+func parseNonNeg(s string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// truthy 解析布尔值：1/true/yes/on/开 都算真。
+func truthy(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on", "y", "开", "启用":
+		return true
+	}
+	return false
+}
+
+// parseItemSet 解析逗号/空格分隔的 itemID 列表。
+func parseItemSet(s string) map[uint32]bool {
+	out := map[uint32]bool{}
+	for _, f := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '|'
+	}) {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		n, err := strconv.ParseUint(f, 10, 32)
+		if err != nil {
+			continue
+		}
+		out[uint32(n)] = true
+	}
+	return out
+}
+
+// describeConfig 返回一行可读摘要，启动时打日志用。
+func describeConfig() string {
+	src := cfg.Source
+	if src == "" {
+		src = "（无配置文件，用内置默认）"
+	}
+	items := make([]string, 0, len(cfg.PickupItems))
+	for id := range cfg.PickupItems {
+		items = append(items, strconv.FormatUint(uint64(id), 10))
+	}
+	return fmt.Sprintf("打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
+		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v / 来源 %s",
+		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
+		len(items), cfg.PickupSilent, cfg.DefaultMobID,
+		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
+		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck, src)
+}

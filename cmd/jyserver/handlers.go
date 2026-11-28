@@ -2,12 +2,13 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
 	"jyserver/internal/jystore"
@@ -54,144 +55,14 @@ const (
 	cmdMenuAck7D  = 0x7D // 实测：点功能性 NPC 的菜单回执——回显 0x6B 的 @6 与 @21
 	cmdEnter08    = 0x08 // 实测：客户端「请求落地/进入地图」——u32 ?, u16 地图, u16 x, u16 y, u8 flag
 	cmdShop09     = 0x09 // 实测：请求商品列表；S→C 用同号回 u8 0 + N×(u32 id, u32 价)
+	cmdLearn5E    = 0x5E // 实测+私服反编译：消点（师傅 u16, 武功 u16, 投入点数 u16, …）
+	cmdAck82      = 0x82 // 官服在「打开/关闭对话框」后约 110ms 必回：u32 常量 + u16 状态（0=开 / 9=关）
 	cmdBuy0A      = 0x0A // 实测：购买——u32 物品id, u32 数量；S→C 回 u8 状态 + u32 id + u32 0
+	cmdUseItem0B  = 0x0B // 候选：使用物品（S→C 0x0B 有独立 handler，C→S 同号也挂上）
+	cmdUseItem0C  = 0x0C // 候选：使用物品（文档 11：0x0C 只有 C→S 方向）
+	cmdUseItem0E  = 0x0E // 候选：使用物品（同上）
 	cmdReply88    = 0x88 // 实测：点实体后服务端唯一的响应（6 字节，无文本）
 )
-
-// probe88 是「点实体响应」的探针序列。
-//
-// 官服实测响应恒为 `01 00 00 00 00 00`（点实体后 60ms 到达，之后没有任何文本包）——
-// 由此判断对话框正文是**客户端本地**按 id 从 TextMrg 取的，服务端只给 id。
-//
-// 下面这组候选覆盖「id 在哪一位、多宽」以及真实 TextMrg 的 id 区间（10001…），
-// 每点一次 NPC 就换一个发；谁能让对话框文字变，就说明 id 在那一位。
-var probe88 = [][]byte{
-	{0x01, 0x00, 0x00, 0x00, 0x00, 0x00}, // 官服原样（基线）
-	{0x01, 0x01, 0x00, 0x00, 0x00, 0x00}, // u32 id = 1
-	{0x01, 0x11, 0x27, 0x00, 0x00, 0x00}, // u32 id = 10001（TextMrg 第一条）
-	{0x01, 0x12, 0x27, 0x00, 0x00, 0x00}, // u32 id = 10002
-	{0x01, 0x15, 0x29, 0x00, 0x00, 0x00}, // u32 id = 10501
-	{0x01, 0x20, 0x4e, 0x00, 0x00, 0x00}, // u32 id = 20000
-	{0x01, 0x11, 0x27, 0x00, 0x00},       // 5 字节（少一字节的对照组）
-	{0x01, 0x11, 0x27},                   // 3 字节（u16 id = 0x2711 的对照组）
-}
-
-// reply88 控制点实体响应：
-//
-//	""     用官服原样载荷（01 00 00 00 00 00）
-//	其他   当作十六进制载荷发出
-var reply88 string
-
-// reply88Probe 为 true 时，每点一次实体就按 probe88 顺序换下一个载荷发。
-var reply88Probe bool
-
-var (
-	reply88Mu  sync.Mutex
-	reply88Idx int
-)
-
-// nextProbe88 返回下一个探针载荷（循环），probe 关闭时返回 nil。
-func nextProbe88() ([]byte, int) {
-	if !reply88Probe {
-		return nil, -1
-	}
-	reply88Mu.Lock()
-	defer reply88Mu.Unlock()
-	p := probe88[reply88Idx%len(probe88)]
-	n := reply88Idx
-	reply88Idx++
-	return p, n
-}
-
-// parseHexArgs 解析 "72 06 00" 或 "720600" 形式的十六进制字符串。
-func parseHexArgs(s string) ([]byte, error) {
-	s = strings.ReplaceAll(s, " ", "")
-	s = strings.ReplaceAll(s, "\t", "")
-	if len(s)%2 != 0 {
-		return nil, fmt.Errorf("十六进制长度必须为偶数")
-	}
-	out := make([]byte, len(s)/2)
-	for i := 0; i < len(out); i++ {
-		v, err := strconv.ParseUint(s[i*2:i*2+2], 16, 8)
-		if err != nil {
-			return nil, fmt.Errorf("十六进制解析失败: %v", err)
-		}
-		out[i] = byte(v)
-	}
-	return out, nil
-}
-
-// reply6B 控制对 0x6B（早先以为的点击包）的应答方式：
-//
-//	""     不回复（默认）
-//	"echo" 原样回显参数
-//	其他   当作十六进制参数发出
-var reply6B string
-
-// playAllDrama 自动连播全部剧情组（不依赖点 NPC）。
-//
-// NPC 还没能在客户端显示出来时，用这个模式也能把原版剧情完整演一遍。
-func (c *Conn) playAllDrama(intervalMS int) {
-	// 后台协程兜底：panic 会带走整个进程，这里隔离掉
-	defer func() {
-		if r := recover(); r != nil {
-			c.log.Printf("[#%d] !! 剧情协程 panic（已隔离）: %v", c.id, r)
-		}
-	}()
-	n := len(setup.drama)
-	c.log.Printf("[#%d] 自动连播 %d 组剧情，每组间隔 %d ms", c.id, n, intervalMS)
-	for i, g := range setup.drama {
-		if len(g.Nodes) == 0 {
-			continue
-		}
-		c.log.Printf("[#%d] 剧情 %d/%d「%s」（%d 句）", c.id, i+1, n, g.Title, len(g.Nodes))
-		if c.isClosed() {
-			c.log.Printf("[#%d] 连接已关闭，停止连播", c.id)
-			return
-		}
-		c.playDrama(g, setup.dramaDelay, setup.dramaWith14, setup.dramaWithA9)
-		if i < n-1 && intervalMS > 0 {
-			time.Sleep(time.Duration(intervalMS) * time.Millisecond)
-		}
-	}
-	c.log.Printf("[#%d] 全部剧情播完", c.id)
-}
-
-// nextSeqDrama 取「下一组」原版剧情。
-//
-// `-drama-seq N` 打开后：第一次点击播第 N 组，之后每点一次推进一组，
-// 原版台词走 0x14（已实测能在客户端显示）。
-func (c *Conn) nextSeqDrama() (dramaGroup, int, bool) {
-	if setup.dramaSeq < 0 || len(setup.drama) == 0 {
-		return dramaGroup{}, 0, false
-	}
-	c.mu.Lock()
-	if c.dramaSeqIdx < 0 {
-		c.dramaSeqIdx = setup.dramaSeq
-	}
-	idx := c.dramaSeqIdx
-	if idx >= len(setup.drama) {
-		c.mu.Unlock()
-		return dramaGroup{}, idx, false
-	}
-	c.dramaSeqIdx++
-	c.mu.Unlock()
-	return setup.drama[idx], idx, true
-}
-
-// advanceDrama 是「点一下 → 播下一组」的统一入口。
-func (c *Conn) advanceDrama(trigger string) {
-	g, idx, ok := c.nextSeqDrama()
-	if !ok {
-		if len(setup.drama) > 0 && setup.dramaSeq >= 0 {
-			c.log.Printf("[#%d] 剧情已播完（共 %d 组）", c.id, len(setup.drama))
-		}
-		return
-	}
-	c.log.Printf("[#%d] 剧情推进（%s）→ 第 %d 组「%s」，%d 句",
-		c.id, trigger, idx, g.Title, len(g.Nodes))
-	c.goSafe("playDrama", func() { c.playDrama(g, setup.dramaDelay, setup.dramaWith14, setup.dramaWithA9) })
-}
 
 // handleMove06 处理 cmd=0x06 —— 客户端移动报点。
 //
@@ -203,68 +74,26 @@ func (c *Conn) advanceDrama(trigger string) {
 // 与客户端左下角显示的坐标完全一致）。
 func handleMove06(c *Conn, args []byte) {
 	if len(args) < 8 {
-		c.log.Printf("[#%d] 移动报点 0x06 太短: %s", c.id, jyproto.Hex(args))
+		c.log.Printf("[#%d] 移动报点 0x06 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	x := uint16(args[0]) | uint16(args[1])<<8
 	y := uint16(args[2]) | uint16(args[3])<<8
 	x2 := uint16(args[4]) | uint16(args[5])<<8
 	y2 := uint16(args[6]) | uint16(args[7])<<8
-	dir := uint16(0)
-	if len(args) >= 12 {
-		dir = uint16(args[10]) | uint16(args[11])<<8
-	}
 	c.mu.Lock()
 	c.lastX, c.lastY = x, y
-	needScene := setup.npcsFollow && !c.sceneSent && len(setup.npcs) > 0
-	if needScene {
-		c.sceneSent = true
-	}
-	c.mu.Unlock()
-	c.log.Printf("[#%d] 移动报点 (%d,%d) → (%d,%d) dir=%d", c.id, x, y, x2, y2, dir)
-
-	// 实时落库（节流到每 2 秒最多一次）：下次登录（甚至服务端重启后）都能回到这里
-	c.mu.Lock()
 	curMap := c.lastMap
 	c.mu.Unlock()
+
+	// 实时落库（节流到每 2 秒最多一次）：下次登录（甚至服务端重启后）都能回到这里
 	c.persistPos(curMap, x2, y2)
-
-	// 等客户端自己报出真实坐标后，再把 NPC 放到它旁边。
-	// 为什么需要：客户端不一定接受 0x1E 里的坐标（实测有时用本地缓存位置），
-	// 用固定 -npcs-at 会放到屏幕外，表现为"NPC 没出现"。
-	if needScene {
-		anchor := fmt.Sprintf("%d,%d", x, y)
-		list, e := applyNpcAnchor(setup.npcs, anchor)
-		if e != nil {
-			c.log.Printf("[#%d] 按实际坐标 %s 铺 NPC 失败: %v", c.id, anchor, e)
-			return
-		}
-		c.log.Printf("[#%d] 收到实际坐标 (%d,%d)，据此下发 NPC", c.id, x, y)
-		if err := c.sendNPCScene(list); err != nil {
-			c.log.Printf("[#%d] 下发 NPC 场景失败: %v", c.id, err)
-		}
-	}
-}
-
-// goSafe 起一个带 panic 隔离的后台协程。
-//
-// Go 里任何一个 goroutine panic 都会让**整个进程**退出，
-// 而服务端要长期跑，所以所有后台任务都从这里走。
-func (c *Conn) goSafe(name string, fn func()) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				c.log.Printf("[#%d] !! 后台任务 %s panic（已隔离，服务端继续）: %v", c.id, name, r)
-			}
-		}()
-		fn()
-	}()
 }
 
 // applyEvent 执行一条事件，并生成一句给玩家看的反馈。
 //
-// 事件脚本（data\事件.csv）只有「标记/物品/属性/武功/验证」这类**效果**，
-// 没有台词——台词在剧情树里。所以这里返回的是"发生了什么"，不是对白。
+// 事件脚本（data/事件.csv）只有「标记/物品/属性/武功/验证」这类**效果**，
+// 没有台词。所以这里返回的是"发生了什么"，不是对白。
 func applyEvent(st *jyevents.State, e *jyevents.Event) string {
 	name := e.Name
 	if name == "" {
@@ -292,46 +121,9 @@ func applyEvent(st *jyevents.State, e *jyevents.Event) string {
 	return b.String()
 }
 
-// nearestEntity 在已知 NPC 表里找离玩家最近的一个实体。
-//
-// 为什么要它：这套客户端点 NPC 只发 `0x71 01 00`（2 字节，**不带实体 id**），
-// 而事件表是按 (地图, 事件id/实体id) 索引的。既然玩家点之前一定站得离目标最近，
-// 就用最近邻推断他点的是谁。
-func (c *Conn) nearestEntity() (uint32, bool) {
-	if len(setup.npcs) == 0 {
-		return 0, false
-	}
-	c.mu.Lock()
-	px, py := c.lastX, c.lastY
-	c.mu.Unlock()
-	best := uint32(0)
-	bestD := -1
-	for _, d := range setup.npcs {
-		dx := int(d.X) - int(px)
-		dy := int(d.Y) - int(py)
-		dist := dx*dx + dy*dy
-		if bestD < 0 || dist < bestD {
-			bestD, best = dist, d.ID
-		}
-	}
-	// 太远就不算（400 单位 ≈ 4 格屏幕距离）
-	if bestD > 400*400 {
-		return 0, false
-	}
-	return best, true
-}
-
 // runEvent 查 (地图, 事件id) 对应的事件并**执行**它，再把结果回给客户端。
-//
-// 这是「点 NPC → 查事件表 → 发物品/学武学/加属性」的那条链路。
-// 事件状态（标记/物品/属性/武学）存在连接上，同一会话内持续累计。
-func (c *Conn) runEvent(ent uint32) { c.runEventOn(setup.eventMap, ent) }
+func (c *Conn) runEvent(ent uint32) { c.runEventOn(eventMapDefault, ent) }
 
-// learnFromMaster 处理「向师傅学武」。
-//
-// 目前只知道师傅的(地图,坐标,事件编号)，不知道客户端学武的请求包格式，
-// 所以最小实现：把该武学记进事件状态（存档会持久化），并发一条系统讯息确认。
-// 真机验证后如果发现客户端有专门的请求包，再替换这里。
 // buildSkill70 构造 S→C 0x70 武学面板更新包（12 字节）。
 //
 // 客户端 handler FUN_0067a600 的读法（已反编译坐实）：
@@ -346,8 +138,8 @@ func (c *Conn) runEvent(ent uint32) { c.runEventOn(setup.eventMap, ent) }
 func buildSkill70(skillID uint16, level uint16, exp uint32) []byte {
 	a, b := skillID, uint16(0)
 	p := make([]byte, 12)
-	p[0], p[1] = byte(a), byte(a>>8) // 待定字段（客户端写进 DAT+0x52）
-	p[2], p[3] = byte(b), byte(b>>8) // 待定字段（客户端写进 DAT+0x4a）
+	p[0], p[1] = byte(a), byte(a>>8)
+	p[2], p[3] = byte(b), byte(b>>8)
 	p[4], p[5] = byte(skillID), byte(skillID>>8)
 	p[6], p[7] = byte(level), byte(level>>8)
 	p[8] = byte(exp)
@@ -357,6 +149,33 @@ func buildSkill70(skillID uint16, level uint16, exp uint32) []byte {
 	return p
 }
 
+// registerMasterSkills 把师傅教的武功「注册」进角色技能表，返回技能名列表。
+//
+// D0 实测（2026-11-26）：Skills 存的是角色实际等级（少林长拳 3 级、少林身法 39 级），
+// 师傅.csv 的 Level 是该师傅能教的**上限**，不是初始等级。
+// 旧代码直接 `Skills[skill] = sk.Level` 会把新武功设成 100 级，
+// 于是 handleLearn5E 立刻判「已达上限」，永远消不了点。
+// 因此：已有存档等级必须保留，新武功从 0 起步；上限由 handleLearn5E
+// 从 setup.masterSkills 的 Level 独立校验。
+func registerMasterSkills(st *jyevents.State, skills []masterSkill) []string {
+	names := make([]string, 0, len(skills))
+	if st == nil {
+		return names
+	}
+	if st.Skills == nil {
+		st.Skills = make(map[int]int)
+	}
+	for _, sk := range skills {
+		if _, exists := st.Skills[int(sk.SkillCode)]; !exists {
+			st.Skills[int(sk.SkillCode)] = 0
+		}
+		names = append(names, sk.SkillName)
+	}
+	return names
+}
+
+// learnFromMaster 处理「向师傅学武」：把该师傅在 师傅.csv 里的武功记进事件状态
+// （存档会持久化），发一条系统讯息，并用 0x70 把武学面板写进客户端。
 func (c *Conn) learnFromMaster(m *master) {
 	if m == nil {
 		return
@@ -366,11 +185,12 @@ func (c *Conn) learnFromMaster(m *master) {
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
 	}
-	names := make([]string, 0, len(skills))
-	for _, sk := range skills {
-		c.evState.Skills[int(sk.SkillCode)] = sk.Level
-		names = append(names, sk.SkillName)
+	// 金钱必须以「下发给客户端的 0x1E 里那个值」为准，否则两边不一致：
+	// 事件引擎从 0 开始被扣成负数，而客户端面板显示 100000。
+	if setup.money >= 0 {
+		c.evState.Attrs["金钱"] = int(setup.money)
 	}
+	names := registerMasterSkills(c.evState, skills)
 	if len(skills) == 0 {
 		key := int(m.ItemID)
 		if key == 0 {
@@ -386,9 +206,9 @@ func (c *Conn) learnFromMaster(m *master) {
 	} else {
 		c.log.Printf("[#%d] 学武：%s（师傅 ID %d）在 师傅.csv 里没有记录", c.id, m.Name, m.ItemID)
 	}
+
 	// 客户端是 Big5，发出去的文本必须是繁体，否则会整条发不出去。
-	// 名字优先用 师傅.csv 里的（= 客户端显示的名字）；masters_tech 那份是外挂数据，
-	// 同一个 NPC 名字可能不同（例：外挂叫「王虎」，客户端叫「蒋从良」）。
+	// 名字优先用 师傅.csv 里的（= 客户端显示的名字）。
 	displayName := m.Name
 	if len(skills) > 0 && skills[0].MasterName != "" {
 		displayName = skills[0].MasterName
@@ -400,27 +220,251 @@ func (c *Conn) learnFromMaster(m *master) {
 		text += "一式"
 	}
 	text += "，已記入武學。"
-	safe := jyproto.SanitizeForBig5(text)
-	if p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, safe); err == nil {
+	if p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, jyproto.SanitizeForBig5(text)); err == nil {
 		_ = c.send(0x14, p)
-		c.log.Printf("[#%d] 学武提示已发送: %s", c.id, safe)
-	} else {
-		c.log.Printf("[#%d] 学武提示发送失败: %v", c.id, err)
 	}
 
-	// 关键：发 0x70 把每门武学写进客户端的武学面板（之前只写存档，面板一直是空的）。
-	// 等级先给 1（刚学到手），熟练度 0；待定字段（@0/@2）先按「技能id / 0」猜，实测再调。
-	for _, sk := range skills {
-		if !setup.skill70 {
-			break
-		}
-		p := buildSkill70(uint16(sk.SkillCode), 1, 0)
-		if err := c.send(0x70, p); err != nil {
-			c.log.Printf("[#%d] 发 0x70 技能 %d 失败: %v", c.id, sk.SkillCode, err)
-		} else {
-			c.log.Printf("[#%d] 已发 0x70：技能 %d「%s」等级 1", c.id, sk.SkillCode, sk.SkillName)
+	// 关键：整表重发一次「已学武学」（0xAA + 0x70），否则客户端面板与
+	// 消点窗口右栏都不会出现刚学到的武功（见 skillsync.go）。
+	c.sendSkillList()
+
+	// 立刻落库：只靠断线存档的话，玩家直接关窗口就白学了。
+	c.saveNow("学武")
+}
+
+// handleLearn5E 处理 C→S 0x5E —— 消点（向师傅学武 / 投入学习点数）。
+//
+// 为什么确定 0x5E 是消点：私服 `服务端.exe` 的收包分派器 FUN_005f8f04 在
+// 第 1778 行 `strcmp(字段[3], "5E")` 命中后唯一调用 FUN_006ef0f0，而该函数里的
+// 字符串是「消点地图不对！」「超过消点级数」「无此师傅代码..」「已达到消点最大等级」
+// 「超过熟练度最大天书!」——见 逆向分析-32 §十、_re/out/sf_xiaodian_FUN_006ef0f0.c。
+//
+// 字段布局（官服 learn6.pcapng 63.06s 那一帧，11 字节，与私服解析顺序一致）：
+//
+//	DA 59 → u16@0 = 23002 = 马钰（师傅.csv 的 ID）
+//	46 1F → u16@2 = 8006  = 基本内功（马钰确实教它；且落在私服判断的
+//	                        0x1F41~0x1F51「基本武学」区间内）
+//	01 00 → u16@4 = 1     = 本次投入点数
+//	51 01 → u16@6 = 337   = 语义未定（剩余点数？熟练度？）→ 不读、不依赖
+//	00 00 00               = 尾部 3 字节，语义未定
+//
+// 回包 0x68（12 字节）也被同一份抓包坐实：服务端 63.16s 回
+//
+//	46 1F | 02 00 | 09 00 00 00 | 62 00 | FD 00
+//	武功    等级 2   熟练度 9      剩余 98  未定 253
+//
+// 即「武功代码 / 消点后等级 / 熟练度 u32 / 剩余学习点数 / 记录+0x88」。
+//
+// === D0 私服实测（2026-11-26，账号 332211 在少林点慧真 10029）===
+// 两次消点、两组不同会话密钥，字段布局与官服逐字节吻合：
+//
+//	C→S 0x5E  2d 27 | eb 03 | 01 00 | 2c 00 00 00 6e
+//	            师傅10029  少林身法1003  投1
+//	S→C 0x68  eb 03 | 27 00 | 1c 86 00 00 | c7 af | 92 db
+//	            少林身法  等级39   熟练度34332   剩余44999  固定0xDB92
+//
+//	C→S 0x5E  2d 27 | ee 03 | 01 00 | 31 00 00 00 20
+//	            师傅10029  少林长拳1006  投1
+//	S→C 0x68  ee 03 | 03 00 | 34 00 00 00 | c6 af | 92 db
+//	            少林长拳  等级3    熟练度52     剩余44998  固定0xDB92
+//
+// 由此坐实：u16@0=师傅代码(=DB master)、u16@2=武功代码(=武学系数.csv ID)、u16@4=投点；
+// 0x68 的 u16@8=剩余点数 0xAFC7=44999→0xAFC6=44998（每消1点减1，基线=study_count=45000）、
+// u16@10=**当前精**（D0 两次都是 0xDB92=56210，因为那角色当时精就是 56210；
+// 官服样本 0xFD=253 同理。早期误判为「固定 0xDB92」，硬发会让面板精跳到 56210）。
+//
+// 0x68 的 u32@4 不是「武功存量」而是**本级剩余熟练度**：投点先按「悟性/2」换成熟练度，
+// 够 need(级)=（级+1)³×武学系数 才升 1 级并扣掉该级阈值。公式与三组真机样本
+// 逐项吻合，见 learn.go 顶部注释与 learn_test.go。0x5E u16@6（44→49）语义仍未定，不读、不依赖。
+func handleLearn5E(c *Conn, args []byte) {
+	if len(args) < 6 {
+		c.log.Printf("[#%d] 0x5E 消点包太短（%d 字节）", c.id, len(args))
+		return
+	}
+	masterID := uint32(args[0]) | uint32(args[1])<<8
+	skill := uint32(args[2]) | uint32(args[3])<<8
+	pts := int(uint16(args[4]) | uint16(args[5])<<8)
+
+	tgt, terr := resolveLearnTarget(setup.masterSkills[masterID], c.lastMap, skill,
+		skillNameOf(skill), skillMaxLevelOf(skill))
+	switch terr {
+	case nil:
+	case errNoSuchMaster:
+		c.log.Printf("[#%d] 0x5E 拒绝：无此师傅代码 %d（师傅.csv 查不到）", c.id, masterID)
+		return
+	case errLearnWrongMap:
+		c.log.Printf("[#%d] 0x5E 拒绝：消点地图不对（师傅 %s 不在当前地图 %d）",
+			c.id, tgt.MasterName, c.lastMap)
+		return
+	default:
+		c.log.Printf("[#%d] 0x5E 拒绝：未知武功 %d（武学系数.csv 查不到，无法定上限）", c.id, skill)
+		return
+	}
+
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	cur, ok := c.evState.Skills[int(skill)]
+	if !ok {
+		cur = 0
+	}
+	left, has := c.evState.Attrs["学习点数"]
+	if !has {
+		left = studyPoints
+	}
+	c.mu.Unlock()
+
+	if pts <= 0 {
+		pts = 1
+	}
+	if tgt.Limit > 0 && cur >= tgt.Limit {
+		c.log.Printf("[#%d] 0x5E 拒绝：%s 已达消点上限 %d 级", c.id, tgt.SkillName, tgt.Limit)
+		return
+	}
+	if left < pts {
+		c.log.Printf("[#%d] 0x5E 拒绝：学习点数不足（剩 %d，要 %d）", c.id, left, pts)
+		return
+	}
+
+	// 官服：投点先换成熟练度（每点 = 悟性/2），熟练度攒够本级阈值才升 1 级。
+	// 旧实现「1 点 1 级」是错的，见 learn.go 顶部的静态依据与三个真机样本。
+	wis := c.wisdom()
+	gain := learnGain(pts, wis)
+	coef := skillCoefOf(skill)
+
+	expKey := skillExpKey(int(skill))
+	c.mu.Lock()
+	exp0 := c.evState.Attrs[expKey]
+	c.mu.Unlock()
+
+	next, expLeft := applyLearnExp(cur, exp0, gain, tgt.Limit, coef)
+	left -= pts
+
+	c.mu.Lock()
+	c.evState.Skills[int(skill)] = next
+	c.evState.Attrs[expKey] = expLeft
+	c.evState.Attrs["学习点数"] = left
+	c.mu.Unlock()
+
+	// 0x68 末 2 字节回的是「当前精」，客户端拿它刷新面板。
+	// 早期当成固定 0xDB92，导致一消点面板精就变成 56210（上限仍是 260）。
+	jing := c.vSnapshot().Jing
+	p := buildSkill68(uint16(skill), uint16(next), uint32(expLeft), uint16(left),
+		uint16(clampInt(jing, 0, 0xFFFF)))
+	if err := c.send(0x68, p); err != nil {
+		c.log.Printf("[#%d] 回 0x68 失败: %v", c.id, err)
+		return
+	}
+	capSrc := "师傅课表"
+	if !tgt.Taught {
+		capSrc = "武学系数上限"
+	}
+	c.log.Printf("[#%d] 消点 %s（%d，上限 %d，%s）：投 %d 点 × 悟性 %d / 2 = 熟练度 +%d（系数 %.2f，%d 级需 %d）→ %d → %d 级，熟练度 %d，剩学习点数 %d",
+		c.id, tgt.SkillName, skill, tgt.Limit, capSrc, pts, wis, gain, coef,
+		cur, skillNeedExp(cur, coef), cur, next, expLeft, left)
+
+	// 消点结果立刻落库（等级 + 熟练度 + 剩余学点都在 evState 里）。
+	c.saveNow("消点")
+}
+
+// 消点请求的三种拒绝原因（对应私服 FUN_006ef0f0 里的三句提示）。
+var (
+	errNoSuchMaster  = errors.New("无此师傅代码")
+	errLearnWrongMap = errors.New("消点地图不对")
+	errUnknownSkill  = errors.New("武学系数.csv 无此武功")
+)
+
+// learnTarget 是一次 0x5E 消点请求解析后的结果。
+type learnTarget struct {
+	MasterName string
+	SkillName  string
+	Limit      int  // 等级上限，0 = 不限
+	Taught     bool // 该武功是否列在这位师傅的授课清单里
+}
+
+// resolveLearnTarget 判定「这次消点能不能投、最多投到几级」。
+//
+// 只校验三件事：师傅存在、师傅与玩家同图、能查到这门武功的等级上限。
+// **不再校验「这位师傅教不教这门武功」**——消点是给**已学武学**投学点：
+// 客户端消点窗口右栏列的是全部已学武学（0xAA 那张表），玩家在任意师傅处都能
+// 给它们投点，基本武功尤其如此（蒋从良教 8004/8006/8008/8015，玩家却可以拿
+// 8014 基本暗器来投）。私服 FUN_006ef0f0 的错误串也只有「无此师傅代码 /
+// 消点地图不对 / 超过消点级数 / 已达到消点最大等级 / 超过熟练度最大天书」，
+// 没有「此师傅不教该武功」这一类，说明原版本来就不做这个组合校验。
+//
+// 上限来源：师傅.csv 列了这一课 → 用该行的级数（准确，代表师傅能带到的层次）；
+// 没列 → 用 武学系数.csv 的 MaxLevel 兜底。
+func resolveLearnTarget(masters []masterSkill, playerMap uint16, skill uint32,
+	skillName string, skillMaxLevel int) (learnTarget, error) {
+	if len(masters) == 0 {
+		return learnTarget{}, errNoSuchMaster
+	}
+	t := learnTarget{MasterName: masters[0].MasterName, SkillName: skillName}
+	if m := masters[0].Map; m != 0 && playerMap != 0 && m != playerMap {
+		return t, errLearnWrongMap
+	}
+	for i := range masters {
+		if masters[i].SkillCode == skill {
+			t.Taught = true
+			t.Limit = masters[i].Level
+			if masters[i].SkillName != "" {
+				t.SkillName = masters[i].SkillName
+			}
+			return t, nil
 		}
 	}
+	if skillMaxLevel <= 0 {
+		return t, errUnknownSkill
+	}
+	t.Limit = skillMaxLevel
+	return t, nil
+}
+
+// skillMaxLevelOf 取 武学系数.csv 的 MaxLevel；查不到返回 0。
+func skillMaxLevelOf(skill uint32) int {
+	if setup.tables == nil {
+		return 0
+	}
+	if sc, ok := setup.tables.Skill(skill); ok && sc != nil {
+		return int(sc.MaxLevel)
+	}
+	return 0
+}
+
+// skillNameOf 取 武学系数.csv 里的武功名（日志用），查不到退回编号。
+func skillNameOf(skill uint32) string {
+	if setup.tables != nil {
+		if sc, ok := setup.tables.Skill(skill); ok && sc != nil {
+			if sc.Name != "" {
+				return sc.Name
+			}
+			if sc.GBKName != "" {
+				return sc.GBKName
+			}
+		}
+	}
+	return fmt.Sprintf("武功%d", skill)
+}
+
+// buildSkill68 构造 S→C 0x68 消点结果包（12 字节）。
+// 字段：u16 武功代码 / u16 新等级 / u32 熟练度 / u16 剩余学习点数 / u16 当前精
+func buildSkill68(skillID, level uint16, exp uint32, ptsLeft, jing uint16) []byte {
+	p := make([]byte, 12)
+	p[0], p[1] = byte(skillID), byte(skillID>>8)
+	p[2], p[3] = byte(level), byte(level>>8)
+	p[4], p[5] = byte(exp), byte(exp>>8)
+	p[6], p[7] = byte(exp>>16), byte(exp>>24)
+	p[8], p[9] = byte(ptsLeft), byte(ptsLeft>>8)
+	p[10], p[11] = byte(jing), byte(jing>>8)
+	return p
+}
+
+// skillExpKey 返回某武功熟练度在 evState.Attrs 里的键。
+// D0 实测 0x68 的熟练度是「该武功独立存量」（不同武功值完全不同），
+// 故按武功代码分开存，随 Attrs 一起持久化；新武功没有记录时为 0。
+func skillExpKey(skill int) string {
+	return "熟练度_" + itoa(skill)
 }
 
 // runEventOn 与 runEvent 相同，但地图 id 由调用方给（0x6B 包里带着当前地图）。
@@ -449,9 +493,6 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 
 	// 反馈走 0x14 sub=3（系统讯息，已实测可显示）
 	safe := jyproto.SanitizeForBig5(text)
-	if safe != text {
-		c.log.Printf("[#%d] 文本含 Big5 外字符，已规范化: %q → %q", c.id, text, safe)
-	}
 	if p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, safe); err == nil {
 		if err := c.send(0x14, p); err != nil {
 			c.log.Printf("[#%d] 事件反馈发送失败: %v", c.id, err)
@@ -475,47 +516,24 @@ func buildSetPos08(mapID, x, y uint16, flag byte) []byte {
 
 // sendSceneEntry 下发"落地"序列。
 //
-// 两份抓包记录的顺序**不一致**，所以做成开关（`-scene-order`）：
+// 顺序取自 npc_live3 抓包 / 逆向分析-29：
 //
-//	official（默认，npc_live3 抓包 / 逆向分析-29）：
-//	    89(02) → 08(地图,x,y,flag) → 3D → 42 → B9(01) → [0xBA] → 31
-//	legacy（shop_tp 抓包 / 旧实现）：
-//	    08 → 31 → 3D → 42 → B9(01) → [0xBA] → 89(02)
+//	89(02) → 08(地图,x,y,flag) → 3D → 42 → B9(01) → 31
 //
-// 语义上 official 更合理：0x89 是「场景切换开始」，0x31 是「场景就绪」，
-// 就绪必须最后发。旧顺序把 0x31 提前，客户端可能在拿到落点前就认为场景已就绪，
-// 从而一直停在门口反复请求换图。
+// 语义上 0x89 是「场景切换开始」，0x31 是「场景就绪」，就绪必须最后发。
+// （旧的 legacy 顺序把 0x31 提前，客户端可能在拿到落点前就认为场景已就绪，
+// 从而一直停在门口反复请求换图，所以那条分支已删除。）
 func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	pos := buildSetPos08(mapID, x, y, flag)
-	sendBA := func() {
-		if len(setup.npcs) > 0 {
-			_ = c.send(0xBA, buildEntityListBA(setup.npcs))
-		}
+	_ = c.send(cmdSceneMark, []byte{0x02}) // 89(02) 场景切换开始
+	if err := c.send(cmdSetPos08, pos); err != nil {
+		c.log.Printf("[#%d] 回 0x08 失败: %v", c.id, err)
+		return
 	}
-
-	if setup.sceneOrder == "legacy" {
-		if err := c.send(cmdSetPos08, pos); err != nil {
-			c.log.Printf("[#%d] 回 0x08 失败: %v", c.id, err)
-			return
-		}
-		_ = c.send(cmdSceneOK, nil)
-		_ = c.send(0x3D, nil)
-		_ = c.send(0x42, nil)
-		_ = c.send(0xB9, []byte{0x01})
-		sendBA()
-		_ = c.send(cmdSceneMark, []byte{0x02})
-	} else {
-		_ = c.send(cmdSceneMark, []byte{0x02}) // 89(02) 场景切换开始
-		if err := c.send(cmdSetPos08, pos); err != nil {
-			c.log.Printf("[#%d] 回 0x08 失败: %v", c.id, err)
-			return
-		}
-		_ = c.send(0x3D, nil)
-		_ = c.send(0x42, nil)
-		_ = c.send(0xB9, []byte{0x01})
-		sendBA()
-		_ = c.send(cmdSceneOK, nil) // 31 场景就绪（最后）
-	}
+	_ = c.send(0x3D, nil)
+	_ = c.send(0x42, nil)
+	_ = c.send(0xB9, []byte{0x01})
+	_ = c.send(cmdSceneOK, nil) // 31 场景就绪（最后）
 
 	c.mu.Lock()
 	c.prevMap = c.lastMap
@@ -523,8 +541,8 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	c.lastMap = mapID
 	c.lastX, c.lastY = x, y
 	c.mu.Unlock()
-	c.log.Printf("[#%d] 已下发落地序列（%s）：地图 %d (%d,%d) flag=0x%02X",
-		c.id, setup.sceneOrder, mapID, x, y, flag)
+	c.log.Printf("[#%d] 已下发落地序列：地图 %d (%d,%d) flag=0x%02X",
+		c.id, mapID, x, y, flag)
 }
 
 // bounceBlocked 判断这次换图请求是不是「刚落地就想弹回上一张图」的振荡。
@@ -548,14 +566,13 @@ func (c *Conn) bounceBlocked(mp uint16) bool {
 // 选传送目的地后客户端就发它（例如古墓派：地图 4000，坐标 4872,1656）。
 func handleEnter08(c *Conn, args []byte) {
 	if len(args) < 11 {
-		c.log.Printf("[#%d] 落地请求 0x08 太短: %s", c.id, jyproto.Hex(args))
+		c.log.Printf("[#%d] 落地请求 0x08 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	mp := uint16(args[4]) | uint16(args[5])<<8
 	x := uint16(args[6]) | uint16(args[7])<<8
 	y := uint16(args[8]) | uint16(args[9])<<8
 	flag := args[10]
-	c.log.Printf("[#%d] 落地请求 0x08 → 地图 %d (%d,%d) flag=0x%02X", c.id, mp, x, y, flag)
 	c.sendSceneEntry(mp, x, y, flag)
 }
 
@@ -564,12 +581,12 @@ func handleEnter08(c *Conn, args []byte) {
 // 官服实测（走路过界那次）：
 //
 //	C→S  5D f1 0a 3e 12 22 06 01 02 00 00 00 73   → 目的地 地图 2801 (4670,1570)
-//	S→C  89(02) → 08(f1 0a 3e 12 22 06 01) → 3D → 42 → B9(01) → BA → 31
+//	S→C  89(02) → 08(f1 0a 3e 12 22 06 01) → 3D → 42 → B9(01) → 31
 //
 // 这条链路同时覆盖"走路到地图边界"和"点传送员"两种情况。
 func handleTeleport5D(c *Conn, args []byte) {
 	if len(args) < 6 {
-		c.log.Printf("[#%d] 换地图请求 0x5D 太短: %s", c.id, jyproto.Hex(args))
+		c.log.Printf("[#%d] 换地图请求 0x5D 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	mp := uint16(args[0]) | uint16(args[1])<<8
@@ -593,14 +610,13 @@ func handleTeleport5D(c *Conn, args []byte) {
 	}
 	c.mu.Unlock()
 	if dup {
-		c.log.Printf("[#%d] 换图请求 0x5D → 地图 %d (%d,%d) 是 %v 内的重复请求，忽略", c.id, mp, x, y, time.Since(c.last5DAt))
+		c.log.Printf("[#%d] 换图请求 0x5D → 地图 %d (%d,%d) 800ms 内重复，忽略", c.id, mp, x, y)
 		return
 	}
 	// 关菜单兜底：下发 NPC 菜单后 2 秒内，客户端可能因为「離開」而顺手发一次换图
 	//（角色走到门口）。实测这会把人弹出地图，所以这段时间内的换图请求直接忽略。
 	c.mu.Lock()
 	menuAgo := time.Since(c.menuSentAt)
-	fromMap := c.lastMap
 	c.mu.Unlock()
 	if !c.menuSentAt.IsZero() && menuAgo < 2*time.Second {
 		c.log.Printf("[#%d] 换图请求 0x5D → 地图 %d 被拦下（刚下发菜单 %v 前，疑似關菜單副作用）",
@@ -611,12 +627,8 @@ func handleTeleport5D(c *Conn, args []byte) {
 	// 默认**原样回显** —— 官服实测就是回显：
 	//   C→S 0x5D f2 0a 6e 00 72 01 05（地图 2802 坐标 110,370）
 	//   S→C 0x08 f2 0a 6e 00 72 01 05（完全相同）
-	// 之前我们擅自把"触发点"翻译成板块表的"落点"，结果进钱庄(2827)时
-	// 角色被丢到 (3568,1873) 这种地图外的坐标上卡死。默认改回回显。
-	c.log.Printf("[#%d] 换地图请求 0x5D → 地图 %d 坐标 (%d,%d) flag=0x%02X（原样回显）",
-		c.id, mp, x, y, flag)
+	// 把"触发点"翻译成板块表的"落点"会让角色被丢到地图外的坐标上卡死。
 	c.sendSceneEntry(mp, x, y, flag)
-	_ = fromMap // 保留变量供将来做板块表翻译
 }
 
 // handleBoundary6F 处理 cmd=0x6F —— 走到地图边界，请求切换地图。
@@ -627,23 +639,19 @@ func handleTeleport5D(c *Conn, args []byte) {
 //	           u32 ?=702  │ 地图 3000 │ x=225 │ y=7    │ 尾 7 字节
 //
 // 结构 = u32 ? │ u16 地图 │ u16 x │ u16 y │ 尾……（地图/x/y 偏移与 0x08 一致）。
-// 之前（逆向分析-00 §三十一）把它误标为「选择 NPC 菜单项」，实为换图。
 func handleBoundary6F(c *Conn, args []byte) {
 	if len(args) < 10 {
-		c.log.Printf("[#%d] 换图请求 0x6F 太短: %s", c.id, jyproto.Hex(args))
+		c.log.Printf("[#%d] 换图请求 0x6F 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	mp := uint16(args[4]) | uint16(args[5])<<8
 	x := uint16(args[6]) | uint16(args[7])<<8
 	y := uint16(args[8]) | uint16(args[9])<<8
-	flag := byte(0x01)
 	if c.bounceBlocked(mp) {
 		c.log.Printf("[#%d] 换图请求 0x6F → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
 		return
 	}
-	c.log.Printf("[#%d] 换图请求 0x6F → 地图 %d (%d,%d) flag=0x%02X（%d 字节）",
-		c.id, mp, x, y, flag, len(args))
-	c.sendSceneEntry(mp, x, y, flag)
+	c.sendSceneEntry(mp, x, y, 0x01)
 }
 
 // handleClick71 处理 cmd=0x71 —— **实测的「点实体」请求**。
@@ -652,268 +660,246 @@ func handleBoundary6F(c *Conn, args []byte) {
 // `88 01 00 00 00 00`，之后再无文本包。所以：
 //   - 0x88 是点实体的唯一响应
 //   - 对话框正文由客户端本地按 id 查表渲染
-//
-// 这里把 0x88 做成可配置 + 探针，用来验证「id 到底在哪一位」。
 func handleClick71(c *Conn, args []byte) {
-	var ent uint32
-	if len(args) >= 4 {
-		ent = uint32(args[0]) | uint32(args[1])<<8 | uint32(args[2])<<16 | uint32(args[3])<<24
-	} else if len(args) >= 2 {
-		ent = uint32(args[0]) | uint32(args[1])<<8
-	}
-	c.log.Printf("[#%d] 点实体请求 0x71 参数=%s（解析 id=%d）", c.id, jyproto.Hex(args), ent)
-
-	var payload []byte
-	if p, idx := nextProbe88(); p != nil {
-		payload = p
-		c.log.Printf("[#%d] 探针 #%d → 回 0x88 %s", c.id, idx, jyproto.Hex(p))
-	} else if reply88 != "" {
-		b, err := parseHexArgs(reply88)
-		if err != nil {
-			c.log.Printf("[#%d] -reply-88 参数错误: %v", c.id, err)
-			return
-		}
-		payload = b
-	} else {
-		payload = []byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00} // 官服原样
-	}
-	if err := c.send(cmdReply88, payload); err != nil {
+	if err := c.send(cmdReply88, []byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00}); err != nil {
 		c.log.Printf("[#%d] 回 0x88 失败: %v", c.id, err)
 		return
 	}
-	c.record("S2C", cmdReply88, payload)
-
-	// 事件链路：载荷带 4 字节实体 id 就用它，否则用"离玩家最近的 NPC"推断
+	// 载荷里带 4 字节实体 id 时，顺手查一次事件表（0x71 通常只有 2 字节）
 	if len(args) >= 4 {
+		ent := uint32(args[0]) | uint32(args[1])<<8 | uint32(args[2])<<16 | uint32(args[3])<<24
 		c.runEvent(ent)
-	} else if setup.events != nil {
-		if id, ok := c.nearestEntity(); ok {
-			c.log.Printf("[#%d] 0x71 未带实体 id，按最近邻推断为 %d", c.id, id)
-			c.runEvent(id)
-		} else {
-			c.log.Printf("[#%d] 0x71 未带实体 id，附近也没有已知 NPC，跳过事件", c.id)
-		}
 	}
-
-	// 点一次 NPC 就播下一组原版台词
-	c.advanceDrama("0x71 点实体")
 }
 
-// handleClick6B 处理 cmd=0x6B（点击实体 / NPC）。
+// clickReq 是 C→S 0x6B（点 NPC / 选对话项）的结构化视图。
 //
-// 实测：客户端点一次 NPC 只发一次 0x6B，之后不再发包，
-// 说明它在等服务端响应。参数首个 u32 是实体 ID。
-func handleClick6B(c *Conn, args []byte) {
-	var ent uint32
-	if len(args) >= 4 {
-		ent = uint32(args[0]) | uint32(args[1])<<8 |
-			uint32(args[2])<<16 | uint32(args[3])<<24
-	}
-	// 官服实测 23 字节结构：u32 实体id │ u16 地图 │ u16 ? │ u32 ? │ u16 ? │ i32 ? │ u8 01 │ u16 ? │ u32 ?
-	// 地图取包里那个（不是 -event-map 的固定值），否则跨图后查不到事件。
-	mapID := setup.eventMap
-	if len(args) >= 6 {
-		mapID = int(uint16(args[4]) | uint16(args[5])<<8)
-	}
-	c.log.Printf("[#%d] 点击实体 0x6B id=%d 地图=%d args=%s", c.id, ent, mapID, jyproto.Hex(args))
-
-	// 官服实测 + 反编译 FUN_00688a90 确认：
-	//   0x7D = [u16le npcId] + [N × u16le 菜单选项]，N = (总长-2)/2
-	//   0 个选项 → 客户端播本地台词表；有选项 → 直接建菜单。
-	//
-	// 实测：0 选项时客户端要播台词表，而我们没下发过台词（表是空的），
-	// 它永远不发 0x72，菜单就永远弹不出来 → 必须一步直发。
-	//
-	// 选项直接回显 0x6B 的 @21/@23（**保留 0**）：0 = 「離開」，
-	// 去掉它玩家就关不掉菜单（实测会卡在对话里出不来）。
-	// 关菜单可能让客户端顺手发一次换图（走到门口），由 menuSentAt 兜底拦掉。
-	{
-		opts := make([]byte, 0, 4)
-		for _, off := range []int{21, 23} {
-			if off+1 >= len(args) {
-				break
-			}
-			opts = append(opts, args[off], args[off+1])
-		}
-		ack := append([]byte{args[6], args[7]}, opts...)
-		if err := c.send(cmdMenuAck7D, ack); err != nil {
-			c.log.Printf("[#%d] 回 0x7D 失败: %v", c.id, err)
-		} else {
-			c.mu.Lock()
-			c.menuSentAt = time.Now()
-			c.mu.Unlock()
-			c.log.Printf("[#%d] 已回 0x7D %s（npcId=%d，%d 个选项，含 0=離開）",
-				c.id, jyproto.Hex(ack), uint16(args[6])|uint16(args[7])<<8, len(opts)/2)
-		}
-	}
-
-	// 0x6B 里其实有两个编号（2026-10-29 用真实点击验证）：
-	//   @0  u32 实体id     —— 运行时唯一，每次可能不同
-	//   @8  u32 NPC编号    —— **这张图上的 NPC id**，才是查表用的键
-	//
-	// 实测对照（地图 2824）：
-	//   实体551 → NPC 5  → 事件表(2824,5) 存在但结果为空  ← 王虎（学武，走师傅表）
-	//   实体896 → NPC 6  → 事件表(2824,6) 没有这一行      ← 装饰性 NPC，本来就没事
-	//   实体131 → NPC 8  → 事件表(2824,8) = 属:金钱:-500   ← 药铺
-	// 所以**不再需要坐标猜测**，直接按 NPC 编号查。
-	npcID := ent
-	if len(args) >= 12 {
-		npcID = uint32(args[8]) | uint32(args[9])<<8 |
-			uint32(args[10])<<16 | uint32(args[11])<<24
-	}
-	if npcID != ent {
-		c.log.Printf("[#%d] NPC 编号 @8 = %d（实体 id %d）", c.id, npcID, ent)
-	}
-
-	if setup.events != nil {
-		// ① 学过就按 id 认人
-		if setup.store != nil {
-			if ct, ok2, e2 := setup.store.GetClick(uint16(mapID), npcID); e2 == nil && ok2 {
-				c.log.Printf("[#%d] 按 NPC 编号认出（第 %d 次）：地图 %d NPC %d → %s %d「%s」",
-					c.id, ct.Hits+1, mapID, npcID, ct.Kind, ct.TargetID, ct.Label)
-				c.applyClickTarget(uint16(mapID), ct.Kind, ct.TargetID)
-				return
-			}
-		}
-
-		// ② 事件表：键是 (地图, NPC编号)
-		if e, ok := setup.events.Get(mapID, int(npcID)); ok {
-			kinds := make([]string, 0, len(e.Actions))
-			for _, a := range e.Actions {
-				kinds = append(kinds, a.Kind)
-			}
-			c.log.Printf("[#%d] 命中事件 map=%d NPC=%d「%s」类型=%d 指令=%v",
-				c.id, e.Key.MapID, e.Key.EventID, e.Name, e.Type, kinds)
-			if !e.Enabled {
-				c.log.Printf("[#%d] 事件未启用，不触发", c.id)
-				return
-			}
-			// 这个 NPC 是不是某位师傅/医者？是的话按主编号走对应逻辑
-			if m := masterAtEvent(uint16(mapID), npcID); m != nil {
-				c.log.Printf("[#%d] 该 NPC 在师傅表里是「%s」（主编号 %d）", c.id, m.Name, m.Kind)
-				c.rememberClick(uint16(mapID), npcID, "master", m.ItemID, m.Name)
-				c.applyMasterAction(m)
-				return
-			}
-			c.runEventOn(mapID, npcID)
-			return
-		}
-
-		// ③ 事件表没有这一行，但师傅表里有「地图 + 事件号 == NPC编号」的 → 就是那位师傅
-		if m := masterAtEvent(uint16(mapID), npcID); m != nil {
-			c.log.Printf("[#%d] 事件表没有 (地图%d,NPC%d)，但师傅表命中「%s」（主编号 %d）",
-				c.id, mapID, npcID, m.Name, m.Kind)
-			c.rememberClick(uint16(mapID), npcID, "master", m.ItemID, m.Name)
-			c.applyMasterAction(m)
-			return
-		}
-
-		// ④ 没有就是没有。
-		//
-		// 这里**故意不做任何坐标猜测**（历史教训）：
-		//   * 按「最近的师傅」猜 → 野外一张图 203 个 NPC，必然认错人
-		//   * 按「这张图只有一位师傅」猜 → 实测把「全真知客道长」认成「李莫愁」
-		// 学武机制没完全搞清之前，宁可没反应，也不要乱教武功。
-		// 需要某个 NPC 有功能时，用 jypos 显式绑定：
-		//   jypos -db saves/jy.db -bind-map 4000 -bind-npc 33 -bind-master 38049 -bind-label 名字
-		c.log.Printf("[#%d] 地图 %d NPC %d：无事件、非师傅 → 不处理（不猜测）", c.id, mapID, npcID)
-	}
-
-	// 点了 NPC 就播一段原版台词（两条文本通道）
-	if len(setup.drama) > 0 {
-		if g, err := pickGroup(setup.drama, setup.dramaGroup); err == nil {
-			c.goSafe("playDrama", func() { c.playDrama(g, setup.dramaDelay, setup.dramaWith14, setup.dramaWithA9) })
-		}
-	}
-
-	switch {
-	case reply6B == "":
-		return
-	case reply6B == "echo":
-		if err := c.send(cmdClick6B, args); err != nil {
-			c.log.Printf("[#%d] 回显 0x6B 失败: %v", c.id, err)
-		} else {
-			c.log.Printf("[#%d] 已回显 0x6B", c.id)
-		}
-	default:
-		b, err := parseHexArgs(reply6B)
-		if err != nil {
-			c.log.Printf("[#%d] -reply-6b 参数错误: %v", c.id, err)
-			return
-		}
-		if err := c.send(cmdClick6B, b); err != nil {
-			c.log.Printf("[#%d] 回 0x6B 失败: %v", c.id, err)
-		} else {
-			c.log.Printf("[#%d] 已回 0x6B %s", c.id, jyproto.Hex(b))
-		}
-	}
+// 字段（2026-11-28 复核：私服真机 4 帧 + 本服 2 帧，逐字节对齐）：
+//
+//	@0  u32  会话对象        每次点击都变，不是 NPC 身份
+//	@4  u16  地图
+//	@6  u16  页面/事件 id    客户端"我要哪一页"，服务端必须原样回进 0x7D
+//	@8  u32  会话内点击序号  递增，不是身份键（见 clicktable.go 顶部）
+//	@16 i16  层级            -3/-6/-2 = 菜单页；0 = 末级（可执行事件表）
+//	@18 u8   已走过的层数
+//	@19 ...  u16 选项 id 列表（末尾 0 是结束标记，中间的 0 = 離開）
+type clickReq struct {
+	MapID  uint16
+	PageID uint16
+	Depth  int16
+	PathN  int
+	List   []uint16
 }
 
-// Handler 处理一个已解密、已切好的包
+// parseClick6B 解析 0x6B 载荷。纯函数。
+func parseClick6B(args []byte) clickReq {
+	r := clickReq{MapID: uint16(eventMapDefault)}
+	if len(args) >= 6 {
+		r.MapID = uint16(args[4]) | uint16(args[5])<<8
+	}
+	if len(args) >= 8 {
+		r.PageID = uint16(args[6]) | uint16(args[7])<<8
+	}
+	if len(args) >= 18 {
+		r.Depth = int16(uint16(args[16]) | uint16(args[17])<<8)
+	}
+	if len(args) >= 19 {
+		r.PathN = int(args[18])
+	}
+	for off := 19; off+1 < len(args); off += 2 {
+		r.List = append(r.List, uint16(args[off])|uint16(args[off+1])<<8)
+	}
+	for len(r.List) > 0 && r.List[len(r.List)-1] == 0 {
+		r.List = r.List[:len(r.List)-1]
+	}
+	if r.PathN > len(r.List) {
+		r.PathN = len(r.List)
+	}
+	return r
+}
+
+// pageOptions 是"这一页还剩哪些选项"：跳过客户端已经走过的 PathN 层。
+//
+// 私服真机四帧逐字节吻合：
+//   - 西夏 1311 关框后 @6=5、@18=0、列表 [7] → 回 [7]
+//   - 西夏 1311 末级 @6=6、@18=2、列表 [6,7,8,9,10] → 回 [8,9,10]
+//   - 京城 2824 顶菜单 @6=4、@18=2、列表 [2,3,6] → 回 [6]
+func (r clickReq) pageOptions() []uint16 {
+	return append([]uint16(nil), r.List[r.PathN:]...)
+}
+
+// buildPage7D 构造对话页 0x7D = [u16 页面id][选项 id...]，选项个数 = (包长-2)/2。
+func buildPage7D(pageID uint16, opts []uint16) []byte {
+	pkt := make([]byte, 0, 2+2*len(opts))
+	pkt = append(pkt, byte(pageID), byte(pageID>>8))
+	for _, o := range opts {
+		pkt = append(pkt, byte(o), byte(o>>8))
+	}
+	return pkt
+}
+
+// handleClick6B 处理 cmd=0x6B —— 点 NPC，或选中某一项对话选项。
+//
+// 2026-11-28 定案（旧实现最大的错就在这里）：
+// **客户端每选一次选项都会发一条 0x6B**，@6 = 它要的下一页、@16 = 层级、
+// @19 起 = 选项表。服务端要做的只是"把 @6 连同它给的选项回成 0x7D"，
+// 末级（@16==0）再执行事件表。
+//
+// 旧实现把「0x24 05 02 关框」当成"玩家选了"，在关框的同一毫秒抢发付款页；
+// 此时客户端窗口正在销毁，这一页被丢掉，于是停在原页"点了没反应"。
+// 真机私服的时间线是：05 02（关框）→ 20~50ms 后 0x6B（选择）→ 2ms 后 0x7D。
+func handleClick6B(c *Conn, args []byte) {
+	req := parseClick6B(args)
+
+	// 同一载荷 200ms 内重复到达 = 客户端重发（TCP 重传 / UI 重复触发），只处理一次。
+	c.mu.Lock()
+	dup := len(c.last6B) == len(args) &&
+		time.Since(c.last6BAt) < 200*time.Millisecond &&
+		string(c.last6B) == string(args)
+	if !dup {
+		c.last6B = append(c.last6B[:0], args...)
+		c.last6BAt = time.Now()
+	}
+	c.mu.Unlock()
+	if dup {
+		c.log.Printf("[#%d] 0x6B 载荷重复，忽略（页 %d）", c.id, req.PageID)
+		return
+	}
+
+	opts := req.pageOptions()
+	if len(opts) == 0 {
+		opts = []uint16{1, 1}
+	}
+	c.log.Printf("[#%d] 0x6B 选页：map=%d 页=%d 层级=%d 已走=%d 列表=%v → 选项 %v",
+		c.id, req.MapID, req.PageID, req.Depth, req.PathN, req.List, opts)
+
+	// 官服在 0x6B 之后、0x7D 之前先发一条 0x82 状态=9。
+	c.sendAck82(0x09)
+
+	// 末级：先执行事件表（扣钱 / 给物品 / 打标记 + 0x7B 刷新），页面最后发。
+	if isFinalClick(req.Depth) {
+		c.execClickEvent(req.MapID, req.PageID)
+	}
+
+	if err := c.send(cmdMenuAck7D, buildPage7D(req.PageID, opts)); err != nil {
+		c.log.Printf("[#%d] 回 0x7D 失败: %v", c.id, err)
+		return
+	}
+	c.mu.Lock()
+	c.menuSentAt = time.Now()
+	c.lastDlgID = req.PageID
+	c.mu.Unlock()
+}
+
+// moneyCost 是事件里"要花多少钱"：把 属:金钱:-N 的 N 累加起来。
+func moneyCost(e *jyevents.Event) int {
+	need := 0
+	for _, a := range e.Actions {
+		if a.Kind != "属" || len(a.Args) < 2 || a.Args[0] != "金钱" {
+			continue
+		}
+		n, err := strconv.Atoi(a.Args[1])
+		if err == nil && n < 0 {
+			need += -n
+		}
+	}
+	return need
+}
+
+// execClickEvent 在末级点击（@16==0）时执行 (地图, 页id) 对应的事件表条目。
+//
+// 私服真机对照（西夏 1311 @6=6 → 0x7B + 文本 + 0x7D）：末级点击的副作用
+// 完全由事件表决定 —— 服务端不认 NPC、不认对话框，只认 (地图, @6)。
+func (c *Conn) execClickEvent(mapID, pageID uint16) {
+	e, ok := eventByID(mapID, uint32(pageID))
+	if !ok {
+		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：事件表无此项，只回页面", c.id, mapID, pageID)
+		return
+	}
+	if !e.Enabled {
+		c.log.Printf("[#%d] 末级点击 map=%d 页=%d「%s」未启用", c.id, mapID, pageID, e.Name)
+		return
+	}
+
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	if !c.moneyInit {
+		c.moneyNow = int(setup.money)
+		c.moneyInit = true
+	}
+	st := c.evState
+	st.Attrs["金钱"] = c.moneyNow
+	marks := make(map[uint32]int32, len(st.Marks))
+	for k, v := range st.Marks {
+		marks[uint32(k)] = int32(v)
+	}
+	money := c.moneyNow
+	c.mu.Unlock()
+
+	// 需要条件（拜师 = "无门派"、收费 = "金钱>=300"）在事件表里，逐条求值。
+	if ok, why := e.Check(jyevents.CondCtx{Money: int64(money), Marks: marks}); !ok {
+		c.log.Printf("[#%d] 末级点击 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
+		c.sendSysText("【" + e.Name + "】" + why)
+		return
+	}
+
+	// 收费类事件（属:金钱:-300）原表没写条件，这里补一道：钱不够就不执行，
+	// 免得服务端账被扣成负数（客户端余额不会变，两边就对不上了）。
+	if need := moneyCost(e); need > 0 && money < need {
+		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：需要 %d 两，现有 %d，拒绝",
+			c.id, mapID, pageID, need, money)
+		c.sendSysText("【" + e.Name + "】需要 " + strconv.Itoa(need) + " 兩，你的銀兩不夠。")
+		return
+	}
+
+	text := applyEvent(st, e)
+
+	c.mu.Lock()
+	if v, ok := st.Attrs["金钱"]; ok {
+		c.moneyNow = v
+	}
+	money = c.moneyNow
+	c.mu.Unlock()
+
+	c.log.Printf("[#%d] 执行事件 map=%d 页=%d → %s（余 %d 两）", c.id, mapID, pageID, text, money)
+	// 私服真机顺序：末级点击先来一条 0x7B（客户端靠它刷新金钱显示），再来文本。
+	_ = c.sendAttrRefresh(map[string]int{"金钱": money})
+	c.sendSysText(text)
+}
+
+// Handler 是 C→S 命令的处理函数。
 type Handler func(c *Conn, args []byte)
 
+// serverSetup 是全局启动配置（写死的常量 + data/ 下读出来的表）。
 type serverSetup struct {
-	handlers        map[byte]Handler
-	replyOK         []byte
-	replyFail       []byte
-	sendCharData    bool
-	charName        string
-	charTitle       string
-	sceneFile       string
-	scene           *SceneScript
-	npcs            []npcDef                 // 非空时由服务端自己生成 0x40 + 0x02
-	selfID          uint32                   // 非 0 时把「玩家自己」也作为一个实体发出去（否则自身不显示）
-	npcsFollow      bool                     // true=等客户端第一条 0x06 再按真实位置放 NPC
-	saveDir         string                   // 非空时按账号存/读独立存档（saves/<账号>.json）
-	store           *jystore.Store           // 非 nil 时用 SQLite（实时位置 + 全量状态）
-	xymap           map[[2]uint16][]mapLink  // 板块移动表（源地图,目标地图）→ 多条落点（按触发点择近）
-	sceneOrder      string                   // "official"（默认）或 "legacy"，落地序列的包顺序
-	skill70         bool                     // 是否发 0x70 武学更新
-	forcePos        bool                     // true=登录后额外发一次 0x08，强制把角色放到存档位置
-	masters         []master                 // 师傅表（地图/坐标/事件编号）
-	masterSkills    map[uint32][]masterSkill // 师傅ID → 教的武功（来自 师傅.csv）
-	masterByMap     map[uint16][]uint32      // 地图 → 该图上的师傅ID清单
-	shops           map[uint16][]shopItem    // 商人 id → 商品表（来自 商人.csv）
-	shopNames       map[uint16]string        // 商人 id → 人物名
-	rawCharTemplate []byte                   // 非 nil 时原样把它当作 0x1E 载荷发出（切换新旧布局用）
-
-	// 剧情播放（-drama）
-	drama       []dramaGroup
-	dramaGroup  int
-	dramaDelay  int
-	dramaWith14 bool
-	dramaWithA9 bool
-	dramaAfter  int  // 0x19 之后等多久还没收到 0x31 就兜底播放（毫秒）
-	dramaProbe  bool // 探针模式：同一句台词按 0x02/0x05..0x0C 各发一遍
-	dramaSeq    int  // >=0 时开启「点一次实体播下一组」模式，值=起始组号
-	dramaAuto   int  // >0 时登录后自动连播全部剧情，值=每组间隔（毫秒）
-
-	// 事件脚本（-events）：0x6B 点击时用来判断该不该触发
-	events   *jyevents.Script
-	eventMap int
+	handlers     map[byte]Handler
+	replyOK      []byte
+	replyFail    []byte
+	saveDir      string
+	store        *jystore.Store
+	money        int64
+	masters      []master
+	masterSkills map[uint32][]masterSkill
+	masterByMap  map[uint16][]uint32
+	shops        map[uint16][]shopItem
+	shopNames    map[uint16]string
+	events       *jyevents.Script
+	tables       *jydata.Tables // S2：10 张静态数据表（装备/武学/药品/掉落/MOB/…）
 }
 
 var setup serverSetup
 
-// handle 是总派发入口
 func (c *Conn) handle(p jyproto.Packet) {
 	if h, ok := setup.handlers[p.Cmd]; ok {
 		h(c, p.Payload)
 		return
 	}
-	c.log.Printf("[#%d] 未实现 cmd=0x%02X（%d 字节）%s", c.id, p.Cmd, len(p.Payload), jyproto.Hex(p.Payload))
-	if len(p.Payload) >= 4 {
-		// 顺手按 u32/u16 拆一遍，方便肉眼判断结构
-		u0 := uint32(p.Payload[0]) | uint32(p.Payload[1])<<8 | uint32(p.Payload[2])<<16 | uint32(p.Payload[3])<<24
-		var h0, h1 uint16
-		if len(p.Payload) >= 6 {
-			h0 = uint16(p.Payload[4]) | uint16(p.Payload[5])<<8
-		}
-		if len(p.Payload) >= 8 {
-			h1 = uint16(p.Payload[6]) | uint16(p.Payload[7])<<8
-		}
-		c.log.Printf("[#%d]   拆分：u32@0=%d  u16@4=%d  u16@6=%d", c.id, u0, h0, h1)
+	if noisyCmds[p.Cmd] {
+		return // 心跳/同步包只进汇总，不再逐包打「未实现」
 	}
+	c.log.Printf("[#%d] 未实现 cmd=0x%02X（%d 字节）", c.id, p.Cmd, len(p.Payload))
 }
 
 // handleLogin 处理 cmd=0x01：账号 u32 LE + 校验 u32 LE + 口令 ASCII
@@ -926,8 +912,8 @@ func handleLogin(c *Conn, args []byte) {
 
 	calc := jyproto.LoginChecksum(acc, []byte(pw))
 	if calc != chk {
-		c.log.Printf("[#%d] 登录校验不符：账号=%d 包里 0x%08X 算得 0x%08X 口令=%q",
-			c.id, acc, chk, calc, pw)
+		c.log.Printf("[#%d] 登录校验不符：账号=%d 包里 0x%08X 算得 0x%08X",
+			c.id, acc, chk, calc)
 		c.sendReply(false)
 		return
 	}
@@ -937,45 +923,33 @@ func handleLogin(c *Conn, args []byte) {
 	c.account = acc
 	c.mu.Unlock()
 
-	c.log.Printf("[#%d] 登录校验通过：账号=%d 口令=%q", c.id, acc, pw)
+	c.log.Printf("[#%d] 登录校验通过：账号=%d", c.id, acc)
 	c.sendReply(true)
 }
 
 // handleReady 处理 cmd=0x19（客户端准备就绪）。
 // 真实服务端的顺序：收到 0x19 之后才开始下发角色数据与场景初始化。
 func handleReady(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 客户端就绪，开始下发场景数据", c.id)
+	c.log.Printf("[#%d] 客户端就绪，开始下发角色数据与场景", c.id)
 
-	if setup.sendCharData {
-		c.loadPlayerState() // 必须先载入，0x1E 才会用上次的位置
-		c.sendCharData()
+	c.loadPlayerState() // 必须先载入，0x1E 才会用上次的位置
+	// 从这一刻起本连接才有「完整状态」，才允许写存档（见 Conn.entered）。
+	c.mu.Lock()
+	c.entered = true
+	c.mu.Unlock()
+	c.startAutosave()
+	c.sendCharData()
+	// 精气神/内力：0x1E 里是模板值，存档里的真实值要用 0x7B 追一次（vitals.go）
+	v := c.initVitals()
+	if err := c.sendVitals(v); err != nil {
+		c.log.Printf("[#%d] 登录下发精气神 0x7B 失败: %v", c.id, err)
 	}
+	// 定时恢复（饱食度 → 精气神），见 regen.go
+	c.startVitalsTick()
+	// 已学武学整表：0xAA（进阶 50 槽）+ 0x70（基本 15 槽）。
+	// 不发这条，消点窗口右栏（等级/熟练度）登录后一直是空的，见 skillsync.go。
+	c.sendSkillList()
 
-	// 有 NPC 表就自己生成场景包（0x40 名册 + 0x02 坐标），不依赖抓包
-	if len(setup.npcs) > 0 && !setup.npcsFollow {
-		if err := c.sendNPCScene(setup.npcs); err != nil {
-			c.log.Printf("[#%d] 下发自造场景失败: %v", c.id, err)
-		}
-	}
-	// 剧情：这里不立刻播。实测客户端在 0x19 之后约 0.9 秒才发 0x31（初始化完成），
-	// 太早发文本会被丢掉。所以等 0x31 再播；若一直没等到，用 -drama-after 兜底。
-	if len(setup.drama) > 0 {
-		delay := setup.dramaAfter
-		if delay < 0 {
-			delay = 0
-		}
-		time.AfterFunc(time.Duration(delay)*time.Millisecond, func() {
-			c.playDramaOnce("0x19 超时兜底")
-		})
-	}
-	// 有剧本就完整回放（异步：回放很长，不能堵住读循环）
-	if setup.scene != nil {
-		sc := setup.scene
-		c.goSafe("sendScene", func() { c.sendScene(sc) })
-		return
-	}
-
-	// 没有剧本时只发最小序列，让客户端至少知道场景初始化完成
 	// 0x02 空载荷：客户端 handler 的循环立刻退出，等价于无操作
 	if err := c.send(cmdEntityStat, nil); err != nil {
 		c.log.Printf("[#%d] 发 0x02 失败: %v", c.id, err)
@@ -1000,136 +974,68 @@ func (c *Conn) sendReply(ok bool) {
 	if err := c.send(jyproto.CmdLogin, args); err != nil {
 		c.log.Printf("[#%d] 回登录响应失败: %v", c.id, err)
 	}
-	c.record("S2C", jyproto.CmdLogin, args)
-}
-
-// markDramaPlayed 返回 true 表示「这次可以播」，并且把它标记为已播。
-// 抽出来单独测试，避免测试真的往 socket 写数据。
-func (c *Conn) markDramaPlayed() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.dramaPlayed {
-		return false
-	}
-	c.dramaPlayed = true
-	return true
-}
-
-// playDramaOnce 保证「每连接只播一次」——
-// 0x31（客户端初始化完成）与 -drama-after 的兜底定时器谁先到谁播。
-func (c *Conn) playDramaOnce(reason string) {
-	if !c.markDramaPlayed() {
-		return
-	}
-	g, err := pickGroup(setup.drama, setup.dramaGroup)
-	if err != nil {
-		c.log.Printf("[#%d] 剧情组无效: %v", c.id, err)
-		return
-	}
-	c.log.Printf("[#%d] 触发剧情（%s）", c.id, reason)
-	if setup.dramaProbe {
-		// 探针模式：拿这一组的第一句当样本，把每个候选子命令都试一遍
-		sample := "測試子命令"
-		if len(g.Nodes) > 0 && g.Nodes[0].Text != "" {
-			sample = g.Nodes[0].Text
-		}
-		c.goSafe("probeDrama", func() { c.probeDrama(sample, setup.dramaDelay) })
-		return
-	}
-	c.goSafe("playDrama", func() { c.playDrama(g, setup.dramaDelay, setup.dramaWith14, setup.dramaWithA9) })
 }
 
 // handleClientInit 处理 C->S 0x31：客户端场景初始化完成。
 //
 // 实测 payload：59 0C "192.168.1.49" + Big5 服务器名。
-// 关键是**它比 0x19 晚约 0.9 秒**，是"客户端真的能显示了"的信号，
-// 所以剧情要等它到了再播。
+// 关键是**它比 0x19 晚约 0.9 秒**，是"客户端真的能显示了"的信号。
 func handleClientInit(c *Conn, args []byte) {
-	head := byte(0)
 	ip := ""
-	rest := args
 	if len(args) >= 2 {
-		head = args[0]
 		n := int(args[1])
 		if 2+n <= len(args) {
 			ip = string(args[2 : 2+n])
-			rest = args[2+n:]
 		}
 	}
-	c.log.Printf("[#%d] 客户端初始化完成：head=%02X ip=%q 其余=%s",
-		c.id, head, ip, jyproto.Hex(rest))
+	c.log.Printf("[#%d] 客户端初始化完成 ip=%q", c.id, ip)
+
 	// 强制落点：客户端有时不采纳 0x1E 里的坐标（用本地缓存的旧位置），
 	// 登录流程走完后再用 0x08 明确告诉它"你在哪"。
-	if setup.forcePos {
-		c.mu.Lock()
-		mp, px, py := c.lastMap, c.lastX, c.lastY
-		c.mu.Unlock()
-		if mp != 0 {
-			c.log.Printf("[#%d] 强制落点：地图 %d 坐标 (%d,%d)", c.id, mp, px, py)
-			c.sendSceneEntry(mp, px, py, 0x01)
-		}
+	c.mu.Lock()
+	mp, px, py := c.lastMap, c.lastX, c.lastY
+	c.mu.Unlock()
+	if mp != 0 {
+		c.sendSceneEntry(mp, px, py, 0x01)
+	} else {
+		// 存档没加载出来 → 客户端会停在本地缓存的 (0,0) 空地图上。
+		c.log.Printf("[#%d] 警告：存档位置是 0（未加载？），无法强制落点", c.id)
 	}
-	// 只有配了剧情树才触发；否则会误报「组号 0 越界（共 0 组）」
-	if len(setup.drama) > 0 {
-		if setup.dramaAuto > 0 {
-			// 自动连播模式：playAllDrama 自己从第 0 组播起，
-			// 所以这里只占用「已播过」标记，**不再单独发一次**，否则第 0 组会播两遍。
-			c.markDramaPlayed()
-			c.goSafe("playAllDrama", func() { c.playAllDrama(setup.dramaAuto) })
-		} else {
-			c.playDramaOnce("0x31 客户端初始化完成")
-		}
+}
+
+// buildCharPayload 用当前客户端的 1413 字节新布局构造 0x1E 载荷。
+//
+// 所有字段都按「距包尾」定位（见 jyproto/chardata_patch.go）：
+// 金钱在 len-778（1413 → 0x27B），名字/称号/坐标在 len-907/890/873。
+// 绝不能退回 NewCharData()+BuildCharData()：那条路用的是旧 1199 字节模板，
+// 字段整体错位 0x155，客户端会把钱显示成 0、名字显示成乱码。
+func buildCharPayload(name, title []byte, mapID, x, y uint16, money int64) ([]byte, error) {
+	p := jyproto.CharPatch{}
+	if len(name) > 0 {
+		p.Name = append([]byte(nil), name...)
 	}
+	if len(title) > 0 {
+		p.Title = append([]byte(nil), title...)
+	}
+	if mapID != 0 {
+		mp, px, py := uint32(mapID), uint32(x), uint32(y)
+		p.Map, p.X, p.Y = &mp, &px, &py
+	}
+	if money >= 0 {
+		mv := uint32(money)
+		p.Money = &mv
+	}
+	return jyproto.PatchCharData(jyproto.CharTemplateNew(), p)
 }
 
 // sendCharData 构造并下发 cmd=0x1E 角色数据包
 func (c *Conn) sendCharData() {
-	cd, err := jyproto.NewCharData()
-	if err != nil {
-		c.log.Printf("[#%d] 构造角色数据失败: %v", c.id, err)
-		return
-	}
-	if setup.charName != "" {
-		cd.Name = setup.charName
-	}
-	if setup.charTitle != "" {
-		cd.Title = setup.charTitle
-	}
+	c.mu.Lock()
+	name, title := c.charName, c.charTitle
+	mapID, x, y := c.lastMap, c.lastX, c.lastY
+	c.mu.Unlock()
 
-	if setup.rawCharTemplate != nil {
-		// 先用本连接的身份/位置打补丁，再发（存档里的值优先）
-		payload := setup.rawCharTemplate
-		patch := jyproto.CharPatch{}
-		c.mu.Lock()
-		if len(c.charName) > 0 {
-			patch.Name = append([]byte(nil), c.charName...)
-		}
-		if len(c.charTitle) > 0 {
-			patch.Title = append([]byte(nil), c.charTitle...)
-		}
-		if c.lastMap != 0 {
-			mp, px, py := uint32(c.lastMap), uint32(c.lastX), uint32(c.lastY)
-			patch.Map, patch.X, patch.Y = &mp, &px, &py
-		}
-		c.mu.Unlock()
-		if !patch.Empty() {
-			if nb, e := jyproto.PatchCharData(payload, patch); e == nil {
-				payload = nb
-			} else {
-				c.log.Printf("[#%d] 按存档打补丁失败（改用原模板）: %v", c.id, e)
-			}
-		}
-
-		if err := c.send(cmdCharData, payload); err != nil {
-			c.log.Printf("[#%d] 下发原始 0x1E 失败: %v", c.id, err)
-			return
-		}
-		c.record("S2C", cmdCharData, payload)
-		c.log.Printf("[#%d] 已下发 0x1E：%d 字节（含本用户名字/位置）", c.id, len(payload))
-		return
-	}
-
-	payload, err := jyproto.BuildCharData(cd)
+	payload, err := buildCharPayload(name, title, mapID, x, y, setup.money)
 	if err != nil {
 		c.log.Printf("[#%d] 构造角色数据失败: %v", c.id, err)
 		return
@@ -1138,10 +1044,8 @@ func (c *Conn) sendCharData() {
 		c.log.Printf("[#%d] 发角色数据失败: %v", c.id, err)
 		return
 	}
-	c.record("S2C", cmdCharData, payload)
-	c.log.Printf("[#%d] 已下发角色数据：名称=%s 称号=%s 地图=%d 坐标=(%d,%d) 钱=%d 攻=%d 防=%d 武功 %d 条",
-		c.id, dispStr(cd.Name), dispStr(cd.Title), cd.Map, cd.X, cd.Y,
-		cd.Money, cd.Attack, cd.Defense, len(cd.Learned))
+	c.log.Printf("[#%d] 已下发角色数据：模板=%d字节 名称=%s 称号=%s 地图=%d 坐标=(%d,%d) 钱=%d（偏移0x27B）",
+		c.id, len(payload), dispStr(string(name)), dispStr(string(title)), mapID, x, y, setup.money)
 }
 
 // dispStr 显示字符串：全是可打印 ASCII 就直接显示，否则（Big5 等）显示十六进制
@@ -1164,30 +1068,24 @@ func dispStr(s string) string {
 //
 // 我们照抄。参数（新密码）本身不校验，单机版随便填。
 func handlePasswd(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 收到改密请求 args=%s", c.id, jyproto.Hex(args))
-	// 官方时序：0x58 只回一个 0x16(02)，然后客户端才会发 0x14
 	if err := c.send(cmdAck16, []byte{0x02}); err != nil {
 		c.log.Printf("[#%d] 回 0x16 失败: %v", c.id, err)
-		return
 	}
-	c.log.Printf("[#%d] 已回 0x16 02，等客户端发 0x14", c.id)
 }
 
 // handleAccount 处理 cmd=0x14（账号/密码信息，改密流程的第二步）。
 // 官方时序：收到 0x14 后回第二个 0x16(01)。
 func handleAccount(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 收到账号信息 args=%s", c.id, jyproto.Hex(args))
 	if err := c.send(cmdAck16, []byte{0x01}); err != nil {
 		c.log.Printf("[#%d] 回 0x16 失败: %v", c.id, err)
 		return
 	}
-	c.log.Printf("[#%d] 已回 0x16 01，改密流程完成", c.id)
+	c.log.Printf("[#%d] 改密流程完成", c.id)
 }
 
 // handleInfo20 处理 cmd=0x20（客户端信息上报）。
 // 实证：官服回一个 0x25，参数 00。
 func handleInfo20(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 收到 0x20 args=%s", c.id, jyproto.Hex(args))
 	if err := c.send(cmdAck25, []byte{0x00}); err != nil {
 		c.log.Printf("[#%d] 回 0x25 失败: %v", c.id, err)
 	}
@@ -1195,50 +1093,140 @@ func handleInfo20(c *Conn, args []byte) {
 
 // handleDialogDone72 处理 C→S 0x72（0 字节）—— 客户端关掉对话/界面。
 //
-// 两步菜单流程的第二步：NPC 剧情对话播完（玩家关掉或自动结束）后，
-// 客户端发 0x72，这时才把「学武菜单」发过去。
+// 机制（FUN_00688a90 反编译确认，2026-10-31）：
+//
+//	0x7D 只有 2 字节（N=0）时，客户端**不看 npcId**，而是把当前对话记录的行游标
+//	(obj+0x19ee4) +1，继续播下一行，直到某行要求等待（obj+0x19f01）。
+//	玩家按 ▶ → 客户端发 0x72 → 服务端必须回这条 N=0 的 0x7D，否则永远停在第一句。
 func handleDialogDone72(c *Conn, args []byte) {
 	c.mu.Lock()
-	id := c.pendingMenuID
-	opts := c.pendingMenuOpts
-	c.pendingMenuOpts = nil
+	dlgID := c.lastDlgID
 	c.mu.Unlock()
-	if len(opts) == 0 {
-		c.log.Printf("[#%d] 0x72 对话结束：没有待弹菜单", c.id)
+	if dlgID == 0 {
+		c.log.Printf("[#%d] 0x72 对话翻页：没有待推进的对话", c.id)
 		return
 	}
-	ack := []byte{byte(id), byte(id >> 8)}
-	ack = append(ack, opts...)
-	if err := c.send(cmdMenuAck7D, ack); err != nil {
-		c.log.Printf("[#%d] 0x72 后弹菜单失败: %v", c.id, err)
-		return
+	adv := []byte{byte(dlgID), byte(dlgID >> 8)}
+	if err := c.send(cmdMenuAck7D, adv); err != nil {
+		c.log.Printf("[#%d] 翻页 0x7D 发送失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 0x72 对话结束 → 弹出菜单 0x7D %s", c.id, jyproto.Hex(ack))
 }
 
-// parseOptSpec 解析 "1-20" / "1,2,3" 这种选项 id 规格。
-func parseOptSpec(spec string) []uint16 {
-	out := make([]uint16, 0, 32)
-	for _, part := range strings.Split(spec, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if i := strings.IndexByte(part, '-'); i > 0 {
-			lo, ok1 := strconv.Atoi(strings.TrimSpace(part[:i]))
-			hi, ok2 := strconv.Atoi(strings.TrimSpace(part[i+1:]))
-			if ok1 == nil && ok2 == nil && lo <= hi && hi-lo <= 200 {
-				for v := lo; v <= hi; v++ {
-					if v > 0 {
-						out = append(out, uint16(v))
-					}
-				}
-			}
-			continue
-		}
-		if v, err := strconv.Atoi(part); err == nil && v > 0 {
-			out = append(out, uint16(v))
-		}
+// handleUI24 处理 C→S 0x24 —— 界面开关。
+//
+// 实测两种载荷：
+//
+//	05 01  打开对话框（点 NPC 后）
+//	05 02  关闭对话框
+//
+// 关键：客户端关掉对话框后 **约 20ms** 会自作主张再发一次 0x6B（指向别的 NPC），
+// 造成"关一次菜单连带点一次 NPC"的连锁。这里记下关闭时刻，
+// 让 handleClick6B 把紧随其后的那次点击吃掉。
+func handleUI24(c *Conn, args []byte) {
+	if len(args) != 2 || args[0] != 0x05 {
+		return
 	}
-	return out
+	switch args[1] {
+	case 0x01:
+		c.sendAck82(0x00)
+	case 0x02:
+		c.mu.Lock()
+		c.uiCloseAt = time.Now()
+		c.mu.Unlock()
+		c.sendAck82(0x09)
+		// 注意（2026-11-28 定案）：**关框不等于选择**。
+		// 玩家选某一项时客户端会先发 05 02（关窗）再发一条 0x6B（选择），
+		// 下一页由 handleClick6B 按 0x6B 的 @6 回，不在这里抢发。
+	}
+}
+
+// sendAck82 回 0x82 —— 官服在「打开/关闭对话框」后约 110ms 必发的一条 6 字节包。
+//
+// 依据（learn6.pcapng）：
+//
+//	54.157 C>S 0x24 05 01 → 54.263 S>C 0x82 76 8d 01 00 00 00
+//	54.043 C>S 0x6B      → 54.153 S>C 0x82 76 8d 01 00 09 00（随后才是 0x7D）
+//	58.797 C>S 0x24 05 02 → 58.910 S>C 0x82 76 8d 01 00 09 00
+//
+// 前 4 字节是**账号 jyid**：官服抓包 `76 8d 01 00`=101750，
+// 私服 D0 抓包 `b3 11 05 00`=332211（2026-11-26 实测），两次都等于当次登录账号。
+// 所以这里固定用当前连接的账号；账号未知（尚未登录）时发 0。
+func (c *Conn) sendAck82(flag uint16) {
+	p := make([]byte, 6)
+	c.mu.Lock()
+	e := c.account
+	c.mu.Unlock()
+	p[0], p[1], p[2], p[3] = byte(e), byte(e>>8), byte(e>>16), byte(e>>24)
+	p[4], p[5] = byte(flag), byte(flag>>8)
+	if err := c.send(cmdAck82, p); err != nil {
+		c.log.Printf("[#%d] 发 0x82 失败: %v", c.id, err)
+	}
+}
+
+// sendPage 发「带选项的对话页」0x7D [id][opt...]。
+func (c *Conn) sendPage(id uint16, opts []uint16, tag string) {
+	pkt := []byte{byte(id), byte(id >> 8)}
+	for _, o := range opts {
+		pkt = append(pkt, byte(o), byte(o>>8))
+	}
+	if err := c.send(cmdMenuAck7D, pkt); err != nil {
+		c.log.Printf("[#%d] 发页面 id=%d 失败: %v", c.id, id, err)
+		return
+	}
+	c.mu.Lock()
+	c.menuSentAt = time.Now()
+	c.lastDlgID = id
+	c.mu.Unlock()
+	c.log.Printf("[#%d] 发对话页 0x7D（%s，id=%d，选项=%v）", c.id, tag, id, opts)
+}
+
+// sendDialogID 发「纯对话包」0x7D [id]（只有 2 字节，N=0）——
+// 客户端会播该 id 对应的台词（N==0 分支），不发菜单。
+func (c *Conn) sendDialogID(id uint16, tag string) {
+	pkt := []byte{byte(id), byte(id >> 8)}
+	if err := c.send(cmdMenuAck7D, pkt); err != nil {
+		c.log.Printf("[#%d] 发对话 id=%d 失败: %v", c.id, id, err)
+		return
+	}
+	c.mu.Lock()
+	c.menuSentAt = time.Now()
+	c.mu.Unlock()
+	c.log.Printf("[#%d] 发对话 0x7D（%s，id=%d，无选项）", c.id, tag, id)
+}
+
+// sendSysMsg 发一条系统讯息（0x14 副通道），自动做 Big5 规范化。
+func (c *Conn) sendSysMsg(text string) {
+	msg := jyproto.SanitizeForBig5(text)
+	if msg == "" {
+		return
+	}
+	if p, e := jyproto.BuildDialog14(jyproto.DialogSubSystem, msg); e == nil {
+		_ = c.send(0x14, p)
+	}
+}
+
+// curMoney / spendMoney：服务端自己记的金钱账。
+//
+// 为什么不直接用 evState.Attrs["金钱"]：那个 map 会被存档持久化，
+// 上一次运行被事件扣成负数后会被读回来，导致"客户端显示 100000、服务端认为欠钱"。
+// 这里以登录时下发的 0x1E 金钱（moneyDefault）为唯一基准。
+func (c *Conn) curMoney() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.moneyInit {
+		c.moneyNow = int(setup.money)
+		c.moneyInit = true
+	}
+	return c.moneyNow
+}
+
+func (c *Conn) spendMoney(n int) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.moneyInit {
+		c.moneyNow = int(setup.money)
+		c.moneyInit = true
+	}
+	c.moneyNow -= n
+	return c.moneyNow
 }

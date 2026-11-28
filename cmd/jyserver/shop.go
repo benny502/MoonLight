@@ -66,15 +66,16 @@ func handleShop09(c *Conn, args []byte) {
 	}
 	list, who := shopFor(shopID)
 	if who == "" {
-		who = "（内置默认）"
+		who = "内置默认"
 	}
-	c.log.Printf("[#%d] 请求商品列表 0x09 商店=%d %s 参数=%s → 返回 %d 件",
-		c.id, shopID, who, jyproto.Hex(args), len(list))
+	c.log.Printf("[#%d] 商店 %d（%s）→ %d 件商品", c.id, shopID, who, len(list))
 	if err := c.send(0x09, buildShopList09(list)); err != nil {
 		c.log.Printf("[#%d] 回 0x09 失败: %v", c.id, err)
 		return
 	}
 	_ = c.send(0x1B, nil) // 列表结束标记
+
+	// 住店不走这里：客户端选「住宿」后自己发 0x57 三步握手，见 rest.go。
 }
 
 // handleBuy0A 处理 C→S 0x0A —— 购买。

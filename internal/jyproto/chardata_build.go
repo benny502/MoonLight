@@ -19,13 +19,29 @@ import (
 //go:embed testdata/char_1e.bin
 var charTemplatePacket []byte
 
-// CharTemplate 返回内置模板的**参数部分**（去掉 5 字节包头与命令字）。
+// 当前客户端（免费服）使用的是 1413 字节新布局的 0x1E。
+// 旧 1199 字节模板 char_1e.bin 的字段整体少了 0x155，金钱/名字/坐标都会错位，
+// 面板会显示「金錢 0」。新布局必须走 PatchCharData（end-relative 槽）。
+//
+//go:embed testdata/char_1e_1413.bin
+var charTemplateNewPacket []byte
+
+// CharTemplate 返回旧模板（1199 字节包，去掉 5 字节包头）的参数部分。
+// 仅留给 BuildCharData/ParseCharData 的往返测试使用，不要用于下发。
 func CharTemplate() []byte {
 	if len(charTemplatePacket) < 5 {
 		return nil
 	}
 	out := make([]byte, len(charTemplatePacket)-5)
 	copy(out, charTemplatePacket[5:])
+	return out
+}
+
+// CharTemplateNew 返回当前客户端的 1413 字节 0x1E 载荷模板（不含包头）。
+// 每次返回副本，调用方可安全交给 PatchCharData 改写。
+func CharTemplateNew() []byte {
+	out := make([]byte, len(charTemplateNewPacket))
+	copy(out, charTemplateNewPacket)
 	return out
 }
 

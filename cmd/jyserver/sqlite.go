@@ -58,7 +58,6 @@ func stateToPlayer(c *Conn) *jystore.Player {
 		Map:      uint32(c.lastMap),
 		X:        uint32(c.lastX),
 		Y:        uint32(c.lastY),
-		DramaSeq: c.dramaSeqIdx,
 		Marks:    map[string]int{},
 		Marks2:   map[string]int{},
 		Items:    map[string]int{},
@@ -125,7 +124,6 @@ func (c *Conn) loadPlayerState() {
 			if len(pl.Title) > 0 {
 				c.charTitle = pl.Title
 			}
-			c.dramaSeqIdx = pl.DramaSeq
 			c.mu.Unlock()
 			c.log.Printf("[#%d] 载入 SQLite 存档：地图 %d 坐标 (%d,%d) 标记 %d 物品 %d 武学 %d",
 				c.id, pl.Map, pl.X, pl.Y, len(pl.Marks), len(pl.Items), len(pl.Skills))
@@ -143,7 +141,6 @@ func (c *Conn) loadPlayerState() {
 		}
 		c.charName = sv.nameBytes()
 		c.charTitle = sv.titleBytes()
-		c.dramaSeqIdx = sv.DramaSeqIdx
 		c.mu.Unlock()
 	}
 }

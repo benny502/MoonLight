@@ -174,7 +174,43 @@ func atoiKey(s string) (int, bool) {
 func saveItoa(n int) string { return fmt.Sprintf("%d", n) }
 
 // persist 在连接结束时把本连接的状态写回存档。
-func (c *Conn) persist() {
+func (c *Conn) persist() { c.persistAs("断线") }
+
+// saveNow 立刻落库：学武 / 消点这类「一改就不可丢」的操作之后调用。
+//
+// 之前只有断线才写，玩家直接关窗口（或 Ctrl+C / 杀进程）时 Go 的 defer 不会执行，
+// 这一整局的武学、物品、标记全部丢失——表现就是「学到的武功下线再上线就没了」。
+func (c *Conn) saveNow(reason string) { c.persistAs(reason) }
+
+// autosaveInterval 是兜底自动存档间隔：即使进程被强杀，最多也只丢这么久。
+const autosaveInterval = 60 * time.Second
+
+// startAutosave 每 60 秒把状态落一次库（连接关闭/未进入游戏时自动退出）。
+func (c *Conn) startAutosave() {
+	c.mu.Lock()
+	if c.autoSaveOn {
+		c.mu.Unlock()
+		return
+	}
+	c.autoSaveOn = true
+	c.mu.Unlock()
+
+	go func() {
+		t := time.NewTicker(autosaveInterval)
+		defer t.Stop()
+		for range t.C {
+			if c.isClosed() {
+				return
+			}
+			c.persistAs("定时")
+		}
+	}()
+}
+
+// persistAs 把当前状态全量写入 SQLite（主）与 JSON（备）。
+//
+// reason 只用于日志，便于区分「断线 / 学武 / 消点 / 定时」哪一次真正落了库。
+func (c *Conn) persistAs(reason string) {
 	if c.account == 0 {
 		return
 	}
@@ -182,39 +218,51 @@ func (c *Conn) persist() {
 		return
 	}
 	c.mu.Lock()
-	sv := &Save{
-		Account:     c.account,
-		Map:         uint32(c.lastMap),
-		X:           uint32(c.lastX),
-		Y:           uint32(c.lastY),
-		DramaSeqIdx: c.dramaSeqIdx,
+	if !c.entered {
+		c.mu.Unlock()
+		c.log.Printf("[#%d] 跳过存档（%s）：本连接没走到 0x19，状态不完整", c.id, reason)
+		return
 	}
-	if setup.rawCharTemplate != nil && c.charName != nil {
+	sv := &Save{
+		Account: c.account,
+		Map:     uint32(c.lastMap),
+		X:       uint32(c.lastX),
+		Y:       uint32(c.lastY),
+	}
+	if len(c.charName) > 0 {
 		sv.Name = hex.EncodeToString(c.charName)
 	}
-	if c.charTitle != nil {
+	if len(c.charTitle) > 0 {
 		sv.Title = hex.EncodeToString(c.charTitle)
 	}
 	st := c.evState
+	skillN := 0
+	if st != nil {
+		skillN = len(st.Skills)
+	}
 	c.mu.Unlock()
 
 	sv.fromState(st)
 
 	// SQLite 优先生效（全量状态）
+	var where []string
 	if setup.store != nil {
 		if err := setup.store.Save(stateToPlayer(c)); err != nil {
-			c.log.Printf("[#%d] 写 SQLite 失败: %v", c.id, err)
+			c.log.Printf("[#%d] 写 SQLite 失败（%s）: %v", c.id, reason, err)
 		} else {
-			c.log.Printf("[#%d] 已写入 SQLite：地图 %d 坐标 (%d,%d)", c.id, sv.Map, sv.X, sv.Y)
+			where = append(where, "SQLite")
 		}
 	}
-	if setup.saveDir == "" {
-		return
+	if setup.saveDir != "" {
+		if err := writeSave(setup.saveDir, sv); err != nil {
+			c.log.Printf("[#%d] 保存存档失败（%s）: %v", c.id, reason, err)
+		} else {
+			where = append(where, savePath(setup.saveDir, c.account))
+		}
 	}
-	if err := writeSave(setup.saveDir, sv); err != nil {
-		c.log.Printf("[#%d] 保存存档失败: %v", c.id, err)
-		return
+	if len(where) > 0 {
+		c.log.Printf("[#%d] 已存档（%s）→ %s（地图 %d 坐标 %d,%d 标记 %d 物品 %d 武学 %d）",
+			c.id, reason, strings.Join(where, " + "), sv.Map, sv.X, sv.Y,
+			len(sv.Marks), len(sv.Items), skillN)
 	}
-	c.log.Printf("[#%d] 已存档 → %s（地图 %d 坐标 %d,%d 标记 %d 物品 %d）",
-		c.id, savePath(setup.saveDir, c.account), sv.Map, sv.X, sv.Y, len(sv.Marks), len(sv.Items))
 }
