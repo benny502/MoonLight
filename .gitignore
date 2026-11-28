@@ -1,0 +1,19 @@
+# 运行日志 / 抓包记录（原始证据统一放 ../_cap-archive/）
+*.log
+*.log.bak-*
+*.jsonl
+*.pid
+*.err
+
+# 构建临时目录
+.gotmp/
+
+# 编译产物（由源码 go build 生成，不进版本库；磁盘上仍保留可直接运行的那三个）
+*.exe
+*.exe~
+*.exe.bak
+
+# SQLite 运行时边角文件 / 旧存档备份（jy.db 与 101750.json 仍跟踪）
+saves/*.db-wal
+saves/*.db-shm
+saves/backup_*/
