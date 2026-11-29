@@ -138,10 +138,19 @@ func handleUseItem(c *Conn, args []byte) {
 	}
 	c.mu.Unlock()
 
-	if vChanged {
-		if err := c.sendVitals(v); err != nil {
-			c.log.Printf("[#%d] 吃药后下发 0x7B 失败: %v", c.id, err)
-		}
+	// 0x7B 必须**无条件**下发，不能看 vChanged。
+	//
+	// 真服抓包（文档 49 §2）吃大还丹时精气神本来就满（56210→56210），
+	// 服务端照样连发三条 0x7B；客栈结算也是「不看变化，一律全发」（§3）。
+	// 原因：客户端本地扣精不上报，服务端账本与客户端面板并不一致 ——
+	// 0x7B 是绝对值覆盖，只有把它推出去才能把客户端拉回服务端真值。
+	// 早期这里用 if vChanged 守着，满值吃药被 clamp 成无变化 → 一帧不发，
+	// 客户端面板就一直停在扣过精的旧值上，看起来像「吃药没恢复」。
+	if err := c.sendVitals(v); err != nil {
+		c.log.Printf("[#%d] 吃药后下发 0x7B 失败: %v", c.id, err)
+	} else {
+		c.log.Printf("[#%d] 吃药后强制同步 0x7B（账本%s变化）：%s",
+			c.id, map[bool]string{true: "有", false: "无"}[vChanged], describeVitals(v))
 	}
 	if len(extra) > 0 {
 		if err := c.sendAttrRefresh(extra); err != nil {
