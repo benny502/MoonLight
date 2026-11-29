@@ -207,22 +207,64 @@ func (c *Conn) startAutosave() {
 	}()
 }
 
+// cloneStateLocked 深拷贝事件状态（调用方必须已持 c.mu）。
+//
+// 2026-11-29 真机崩溃：定时存档 goroutine 在 sv.fromState 里遍历 evState.Attrs，
+// 同时状态 tick goroutine 在 storeVitalsLocked 里写同一张 map，Go 直接抛
+// fatal error: concurrent map iteration and map write —— 不可 recover，整个进程退出。
+// evState 的 5 张 map 没有自己的锁，全靠 c.mu 保护；旧实现却把存档遍历放到了
+// 锁外，于是「60 秒一次」和「每 tick 一次」撞上就崩（概率性，日志里每 60 秒一次存档）。
+//
+// 修法：在锁内一次性复制成**私有快照**，之后 JSON / SQLite 的序列化全部在锁外
+// 针对这份副本进行，绝不与其他 goroutine 共享 map。
+func cloneStateLocked(st *jyevents.State) *jyevents.State {
+	if st == nil {
+		return nil
+	}
+	out := jyevents.NewState()
+	for k, v := range st.Marks {
+		out.Marks[k] = v
+	}
+	for k, v := range st.Marks2 {
+		out.Marks2[k] = v
+	}
+	for k, v := range st.Items {
+		out.Items[k] = v
+	}
+	for k, v := range st.Attrs {
+		out.Attrs[k] = v
+	}
+	for k, v := range st.Skills {
+		out.Skills[k] = v
+	}
+	return out
+}
+
 // persistAs 把当前状态全量写入 SQLite（主）与 JSON（备）。
 //
 // reason 只用于日志，便于区分「断线 / 学武 / 消点 / 定时」哪一次真正落了库。
+// 定时 / 断线 / saveNow 三条路径可能同时进来，用 persistMu 把「取快照 → 落盘」
+// 整段串行化，避免一次慢写入用旧快照盖掉新存档。
 func (c *Conn) persistAs(reason string) {
-	if c.account == 0 {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
+	store, saveDir := setup.store, setup.saveDir
+	if store == nil && saveDir == "" {
 		return
 	}
-	if setup.saveDir == "" && setup.store == nil {
-		return
-	}
+
 	c.mu.Lock()
+	if c.account == 0 {
+		c.mu.Unlock()
+		return
+	}
 	if !c.entered {
 		c.mu.Unlock()
 		c.log.Printf("[#%d] 跳过存档（%s）：本连接没走到 0x19，状态不完整", c.id, reason)
 		return
 	}
+	snap := cloneStateLocked(c.evState)
 	sv := &Save{
 		Account: c.account,
 		Map:     uint32(c.lastMap),
@@ -235,29 +277,31 @@ func (c *Conn) persistAs(reason string) {
 	if len(c.charTitle) > 0 {
 		sv.Title = hex.EncodeToString(c.charTitle)
 	}
-	st := c.evState
+	// SQLite 与 JSON 用**同一次快照**，避免两次加锁之间状态被改写造成两份存档不一致。
+	p := playerFromSnapshot(c.account, c.charName, c.charTitle,
+		c.lastMap, c.lastX, c.lastY, snap)
 	skillN := 0
-	if st != nil {
-		skillN = len(st.Skills)
+	if snap != nil {
+		skillN = len(snap.Skills)
 	}
 	c.mu.Unlock()
 
-	sv.fromState(st)
+	// 以下只碰 snap / sv / p 这些私有副本，不需要持锁。
+	sv.fromState(snap)
 
-	// SQLite 优先生效（全量状态）
 	var where []string
-	if setup.store != nil {
-		if err := setup.store.Save(stateToPlayer(c)); err != nil {
+	if store != nil {
+		if err := store.Save(p); err != nil {
 			c.log.Printf("[#%d] 写 SQLite 失败（%s）: %v", c.id, reason, err)
 		} else {
 			where = append(where, "SQLite")
 		}
 	}
-	if setup.saveDir != "" {
-		if err := writeSave(setup.saveDir, sv); err != nil {
+	if saveDir != "" {
+		if err := writeSave(saveDir, sv); err != nil {
 			c.log.Printf("[#%d] 保存存档失败（%s）: %v", c.id, reason, err)
 		} else {
-			where = append(where, savePath(setup.saveDir, c.account))
+			where = append(where, savePath(saveDir, sv.Account))
 		}
 	}
 	if len(where) > 0 {

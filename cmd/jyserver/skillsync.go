@@ -137,12 +137,15 @@ const (
 // 进阶表，所以必须在 0x70 之前发，否则刚写进去的进阶槽会被清掉——
 // 不过基本槽不在被清范围内，两者互不影响，这里仍按「先整表、后单条」的顺序。
 func (c *Conn) sendSkillList() {
+	// 取一份私有快照再遍历：evState 的 map 会被 tick / 存档 / 事件并发改写，
+	// 锁外持有 map 引用是 "concurrent map iteration and map write" 的温床。
 	c.mu.Lock()
+	snap := cloneStateLocked(c.evState)
+	c.mu.Unlock()
 	var skills map[int]int
 	var attrs map[string]int
-	if c.evState != nil {
-		skills = c.evState.Skills
-		attrs = c.evState.Attrs
+	if snap != nil {
+		skills, attrs = snap.Skills, snap.Attrs
 	}
 	expOf := func(id int) int {
 		if attrs == nil {
@@ -158,7 +161,6 @@ func (c *Conn) sendSkillList() {
 		return ok
 	}
 	basics, advanced, skipped := splitSkillRows(skills, expOf, valid)
-	c.mu.Unlock()
 
 	if len(advanced) > maxAdvancedSlots {
 		c.log.Printf("[#%d] 进阶武学 %d 门超过客户端 %d 槽，只下发前 %d 门（按等级降序）",

@@ -492,14 +492,15 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 		c.log.Printf("[#%d] 事件 map=%d id=%d「%s」未启用，不触发", c.id, e.Key.MapID, e.Key.EventID, e.Name)
 		return
 	}
+	// applyEvent 会直接写 evState 的 5 张 map（标记/物品/属性/武学），
+	// 必须与状态 tick、定时存档同在 c.mu 下，否则会撞出 fatal error：
+	// concurrent map iteration and map write（Go 不可 recover，进程直接退出）。
 	c.mu.Lock()
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
 	}
-	st := c.evState
+	text := applyEvent(c.evState, e)
 	c.mu.Unlock()
-
-	text := applyEvent(st, e)
 	c.log.Printf("[#%d] 执行事件 map=%d id=%d「%s」→ %s", c.id, e.Key.MapID, e.Key.EventID, e.Name, text)
 
 	// 反馈走 0x14 sub=3（系统讯息，已实测可显示）
@@ -865,9 +866,10 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 		return
 	}
 
-	text := applyEvent(st, e)
-
+	// 同上：事件引擎写 st 的 5 张 map，必须在 c.mu 内执行；
+	// 顺带把「回写金钱」放进同一锁段，避免中间被 tick 插入读到半更新状态。
 	c.mu.Lock()
+	text := applyEvent(st, e)
 	if v, ok := st.Attrs["金钱"]; ok {
 		c.moneyNow = v
 	}

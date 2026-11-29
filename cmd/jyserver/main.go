@@ -187,7 +187,8 @@ type Conn struct {
 	vitTickN  int  // 定时器累计拍数（只用于日志降噪）
 
 	// 存档（见 save.go）
-	autoSaveOn bool // 定时自动存档协程是否已启动
+	autoSaveOn bool       // 定时自动存档协程是否已启动
+	persistMu  sync.Mutex // 串行化「取快照 → 落盘」，避免慢写入用旧快照覆盖新存档
 }
 
 var connSeq int64

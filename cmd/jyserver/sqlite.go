@@ -47,41 +47,52 @@ func kvToState(p *jystore.Player) *jyevents.State {
 	return st
 }
 
-// stateToPlayer 把连接状态导出成存储层对象。
+// playerFromSnapshot 把「一次状态快照」导出成存储层对象。
+//
+// 纯函数：不加锁、不读 Conn，可以在锁外安全遍历 snap（见 cloneStateLocked）。
+// 存档路径用它，保证 SQLite 与 JSON 看到的是同一瞬间的状态。
+func playerFromSnapshot(account uint32, name, title []byte,
+	mapID, x, y uint16, st *jyevents.State) *jystore.Player {
+	p := &jystore.Player{
+		Account: account,
+		Name:    append([]byte(nil), name...),
+		Title:   append([]byte(nil), title...),
+		Map:     uint32(mapID),
+		X:       uint32(x),
+		Y:       uint32(y),
+		Marks:   map[string]int{},
+		Marks2:  map[string]int{},
+		Items:   map[string]int{},
+		Attrs:   map[string]int{},
+		Skills:  map[string]int{},
+	}
+	if st == nil {
+		return p
+	}
+	for k, v := range st.Marks {
+		p.Marks[itoa(k)] = v
+	}
+	for k, v := range st.Marks2 {
+		p.Marks2[itoa(k)] = v
+	}
+	for k, v := range st.Items {
+		p.Items[itoa(k)] = v
+	}
+	for k, v := range st.Attrs {
+		p.Attrs[k] = v
+	}
+	for k, v := range st.Skills {
+		p.Skills[itoa(k)] = v
+	}
+	return p
+}
+
+// stateToPlayer 是给非存档路径 / 测试用的便捷入口：自己加锁取一次快照。
 func stateToPlayer(c *Conn) *jystore.Player {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := &jystore.Player{
-		Account:  c.account,
-		Name:     append([]byte(nil), c.charName...),
-		Title:    append([]byte(nil), c.charTitle...),
-		Map:      uint32(c.lastMap),
-		X:        uint32(c.lastX),
-		Y:        uint32(c.lastY),
-		Marks:    map[string]int{},
-		Marks2:   map[string]int{},
-		Items:    map[string]int{},
-		Attrs:    map[string]int{},
-		Skills:   map[string]int{},
-	}
-	if st := c.evState; st != nil {
-		for k, v := range st.Marks {
-			p.Marks[itoa(k)] = v
-		}
-		for k, v := range st.Marks2 {
-			p.Marks2[itoa(k)] = v
-		}
-		for k, v := range st.Items {
-			p.Items[itoa(k)] = v
-		}
-		for k, v := range st.Attrs {
-			p.Attrs[k] = v
-		}
-		for k, v := range st.Skills {
-			p.Skills[itoa(k)] = v
-		}
-	}
-	return p
+	return playerFromSnapshot(c.account, c.charName, c.charTitle,
+		c.lastMap, c.lastX, c.lastY, cloneStateLocked(c.evState))
 }
 
 // parseKey 把 "50528" 这样的字符串键解析成 int。
