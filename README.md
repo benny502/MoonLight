@@ -14,7 +14,7 @@ jyserver-go/
 │   ├── config/config.ini    全部可调参数
 │   ├── data/                14 张静态表（商人/师傅/武功/事件/药品/掉落/MOB/…）
 │   └── *.go                 见下表
-├── cmd/jyrelay/             抓包中继（解密 + 记录）
+├── cmd/jyrelay/             抓包中继（双向解码：S→C 帧 + C→S 上行 `F6 11`）
 ├── internal/jyproto/        分帧、异或、Big5、0x1E 解析与构造
 ├── internal/jydata/         CSV 表解析
 ├── internal/jyevents/       事件脚本引擎
@@ -55,7 +55,11 @@ cmdXxx: handleXxx,
 - 处理器签名是 `func(c *Conn, args []byte)`（`Handler`，`handlers.go:873`），**没有返回值**，错误自己记日志。
 - 下行一律 `c.send(cmd, args)`：它负责组帧、按 `c.keyOut` 异或，并在**客户端没有该命令处理函数**时打一次警告
   （`jyproto.S2CHasHandler`）——这是排查「发了包但客户端无反应」的第一入口。
-- 上行未知命令会落到默认分支打「未实现 cmd=0xNN（N 字节）」，先看这条日志再动手。
+- 上行未知命令会落到默认分支打「未实现 cmd=0xNN（N 字节）」，但 `main.go` 的
+  `C->S cmd=0xNN len=N args=…` 流水行**带完整参数**，定案新命令先看它（零成本，不用抓真服）。
+- 抓真服包时 `jyrelay` 现在双向都记：上行是 `F6 11 <seq> + (frame ^ t)`、`t = seq ^ key`
+  （文档 49 §1），`upDecoder` 会从帧魔数反推掩码，日志/JSONL 直接给 `cmd` 与 `payload`；
+  旧版只解下行，`packets.jsonl` 里没有一条 C→S。
 
 ## 实现约定
 

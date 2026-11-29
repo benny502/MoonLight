@@ -55,14 +55,56 @@ type direction struct {
 	scene *os.File // 可选：把 S->C 的明文帧写成场景剧本
 	key   byte
 	df    jyproto.Deframer
-	recv  *os.File // 可选 JSONL
+	up    *upDecoder // 非 nil 表示这是 C->S 方向，走上行帧解码
+	recv  *os.File   // 可选 JSONL
 	log   *Logger
 	conn  int
 	n     int // 本方向已读字节数
 }
 
+// record 把一条已解出的包写进 JSONL。
+func (d *direction) record(p jyproto.Packet, key byte, desc string, extra map[string]any) {
+	if d.recv == nil {
+		return
+	}
+	rec := map[string]any{
+		"t":    time.Now().Format(time.RFC3339Nano),
+		"conn": d.conn,
+		"dir":  d.name,
+		"key":  key,
+		"cmd":  p.Cmd,
+		"raw":  hex.EncodeToString(p.Payload),
+		"desc": desc,
+	}
+	for k, v := range extra {
+		rec[k] = v
+	}
+	if b, err := json.Marshal(rec); err == nil {
+		d.recv.Write(append(b, '\n'))
+	}
+}
+
 func (d *direction) onData(buf []byte) {
-	// 先确认密钥还对不对；不对就暴力试出来（单字节，256 个值）
+	if d.log.Verbose() {
+		d.log.Printf("[#%d %s] %d 字节  密文=%s", d.conn, d.name, len(buf), jyproto.Hex(buf))
+	}
+	// 上行（C->S）：F6 11 <seq> + (frame ^ t)，掩码随 seq 变，必须单独解。
+	// 密钥由每包魔数反推，不依赖下行换钥同步，所以这里不调用 GuessKey。
+	if d.up != nil {
+		for _, p := range d.up.Feed(buf) {
+			desc := fmt.Sprintf("cmd=0x%02X payload=%s", p.Cmd, jyproto.Hex(p.Payload))
+			d.log.Printf("[#%d %s] seq=0x%02X key=0x%02X %s", d.conn, d.name, p.Seq, p.Key, desc)
+			d.record(p.Packet, p.Key, desc, map[string]any{"seq": p.Seq})
+		}
+		if d.up.Bad > 0 {
+			d.log.Printf("[#%d %s] 警告：上行畸形帧 %d 个，丢弃 %d 字节",
+				d.conn, d.name, d.up.Bad, d.up.Dropped)
+		}
+		d.n += len(buf)
+		return
+	}
+
+	// 下行（S->C）：先确认密钥还对不对；不对就暴力试出来（单字节，256 个值）
 	if k, changed, ok := jyproto.GuessKey(buf, d.key); ok && changed {
 		d.log.Printf("[#%d %s] *** 检测到密钥变化：0x%02X → 0x%02X ***", d.conn, d.name, d.key, k)
 		d.key = k
@@ -70,11 +112,11 @@ func (d *direction) onData(buf []byte) {
 
 	plain := jyproto.Xor(buf, d.key)
 	if d.log.Verbose() {
-		d.log.Printf("[#%d %s] %d 字节  密文=%s", d.conn, d.name, len(buf), jyproto.Hex(buf))
 		d.log.Printf("[#%d %s]          ^%02X = %s", d.conn, d.name, d.key, jyproto.Hex(plain))
 	}
 	for _, p := range d.df.Feed(plain) {
-		d.log.Printf("[#%d %s] %s", d.conn, d.name, jyproto.Describe(p.Cmd, p.Payload))
+		desc := jyproto.Describe(p.Cmd, p.Payload)
+		d.log.Printf("[#%d %s] %s", d.conn, d.name, desc)
 		if p.Cmd == jyproto.CmdRekey {
 			d.log.Printf("[#%d %s] !! 收到换键包，后续密钥可能变化（已开启自动识别）", d.conn, d.name)
 		}
@@ -87,20 +129,7 @@ func (d *direction) onData(buf []byte) {
 				d.scene.Sync()
 			}
 		}
-		if d.recv != nil {
-			rec := map[string]any{
-				"t":    time.Now().Format(time.RFC3339Nano),
-				"conn": d.conn,
-				"dir":  d.name,
-				"key":  d.key,
-				"cmd":  p.Cmd,
-				"raw":  hex.EncodeToString(p.Payload),
-				"desc": jyproto.Describe(p.Cmd, p.Payload),
-			}
-			if b, err := json.Marshal(rec); err == nil {
-				d.recv.Write(append(b, '\n'))
-			}
-		}
+		d.record(p, d.key, desc, nil)
 	}
 	if d.df.Bad > 0 {
 		d.log.Printf("[#%d %s] 警告：畸形帧 %d 个，丢弃 %d 字节",
@@ -228,7 +257,7 @@ func main() {
 		}
 		log.Printf("[#%d] 新连接 %s → %s", id, cli.RemoteAddr(), *target)
 
-		c2s := &direction{name: "C->S", key: key, log: log, conn: id, recv: rec}
+		c2s := &direction{name: "C->S", key: key, log: log, conn: id, recv: rec, up: &upDecoder{}}
 		s2c := &direction{name: "S->C", key: key, log: log, conn: id, recv: rec, scene: sceneF}
 		go pump(srv, cli, c2s)
 		go pump(cli, srv, s2c)
