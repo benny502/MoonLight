@@ -441,7 +441,7 @@ func main() {
 		cmdBuy0A:         handleBuy0A,        // 购买
 		cmdLearn5E:       handleLearn5E,      // 消点（向师傅投入学习点数）
 		cmdRestReq57:     handleRest57,       // 客栈住店三步握手（03/01/02）
-		cmdEquip61:       handleEquip61,      // 武功灯笼：指定使用/切换武功（文档 51，回包待定案）
+		cmdEquip61:       handleEquip61,      // 武功灯笼：指定使用/切换武功（文档 51，回 0x6E 确认帧）
 		// C->S 0x31：客户端场景初始化完成（与 S2C 0x31 同号，实测带本机 IP + 服务器名）
 		cmdSceneOK: handleClientInit,
 		// C1 战斗/掉落/拾取（逆向分析-42/43/44）

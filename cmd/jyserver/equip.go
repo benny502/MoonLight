@@ -14,13 +14,14 @@ package main
 //	  51 0F = 0x0F51 = 3921 = 蔣家心法（武学系数.csv EquipPos={心;}）
 //	  54 0F = 0x0F54 = 3924 = 中鋒刀法（EquipPos={刀;格;}）
 //
-// 槽位语义（2026-11-29 二次实测，高置信）：
+// 槽位语义（2026-11-29 13:19 真服 0x1E 整表**终确认**）：
 //   - 私服登录 SQL `SELECT eq_kf_0,eq_kf_1,...,eq_kf_15 FROM char_equip`
 //     （D:/JY 服务端/MySQL5.5/data/mysql/general_log.CSV:66）——**正好 16 个槽**；
 //   - 实测首字节 00 / 05 / 0D 全落在 0..15；
-//   - 同一门 3924 分别出现在槽 0 与槽 13 → 首字节是「位置」而非「武功类别」，
-//     也不是子命令码（三个包都是有效武功 id，没有 id=0 的取消包）。
-// 仍待真服抓包最终确认，但按 16 槽记账已不会再有歧义。
+//   - 同一门 3924 分别出现在槽 0 与槽 13 → 首字节是「位置」而非「武功类别」；
+//   - 真服 0x1E 里槽 5 = i=940 = i=930+5*2，与 C→S 首字节 0x05 精确对应。
+// ⚠️ **槽号不绑定装备位置**：实测同一位置类别分布在不同槽、同一槽也能放不同类别，
+// 因此服务端不做「槽号 ↔ 武学系数.csv 装备位置」校验（文档 51 §1.8）。
 //
 // 截图互证：灯笼「内」页勾选「✓ 蔣家心法 2級」，与登录时 0xAA 下发的
 // `51 0F 02 00 17 00 00 00`（id=3921 / 等级 2 / 熟练度 23）完全对应。
@@ -32,13 +33,41 @@ package main
 //     循环读 `u32 实体id + u16 值` 并查名字表；它不是 3 字节回声，
 //     所以绝不能把上行 args 原样当服务端确认帧的正式实现（echo 仅供实验）。
 //
-// ⚠️ 尚未定案：① 服务端 S→C 确认帧；② 登录回填用的 0x1E 装备槽偏移
-// （客户端 `s2c_1e_FUN_00661734.c` 显示前段是 `u16 n + n*5` 字节变长物品区，
-// 1199/1358/1413/1428 四个官服样本的长度差严格等于 Δn×5，所以同布局内
-// 「距包尾偏移」恒定，但旧布局 0x186 的 end-relative 值从未实测）。
+// ✅ 服务端确认帧已定案（2026-11-29 13:03 真服抓包，文档 51 §1.5）：
 //
-// 因此本 handler 默认**只解析 + 记账 + 落库，不下发任何帧**：
-// 客户端重开灯笼时读不到服务端确认，勾选状态回退是**预期行为**，不是存档失败。
+//	13:03:36  C->S 0x61 05 E9 03  →  13:03:36  S->C 0x6E 05 E9 03  (+0.000s)
+//	13:03:59  C->S 0x61 05 E8 03  →  13:03:59  S->C 0x6E 05 E8 03  (+0.001s)
+//
+// 即：确认帧命令字是 **0x6E**（不是 0x61），载荷就是上行 args 的 3 字节原样回声。
+// 静态互证 `_re/out/decomp2/s2c_6e_FUN_006652c4.c`：取第 1 字节 slot（边界 0..14）、
+// 从偏移 2 读 u16 武功 id，写进 `DAT_018c7054 + 0x71E0 + slot*2` 的 u16 表 ——
+// 正是客户端的灯笼装备槽表。关窗重开和「請在武功燈籠先指定使用內功」读的都是它，
+// 所以缺这一帧会同时造成「勾选回退」和「修炼内功无反应」，两个症状同源。
+//
+// ✅ 登录回填也已定案（2026-11-29 13:19 第二次登录抓包，文档 51 §1.6）：
+//
+// 真服「装备前 / 装备后」两份 0x1E（都是 1965 字节）距包尾 byte-diff 只有 10 字节，
+// 其中唯一与装备有关的是 k=1025（绝对偏移 i=940）的 u16：
+//
+//	4024 (0x0FB8 易筋經 {心;})  →  1000 (0x03E8 少林心法 {心;})
+//
+// 往上展开就是 16 槽 u16 小端整表（i=930 起，槽 0..15，i=930+slot*2）：
+//
+//	[3504 金烏刀法, 0, 0, 0, 1015 普渡杖法, 1000 少林心法, 1021 一指禪,
+//	 1305 淩波微步, 0, 0, 0, 1054 寂滅爪精要, 1305 淩波微步, 1054 寂滅爪精要, 0, 0]
+//
+// 槽 5 = i=930+5*2 = i=940，与 C→S 0x61 的首字节 0x05 精确对应；
+// 每个非零值都能在 武学系数.csv 查到。
+// ⚠️ 不要从这份表反推「槽号 ↔ 装备位置」固定映射：{拳;格;} 出现在槽 6/11/13，
+// {轻;闪;} 出现在槽 7/12，而 Go 服实测槽 13 放 {刀;格;} 的中鋒刀法也正常勾选
+// （客户端自己发的 0x61 0D 54 0F）。槽号是纯索引，服务端不校验装备位置。
+//
+// ⚠️ 但这个偏移**不能套到 Go 服**：Go 服下发的 0x1E 是 1413 字节模板
+// （char_1e_1413.bin，官服样本），真服这份是 1965 字节，前部变长物品区长度不同；
+// 实测 1413 模板里 k=1035 处还是 5 字节物品记录（E3 00 00 00 C8），
+// 整包也**搜不到任何 16 槽武功表**，连名字/金钱的距尾偏移都对不上。
+// 所以登录回填不写 0x1E，改用已定案的 S→C 0x6E 逐槽下发（效果等价：客户端
+// s2c_6e 直接把 <slot><u16 id> 写进 角色+0x71E0+slot*2，正是 0x1E 要填的那张表）。
 
 import (
 	"encoding/binary"
@@ -50,7 +79,9 @@ import (
 
 const (
 	cmdEquip61      = 0x61
+	cmdEquipAck6E   = 0x6E    // S→C 确认帧：真服实测把上行 3 字节原样回给客户端
 	equipSlotCount  = 16      // 私服 char_equip.eq_kf_0..15，实测首字节 00/05/0D
+	equipAckMaxSlot = 14      // s2c_6e_FUN_006652c4：`if (0xe < slot) 抛异常`
 	equipAttrPrefix = "装备武功_" // evState.Attrs 键前缀 → player_kv(kind='attr')
 )
 
@@ -100,15 +131,67 @@ func formatEquipSlots(slots [equipSlotCount]uint16) string {
 	return strings.Join(parts, " ")
 }
 
+// sendEquipSlotsOnLogin 在客户端场景初始化完成后，把存档里的灯笼装备表
+// 用 S→C 0x6E 逐槽补发给客户端，实现「重登后仍保持勾选」。
+//
+// 为什么不写 0x1E：真服确实把 16 槽塞在登录 0x1E 里（文档 51 §1.6），
+// 但那是 1965 字节布局；Go 服下发的 1413 字节模板是另一套布局，
+// 距包尾偏移不通用，硬写会破坏其他字段。0x6E 是已实测、且客户端
+// s2c_6e 直接写同一张 角色+0x71E0+slot*2 表的等价通道。
+//
+// 空槽不下发（真服从未下发过 id=0 的 0x6E，且客户端初始就是 0）。
+// 静态解析器 s2c_6e 的槽位上界是 14（0xe < slot 即抛异常），
+// 所以槽 15 只落库、不补发，并打日志提醒。
+func (c *Conn) sendEquipSlotsOnLogin() {
+	if !cfg.EquipLoginResend {
+		c.log.Printf("[#%d] 登录回填已关闭（equip_login_resend=off），保留存档但不下发 0x6E", c.id)
+		return
+	}
+	slots := equippedSlots(c)
+	sent, empty, skipped := 0, 0, 0
+	for i, id := range slots {
+		if id == 0 {
+			empty++
+			continue
+		}
+		if i > equipAckMaxSlot {
+			skipped++
+			c.log.Printf("[#%d] 登录回填跳过槽 %d（武功 %d）：s2c_6e 槽位上界为 %d，"+
+				"下发可能触发客户端异常；存档仍保留", c.id, i, id, equipAckMaxSlot)
+			continue
+		}
+		args := make([]byte, 3)
+		args[0] = byte(i)
+		binary.LittleEndian.PutUint16(args[1:3], id)
+		if err := c.send(cmdEquipAck6E, args); err != nil {
+			c.log.Printf("[#%d] 登录回填 0x6E 槽 %d 武功 %d 失败: %v", c.id, i, id, err)
+			continue
+		}
+		sent++
+	}
+	// 旧文案「跳过 0 槽」会被误读成「跳过槽位 0」，实际槽 0 的帧确实下发了。
+	// 明确写出「空槽」与「越界跳过」两个计数，排查时不产生歧义。
+	c.log.Printf("[#%d] 登录回填灯笼装备表：%s（下发 %d 帧 0x6E，空槽 %d 个不下发，越界跳过 %d 槽）",
+		c.id, formatEquipSlots(slots), sent, empty, skipped)
+}
+
 // handleEquip61 处理灯笼勾选 / 取消 / 切换。
 //
-// 上行形态目前只见过 3 字节；更长的包也照样解析前 3 字节并把多余部分打进日志，
-// 方便后续定案「切换」「取消」的参数差异。
+// 三种动作都是同一个 3 字节形态 `<u8 槽位 0..15><u16 武功id>`，已全部实测
+// （真服抓包见文档 51 §1.5，Go 服实机见 §1.7）：
+//
+//	勾选       id = 武功 id，如 `00 54 0F`（槽0 / 中鋒刀法 3924）
+//	同槽切换   id 换成另一门，如 `05 E9 03` → `05 E8 03`
+//	取消       id = 0，如 `00 00 00`、`05 00 00` —— 删掉该槽并原样回 0x6E
+//
+// 短包（<3 字节）从未在真机出现过，只记日志、不写状态、不回帧。
+// 更长的包也照样解析前 3 字节并把多余部分打进日志。
 func handleEquip61(c *Conn, args []byte) {
 	raw := fmt.Sprintf("% X", args)
 
 	if len(args) < 3 {
-		c.log.Printf("[#%d] 0x61 灯笼请求（短包 %d 字节）：%s —— 疑似取消选择 UnSelectWu(0,0)，待定案",
+		c.log.Printf("[#%d] 0x61 灯笼请求（短包 %d 字节）：%s —— 真机未见过；"+
+			"取消已定案为 3 字节 `<槽位> 00 00`，此包只记录不处理",
 			c.id, len(args), raw)
 		return
 	}
@@ -146,26 +229,46 @@ func handleEquip61(c *Conn, args []byte) {
 	c.log.Printf("[#%d] 0x61 指定使用武功：槽位=0x%02X 武功=%d(%s) 装备位置=%s 已学等级=%d%s 原始=%s",
 		c.id, slot, id, name, equipPos, level, extra, raw)
 	if slot >= equipSlotCount {
-		c.log.Printf("[#%d] 0x61 警告：槽位 0x%02X 超出 16 槽约定（char_equip.eq_kf_0..15），原样记账待定案",
-			c.id, slot)
+		c.log.Printf("[#%d] 0x61 警告：槽位 0x%02X 超出 16 槽约定（char_equip.eq_kf_0..15）；"+
+			"仍记账落库，但不下发确认帧（s2c_6e 上界 %d，文档 51 §1.8）",
+			c.id, slot, equipAckMaxSlot)
+	} else if slot > equipAckMaxSlot {
+		c.log.Printf("[#%d] 0x61 槽位 0x%02X（槽 15）：已落库但**未下发 0x6E** —— "+
+			"s2c_6e_FUN_006652c4 的 `if (0xe < slot) 抛异常`，回帧会让客户端崩；"+
+			"真服该槽确认帧无样本，不臆测（文档 51 §1.8）", c.id, slot)
 	}
 	c.log.Printf("[#%d] 当前灯笼装备表（16 槽）：%s", c.id, formatEquipSlots(equippedSlots(c)))
 
 	// 立刻落库：与学武/消点同一套 player_kv 事务（文档 50）。
 	c.saveNow("灯笼装备")
 
+	// ⚠️ 静态边界（文档 51 §1.8）：客户端 s2c_6e 解析器 `if (0xe < slot) 抛异常`。
+	// 槽 >14（槽 15、以及 >=16 的越界值）下发任何确认帧都会触发客户端异常；
+	// 登录回填已经跳过这些槽，运行时也统一不回帧 —— 只记账落库，等真服样本再定案。
+	if slot > equipAckMaxSlot {
+		return
+	}
+
+	// 真服实测（文档 51 §1.5）：确认帧是 S→C 0x6E + 上行 3 字节原样回声。
+	// 客户端 s2c_6e handler 据此写灯笼装备槽表；缺帧就会关窗回退 / 修炼无效。
 	switch cfg.EquipReplyMode {
+	case "none":
+		c.log.Printf("[#%d] 0x61 已落库但**未下发确认帧**（equip_reply_mode=none）："+
+			"客户端重开灯笼会回退", c.id)
 	case "echo":
-		// 实验模式：把上行载荷原样回一条 S→C 0x61。
-		// 未经真服抓包验证，客户端可能不认甚至解析异常；默认关闭。
+		// 旧实验：回 S→C 0x61。真服抓包已证伪（0x61 是实体外观块，不是确认帧），
+		// 保留仅供对照，不要在生产配置里用。
 		if err := c.send(cmdEquip61, append([]byte(nil), args...)); err != nil {
 			c.log.Printf("[#%d] 0x61 实验回声下发失败: %v", c.id, err)
 		} else {
-			c.log.Printf("[#%d] 0x61 实验模式 echo：已回 %d 字节原样载荷（未验证，客户端可能不认）",
-				c.id, len(args))
+			c.log.Printf("[#%d] 实验模式 echo：回了 0x61（真服实测应为 0x6E，仅作对照）", c.id)
 		}
-	default:
-		c.log.Printf("[#%d] 0x61 已落库但**未下发确认帧**（equip_reply_mode=none）："+
-			"客户端重开灯笼会回退，这是定案前的预期行为", c.id)
+	default: // "6e" —— 定案实现
+		if err := c.send(cmdEquipAck6E, append([]byte(nil), args...)); err != nil {
+			c.log.Printf("[#%d] 0x6E 装备确认帧下发失败: %v", c.id, err)
+		} else {
+			c.log.Printf("[#%d] 0x6E 装备确认帧：槽位=%d 武功=%d 原样回声 % X",
+				c.id, slot, id, args)
+		}
 	}
 }

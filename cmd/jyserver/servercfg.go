@@ -76,10 +76,12 @@ type serverConfig struct {
 	CostAttackQi                  int // 同上，扣气
 	CostAttackShen                int // 同上，扣神
 
-	// 武功灯笼 0x61（文档 51）：S→C 确认帧尚未抓包定案，
-	// 默认 none = 只解析/记账/落库，不下发任何帧。
-	// echo = 实验模式，把上行 3 字节原样回一条 0x61（客户端可能不认）。
+	// 武功灯笼 0x61（文档 51）：真服实测确认帧 = S→C 0x6E + 上行 3 字节原样回声。
+	// 6e   = 定案实现（默认）；none = 只落库不回包；echo = 旧实验回 0x61（已证伪）。
 	EquipReplyMode string
+	// 登录时用 0x6E 逐槽补发存档里的灯笼装备表（文档 51 §1.6）。
+	// 真服靠 0x1E 回填，但 Go 服 1413 模板与真服 1965 布局不通用，故走 0x6E。
+	EquipLoginResend bool
 }
 
 // defaultServerConfig 是官方/私服现状对应的默认值。
@@ -106,7 +108,8 @@ func defaultServerConfig() serverConfig {
 		RestFee:        10,
 		ItemUseCheck:   false,
 		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
-		EquipReplyMode: "none", // 0x61 确认帧未定案，默认不回包
+		EquipReplyMode:   "6e", // 真服实测：0x61 后回 0x6E + 上行 3 字节回声
+		EquipLoginResend: true, // 登录逐槽补发装备表（真服靠 0x1E，Go 服走 0x6E）
 	}
 }
 
@@ -299,10 +302,19 @@ func applyConfig(data []byte) {
 			}
 		case strings.EqualFold(string(key), "equip_reply_mode"):
 			switch strings.ToLower(strings.TrimSpace(val)) {
-			case "echo":
-				cfg.EquipReplyMode = "echo"
-			default:
+			case "none":
 				cfg.EquipReplyMode = "none"
+			case "echo":
+				cfg.EquipReplyMode = "echo" // 旧实验：回 0x61，真服实测已证伪
+			default:
+				cfg.EquipReplyMode = "6e" // 定案实现
+			}
+		case strings.EqualFold(string(key), "equip_login_resend"):
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "0", "off", "false", "no":
+				cfg.EquipLoginResend = false
+			default:
+				cfg.EquipLoginResend = true
 			}
 		}
 		_ = section // 段名只用于可读性，键名已足够唯一
@@ -358,12 +370,12 @@ func describeConfig() string {
 	}
 	return fmt.Sprintf("打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
 		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
-		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 来源 %s",
+		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v / 来源 %s",
 		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
 		cfg.StartJing, cfg.StartQi, cfg.StartShen,
 		cfg.CostMoveJing, cfg.CostLearnJing, cfg.CostAttackJing, cfg.CostAttackQi, cfg.CostAttackShen,
-		cfg.EquipReplyMode, src)
+		cfg.EquipReplyMode, cfg.EquipLoginResend, src)
 }
