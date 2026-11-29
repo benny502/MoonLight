@@ -88,6 +88,9 @@ func handleMove06(c *Conn, args []byte) {
 
 	// 实时落库（节流到每 2 秒最多一次）：下次登录（甚至服务端重启后）都能回到这里
 	c.persistPos(curMap, x2, y2)
+
+	// 操作扣精入口（默认 0 = 不扣；规则未实测，见 config.ini [vitals]）
+	c.spendVitals(vitalsDelta{Jing: cfg.CostMoveJing})
 }
 
 // applyEvent 执行一条事件，并生成一句给玩家看的反馈。
@@ -300,6 +303,9 @@ func handleLearn5E(c *Conn, args []byte) {
 		c.log.Printf("[#%d] 0x5E 拒绝：未知武功 %d（武学系数.csv 查不到，无法定上限）", c.id, skill)
 		return
 	}
+
+	// 消点扣精：只有请求通过校验才扣（默认 0 = 不扣，规则未实测）
+	c.spendVitals(vitalsDelta{Jing: cfg.CostLearnJing})
 
 	c.mu.Lock()
 	if c.evState == nil {

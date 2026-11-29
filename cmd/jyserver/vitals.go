@@ -156,11 +156,24 @@ func (c *Conn) storeVitalsLocked(v vitals) {
 	a[kVitWater], a[kVitWaterMax] = v.Water, v.WaterMax
 }
 
-// initVitals 在登录时把默认值落进状态（已有存档则不动）。
+// initVitals 在登录时把状态落进内存（已有存档则以存档为准）。
+//
+// start_jing/qi/shen 是**调试用登录覆盖**：只要 > 0 就把当前值设成它，
+// 不管有没有存档（0 = 完全不干预）。用来把精压到低于上限，验证吃药的相对回复；
+// 上限不被改动，clamp 仍然生效。
 func (c *Conn) initVitals() vitals {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v := c.vitalsLocked()
+	if cfg.StartJing > 0 {
+		v.Jing = clampInt(cfg.StartJing, 0, v.JingMax)
+	}
+	if cfg.StartQi > 0 {
+		v.Qi = clampInt(cfg.StartQi, 0, v.QiMax)
+	}
+	if cfg.StartShen > 0 {
+		v.Shen = clampInt(cfg.StartShen, 0, v.ShenMax)
+	}
 	c.storeVitalsLocked(v)
 	return v
 }
@@ -191,6 +204,28 @@ func (c *Conn) addVitals(d vitalsDelta) (vitals, bool) {
 	c.storeVitalsLocked(v)
 	c.mu.Unlock()
 	return v, v != before
+}
+
+// spendVitals 是服务端替客户端记账「操作消耗」的唯一入口。
+//
+// 客户端本地扣精不上报，所以 0x06 移动 / 0x5E 消点 / 0xD8 攻击这些动作
+// 要由服务端按 config 的成本扣一次，并用 0x7B 把结果推给客户端。
+// 目前各成本默认 0（规则未实测，不猜数值）；实测后只改 config.ini 即可。
+// 参数里的字段写**正数**表示扣多少。
+func (c *Conn) spendVitals(cost vitalsDelta) (vitals, bool) {
+	if cost == (vitalsDelta{}) {
+		return c.vSnapshot(), false
+	}
+	v, changed := c.addVitals(vitalsDelta{
+		Jing: -cost.Jing, Qi: -cost.Qi, Shen: -cost.Shen, Nei: -cost.Nei,
+		Food: -cost.Food, Water: -cost.Water,
+	})
+	if changed {
+		if err := c.sendVitals(v); err != nil {
+			c.log.Printf("[#%d] 操作扣精后下发 0x7B 失败: %v", c.id, err)
+		}
+	}
+	return v, changed
 }
 
 // setVitalsFull 把四项恢复到上限（客栈休息用）。

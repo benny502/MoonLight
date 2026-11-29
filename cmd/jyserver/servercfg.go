@@ -64,6 +64,17 @@ type serverConfig struct {
 	RestEnabled    bool // 客栈休息是否开启
 	RestFee        int  // 住店费用（两）
 	ItemUseCheck   bool // 吃药是否校验背包数量
+
+	// 客户端操作扣精（文档 48/49）：客户端本地扣精不上报，服务端必须自己记账，
+	// 否则精永远是满的，任何恢复药都看不出效果。
+	// 具体哪些操作扣、扣多少尚未实测，所以**默认值全是 0 = 不扣**，
+	// 只把入口预留好；实测后填 config.ini 即可，不用改代码。
+	StartJing, StartQi, StartShen int // 新角色登录时的当前值（0 = 用上限；调试用）
+	CostMoveJing                  int // 每次 0x06 移动报点扣精
+	CostLearnJing                 int // 每次 0x5E 消点扣精
+	CostAttackJing                int // 每次 0xD8 攻击上报扣精
+	CostAttackQi                  int // 同上，扣气
+	CostAttackShen                int // 同上，扣神
 }
 
 // defaultServerConfig 是官方/私服现状对应的默认值。
@@ -89,6 +100,7 @@ func defaultServerConfig() serverConfig {
 		RestEnabled:    true,
 		RestFee:        10,
 		ItemUseCheck:   false,
+		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
 	}
 }
 
@@ -247,6 +259,38 @@ func applyConfig(data []byte) {
 			}
 		case strings.EqualFold(string(key), "item_use_check"):
 			cfg.ItemUseCheck = truthy(val)
+		case strings.EqualFold(string(key), "start_jing"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.StartJing = n
+			}
+		case strings.EqualFold(string(key), "start_qi"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.StartQi = n
+			}
+		case strings.EqualFold(string(key), "start_shen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.StartShen = n
+			}
+		case strings.EqualFold(string(key), "cost_move_jing"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CostMoveJing = n
+			}
+		case strings.EqualFold(string(key), "cost_learn_jing"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CostLearnJing = n
+			}
+		case strings.EqualFold(string(key), "cost_attack_jing"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CostAttackJing = n
+			}
+		case strings.EqualFold(string(key), "cost_attack_qi"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CostAttackQi = n
+			}
+		case strings.EqualFold(string(key), "cost_attack_shen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CostAttackShen = n
+			}
 		}
 		_ = section // 段名只用于可读性，键名已足够唯一
 	}
@@ -300,9 +344,12 @@ func describeConfig() string {
 		items = append(items, strconv.FormatUint(uint64(id), 10))
 	}
 	return fmt.Sprintf("打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
-		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v / 来源 %s",
+		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
+		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 来源 %s",
 		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
-		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck, src)
+		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
+		cfg.StartJing, cfg.StartQi, cfg.StartShen,
+		cfg.CostMoveJing, cfg.CostLearnJing, cfg.CostAttackJing, cfg.CostAttackQi, cfg.CostAttackShen, src)
 }

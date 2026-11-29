@@ -105,6 +105,10 @@ func handleUseItem(c *Conn, args []byte) {
 		c.mu.Unlock()
 	}
 
+	// 药品效果一律按「药品.csv 的回复量」加到**服务端记账的当前值**上，
+	// 再把这个绝对值用 0x7B 推下去；不按客户端的表现去猜，也不整包刷满。
+	// 当前值会被操作扣精（cost_*）与状态tick改变，所以这里天然是相对回复。
+	before := c.vSnapshot()
 	d := vitalsDelta{
 		Jing: int(med.Jing) * count, JingMax: int(med.MaxJing) * count,
 		Qi: int(med.Qi) * count, QiMax: int(med.MaxQi) * count,
@@ -113,6 +117,9 @@ func handleUseItem(c *Conn, args []byte) {
 		Food: int(med.Food) * count, Water: int(med.Water) * count,
 	}
 	v, vChanged := c.addVitals(d)
+	c.log.Printf("[#%d] 吃药按回复量结算：精 %d→%d、气 %d→%d、神 %d→%d、内 %d→%d、饱食 %d→%d、饮水 %d→%d",
+		c.id, before.Jing, v.Jing, before.Qi, v.Qi, before.Shen, v.Shen,
+		before.Nei, v.Nei, before.Food, v.Food, before.Water, v.Water)
 
 	// 学点/实战/名声/杀气 走原有的属性刷新通道
 	extra := map[string]int{}

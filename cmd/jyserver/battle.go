@@ -51,6 +51,10 @@ func handleUnitStateD7(c *Conn, args []byte) {
 // 服务端不参与伤害计算，ack 里只回玩家自己的 jyid 与倒计时。
 func handleAtkReportD8(c *Conn, args []byte) {
 	c.sendCombatAck()
+	// 攻击扣精气神（默认全 0 = 不扣；规则未实测，见 config.ini [vitals]）
+	c.spendVitals(vitalsDelta{
+		Jing: cfg.CostAttackJing, Qi: cfg.CostAttackQi, Shen: cfg.CostAttackShen,
+	})
 }
 
 // sendCombatAck 发一条 0xD8 战斗 ack：01 + u32(jyid) + u32(递减计数器)。
