@@ -370,7 +370,12 @@ func handleLearn5E(c *Conn, args []byte) {
 		c.id, tgt.SkillName, skill, tgt.Limit, capSrc, pts, wis, gain, coef,
 		cur, skillNeedExp(cur, coef), cur, next, expLeft, left)
 
-	// 消点结果立刻落库（等级 + 熟练度 + 剩余学点都在 evState 里）。
+	// 私服改动（文档 48 §1.3，2026-11-29 17:44 真服抓包）：消「基本內功 8006」时
+	// 直接抬高精/气/神/内力上限，0x68 之后按真服格式回 4 帧单 attr 0x7B。
+	// 只抬上限、不补当前值。必须在 saveNow 之前，让新上限随这次消点一起落库。
+	c.applyLearnCaps(skill, cur, next)
+
+	// 消点结果立刻落库（等级 + 熟练度 + 剩余学点 + 新上限都在 evState 里）。
 	c.saveNow("消点")
 }
 

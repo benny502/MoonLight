@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"testing"
 
 	"jyserver/internal/jydata"
@@ -201,5 +202,134 @@ func TestDescribeMedicine(t *testing.T) {
 	}
 	if got := describeMedicine(&jydata.Medicine{Name: "空"}, 1); got != "" {
 		t.Fatalf("无效果应为空串，得到 %q", got)
+	}
+}
+
+// ── 消点提升精/气/神/内力上限（2026-11-29 17:44 真服抓包，文档 48 §1.3）──
+
+func withCapsConn(t *testing.T) (*Conn, *captureSock, func()) {
+	t.Helper()
+	oldCfg := cfg
+	cfg = defaultServerConfig()
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.initVitals()
+	return c, sock, func() { cfg = oldCfg }
+}
+
+// capFrameValues 把 0x7B 帧解成 attr id → 值；每帧必须是单 attr 6 字节。
+func capFrameValues(t *testing.T, sock *captureSock) map[byte]int64 {
+	t.Helper()
+	out := map[byte]int64{}
+	for _, f := range framesByCmd(sock, cmdAttr7B) {
+		if len(f) != 6 {
+			t.Fatalf("上限帧必须是 6 字节单 attr，实际 %d 字节：% X", len(f), f)
+		}
+		if f[1] != attrFlagSet {
+			t.Fatalf("flag 应为 0x%02X，实际 % X", attrFlagSet, f)
+		}
+		if _, dup := out[f[0]]; dup {
+			t.Fatalf("attr 0x%02X 重复下发", f[0])
+		}
+		v := uint32(f[2]) | uint32(f[3])<<8 | uint32(f[4])<<16 | uint32(f[5])<<24
+		out[f[0]] = int64(v)
+	}
+	return out
+}
+
+// TestLearnCapsRelativeFrames 默认 relative：4 帧单 attr，只抬上限不补当前值。
+func TestLearnCapsRelativeFrames(t *testing.T) {
+	c, sock, done := withCapsConn(t)
+	defer done()
+
+	c.applyLearnCaps(8006, 1, 2)
+
+	if got := len(framesByCmd(sock, cmdAttr7B)); got != 4 {
+		t.Fatalf("应下发 4 帧单 attr 0x7B，实际 %d 帧", got)
+	}
+	got := capFrameValues(t, sock)
+	want := map[byte]int64{
+		AttrIDJingMax: 260 + 400,
+		AttrIDQiMax:   108 + 400,
+		AttrIDShenMax: 308 + 400,
+		AttrIDNeiMax:  1 + 5,
+	}
+	for id, w := range want {
+		if got[id] != w {
+			t.Fatalf("attr 0x%02X 应为 %d，得到 %d", id, w, got[id])
+		}
+	}
+	v := c.vSnapshot()
+	if v.Jing != 260 || v.Qi != 108 || v.Shen != 308 || v.Nei != 1 {
+		t.Fatalf("当前值不应被补满/改动，得到 %+v", v)
+	}
+}
+
+// TestLearnCapsAbsoluteMatchesRealServer absolute 模式逐字节复现真服等级 1 / 3 的 4 帧。
+func TestLearnCapsAbsoluteMatchesRealServer(t *testing.T) {
+	c, sock, done := withCapsConn(t)
+	defer done()
+	cfg.LearnCapSync = "absolute"
+
+	c.applyLearnCaps(8006, 0, 1)
+	want1 := [][]byte{
+		{0x15, 0x01, 0x62, 0x02, 0, 0}, // 精上限 610
+		{0x17, 0x01, 0x60, 0x09, 0, 0}, // 气上限 2400
+		{0x19, 0x01, 0x62, 0x02, 0, 0}, // 神上限 610
+		{0x1C, 0x01, 0x06, 0x00, 0, 0}, // 内力上限 6
+	}
+	for i, w := range want1 {
+		if got := framesByCmd(sock, cmdAttr7B)[i]; !bytes.Equal(got, w) {
+			t.Fatalf("等级 1 第 %d 帧应为 % X，得到 % X", i, w, got)
+		}
+	}
+
+	sock.frames = nil
+	c.applyLearnCaps(8006, 2, 3)
+	want3 := [][]byte{
+		{0x15, 0x01, 0x82, 0x05, 0, 0}, // 1410
+		{0x17, 0x01, 0x80, 0x0C, 0, 0}, // 3200
+		{0x19, 0x01, 0x82, 0x05, 0, 0}, // 1410
+		{0x1C, 0x01, 0x10, 0x00, 0, 0}, // 16
+	}
+	for i, w := range want3 {
+		if got := framesByCmd(sock, cmdAttr7B)[i]; !bytes.Equal(got, w) {
+			t.Fatalf("等级 3 第 %d 帧应为 % X，得到 % X", i, w, got)
+		}
+	}
+}
+
+// TestLearnCapsOnlyForBasicNeigong 真服同场消 3921 蔣家心法一帧上限都没有；off 也不发。
+func TestLearnCapsOnlyForBasicNeigong(t *testing.T) {
+	c, sock, done := withCapsConn(t)
+	defer done()
+
+	c.applyLearnCaps(3921, 0, 1)
+	if got := len(framesByCmd(sock, cmdAttr7B)); got != 0 {
+		t.Fatalf("非基本内功不该发上限帧，实际 %d 帧", got)
+	}
+	cfg.LearnCapSync = "off"
+	c.applyLearnCaps(8006, 0, 1)
+	if got := len(framesByCmd(sock, cmdAttr7B)); got != 0 {
+		t.Fatalf("off 模式不该发上限帧，实际 %d 帧", got)
+	}
+	if v := c.vSnapshot(); v.JingMax != 260 || v.QiMax != 108 || v.NeiMax != 1 {
+		t.Fatalf("被跳过时上限不该变，得到 %+v", v)
+	}
+}
+
+// TestLearnCapsResendWithoutLevelUp 真服每条 0x5E 都重发 4 帧，即使本次没升级。
+func TestLearnCapsResendWithoutLevelUp(t *testing.T) {
+	c, sock, done := withCapsConn(t)
+	defer done()
+
+	c.applyLearnCaps(8006, 2, 2)
+
+	if got := len(framesByCmd(sock, cmdAttr7B)); got != 4 {
+		t.Fatalf("未升级也应重发 4 帧，实际 %d 帧", got)
+	}
+	if v := c.vSnapshot(); v.JingMax != 260 || v.QiMax != 108 || v.ShenMax != 308 || v.NeiMax != 1 {
+		t.Fatalf("未升级上限不该变，得到 %+v", v)
 	}
 }

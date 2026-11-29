@@ -19,8 +19,21 @@ package main
 // 但 0x1E 里神与神上限都是 56210，而 0x1B 实测 701（= 内力上限），说明 0x7B 的
 // id 并非按 0x1E 模板成对排列。以抓包 + 数据库为准：0x1B = 当前内力。
 //
-// 上限类 id（精上限/气上限/神上限/内力上限）至今没有任何样本，故**不下发上限**：
-// 客户端上限继续用登录时 0x1E 模板里的值，乱猜 id 只会覆盖别的字段。
+// 上限类 id 于 2026-11-29 17:44 真服抓包定案（文档 48 §1.3）：
+// 消「基本內功 8006」后，真服在 0x68 回执之后**连发 4 条单 attr 的 0x7B**：
+//
+//	0x15 → 精上限    0x17 → 气上限    0x19 → 神上限    0x1C → 内力上限
+//
+// 与当前值 0x16/0x18/0x1A/0x1B 紧邻配对。数值（该角色）：
+//
+//	等级 0 = 210 / 2000 / 210 / 1   （登录 0x1E 状态区实测）
+//	等级 1 = 610 / 2400 / 610 / 6
+//	等级 2 = 1010 / 2800 / 1010 / 11
+//	等级 3 = 1410 / 3200 / 1410 / 16
+//
+// 即**每升 1 级 +400 / +400 / +400 / +5**。真服每条 0x5E 后都无条件重发这 4 帧
+// （数值没变也发，与吃药「无条件下发 0x7B」一致），且只提升上限、不补当前值。
+// 注意：旧静态推导的 0x17/0x19/0x1B/0x1D 是错的，实测 0x1B = 当前内力。
 
 import (
 	"fmt"
@@ -36,6 +49,12 @@ const (
 	AttrIDNei   byte = 0x1b // 当前内力
 	AttrIDFood  byte = 0x34 // 饱食
 	AttrIDWater byte = 0x36 // 饮水
+
+	// 上限四项：2026-11-29 17:44 真服「消基本内功」抓包定案（见文件头）。
+	AttrIDJingMax byte = 0x15 // 精上限
+	AttrIDQiMax   byte = 0x17 // 气上限
+	AttrIDShenMax byte = 0x19 // 神上限
+	AttrIDNeiMax  byte = 0x1C // 内力上限
 )
 
 // 存档键名。用 ASCII 前缀，避免和事件引擎里已有的「气血 / 内力 / 杀气」等
@@ -239,11 +258,11 @@ func (c *Conn) setVitalsFull() (vitals, bool) {
 	return v, v != before
 }
 
-// sendVitals 用 0x7B 下发「当前值」四项 + 饱食/饮水。
+// sendVitals 用**一帧** 0x7B 下发「当前值」四项 + 饱食/饮水。
 //
-// 只发当前值，不发上限：上限的 attr id 没有样本（见文件头），而客户端本身
-// 已经有 0x1E 模板里的上限，够用。真服也是这个套路 —— 吃大还丹只回 16/1a/18
-// 三条，过夜只回 16/18/1b 三条，从不带上限。
+// 上限单独走 sendVitalsCaps：真服消点/过夜是**逐帧**发当前值，吃药是逐帧发，
+// 而 Go 服这里合并成一帧六项（客户端两种都认，已实机验证）。上限帧不与当前值混发，
+// 因为真服只在「上限真的变化」时下发 0x15/0x17/0x19/0x1C。
 func (c *Conn) sendVitals(v vitals) error {
 	entries := []AttrEntry{
 		{ID: AttrIDJing, Value: int64(v.Jing)},
@@ -261,6 +280,71 @@ func (c *Conn) sendVitals(v vitals) error {
 		return fmt.Errorf("下发精气神 0x7B: %w", err)
 	}
 	return nil
+}
+
+// sendVitalsCaps 按真服格式下发四项上限：**每帧 0x7B 只带一个 attr（6 字节）**，共 4 帧。
+// 真服 17:44 消点样本即此形态：15 01 62 02 00 00 / 17 01 60 09 00 00 /
+// 19 01 62 02 00 00 / 1c 01 06 00 00 00。
+func (c *Conn) sendVitalsCaps(v vitals) error {
+	for _, e := range []AttrEntry{
+		{ID: AttrIDJingMax, Value: int64(v.JingMax)},
+		{ID: AttrIDQiMax, Value: int64(v.QiMax)},
+		{ID: AttrIDShenMax, Value: int64(v.ShenMax)},
+		{ID: AttrIDNeiMax, Value: int64(v.NeiMax)},
+	} {
+		if err := c.send(cmdAttr7B, buildAttrAck7B(e)); err != nil {
+			return fmt.Errorf("下发上限 0x7B(0x%02X): %w", e.ID, err)
+		}
+	}
+	return nil
+}
+
+// applyLearnCaps 复刻私服改动：消「基本內功」时直接按等级抬高精/气/神/内力上限。
+//
+// 实测边界（2026-11-29 17:44 真服抓包，文档 48 §1.3）：
+//   - 只有 8006 基本內功触发；同场消 3921 蔣家心法只回 0x68、一帧上限都没有；
+//   - 每条 0x5E 后无条件重发 4 帧（数值没变也发，与吃药一致）；
+//   - 只抬上限，不补当前值（当前精在 0x68 里恒为 210）。
+//
+// 数值模式由 config 决定：
+//
+//	relative（默认）：现有上限 + 增量×升级数。Go 服 1413 模板基线 260/108/308/1
+//	                  与真服 210/2000/210/1 不同，故复刻「行为」而非绝对值。
+//	absolute        ：基线 + 等级×增量，数值与真服逐字节一致（会改角色基线）。
+func (c *Conn) applyLearnCaps(skill uint32, lvFrom, lvTo int) {
+	if cfg.LearnCapSync == "off" || int(skill) != cfg.LearnCapSkill {
+		return
+	}
+	// 真服每条 0x5E 都重发 4 帧，即使本次没升级、数值没变（17:44:53 样本）。
+	// 所以这里不因「没升级」早退，只是 relative 模式的累加量为 0。
+	n := lvTo - lvFrom
+	if n < 0 {
+		n = 0
+	}
+	c.mu.Lock()
+	v := c.vitalsLocked()
+	if cfg.LearnCapSync == "absolute" {
+		v.JingMax = cfg.CapBaseJing + lvTo*cfg.CapPerLevelJing
+		v.QiMax = cfg.CapBaseQi + lvTo*cfg.CapPerLevelQi
+		v.ShenMax = cfg.CapBaseShen + lvTo*cfg.CapPerLevelShen
+		v.NeiMax = cfg.CapBaseNei + lvTo*cfg.CapPerLevelNei
+	} else {
+		v.JingMax += n * cfg.CapPerLevelJing
+		v.QiMax += n * cfg.CapPerLevelQi
+		v.ShenMax += n * cfg.CapPerLevelShen
+		v.NeiMax += n * cfg.CapPerLevelNei
+	}
+	v.clamp() // 只夹上界，不抬高当前值：与真服「只抬上限不补血」一致
+	c.storeVitalsLocked(v)
+	c.mu.Unlock()
+
+	if err := c.sendVitalsCaps(v); err != nil {
+		c.log.Printf("[#%d] 消点提升上限后下发 0x7B 失败: %v", c.id, err)
+		return
+	}
+	c.log.Printf("[#%d] 消点提升上限（%s，%d→%d 级）：精 %d 气 %d 神 %d 内力 %d，当前值不变 %s",
+		c.id, cfg.LearnCapSync, lvFrom, lvTo, v.JingMax, v.QiMax, v.ShenMax, v.NeiMax,
+		describeVitals(v))
 }
 
 // describeVitals 生成一行可读摘要，日志用。

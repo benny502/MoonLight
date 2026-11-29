@@ -82,6 +82,16 @@ type serverConfig struct {
 	// 登录时用 0x6E 逐槽补发存档里的灯笼装备表（文档 51 §1.6）。
 	// 真服靠 0x1E 回填，但 Go 服 1413 模板与真服 1965 布局不通用，故走 0x6E。
 	EquipLoginResend bool
+
+	// 消点提升精/气/神/内力上限：私服自己加的改动，2026-11-29 17:44 真服抓包定案
+	// （文档 48 §1.3）。真服在消「基本內功 8006」后连发 4 帧单 attr 0x7B：
+	// 0x15/0x17/0x19/0x1C，每升 1 级 +400/+400/+400/+5，只抬上限不补当前值。
+	// Go 服 1413 模板基线是 260/108/308/1，与真服 210/2000/210/1 不同，
+	// 所以默认 relative = 只按增量抬，不改角色基线；absolute 才会设成真服数值。
+	LearnCapSync                                                    string // off | relative（默认） | absolute
+	LearnCapSkill                                                   int    // 只有这个武功触发上限提升（实测仅 8006 基本內功）
+	CapPerLevelJing, CapPerLevelQi, CapPerLevelShen, CapPerLevelNei int
+	CapBaseJing, CapBaseQi, CapBaseShen, CapBaseNei                 int // 仅 absolute 用
 }
 
 // defaultServerConfig 是官方/私服现状对应的默认值。
@@ -110,6 +120,18 @@ func defaultServerConfig() serverConfig {
 		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
 		EquipReplyMode:   "6e", // 真服实测：0x61 后回 0x6E + 上行 3 字节回声
 		EquipLoginResend: true, // 登录逐槽补发装备表（真服靠 0x1E，Go 服走 0x6E）
+
+		// 消点提升上限：数值全部来自 17:44 真服抓包，不臆测。
+		LearnCapSync:    "relative",
+		LearnCapSkill:   8006, // 基本內功；同场消 3921 蔣家心法无上限帧
+		CapPerLevelJing: 400,
+		CapPerLevelQi:   400,
+		CapPerLevelShen: 400,
+		CapPerLevelNei:  5,
+		CapBaseJing:     210, // 等级 0，登录 0x1E 状态区实测
+		CapBaseQi:       2000,
+		CapBaseShen:     210,
+		CapBaseNei:      1,
 	}
 }
 
@@ -316,6 +338,51 @@ func applyConfig(data []byte) {
 			default:
 				cfg.EquipLoginResend = true
 			}
+		case strings.EqualFold(string(key), "learn_cap_sync"):
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "0", "off", "false", "no":
+				cfg.LearnCapSync = "off"
+			case "absolute", "abs":
+				cfg.LearnCapSync = "absolute"
+			default:
+				cfg.LearnCapSync = "relative"
+			}
+		case strings.EqualFold(string(key), "learn_cap_skill"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.LearnCapSkill = n
+			}
+		case strings.EqualFold(string(key), "cap_per_level_jing"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapPerLevelJing = n
+			}
+		case strings.EqualFold(string(key), "cap_per_level_qi"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapPerLevelQi = n
+			}
+		case strings.EqualFold(string(key), "cap_per_level_shen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapPerLevelShen = n
+			}
+		case strings.EqualFold(string(key), "cap_per_level_nei"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapPerLevelNei = n
+			}
+		case strings.EqualFold(string(key), "cap_base_jing"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapBaseJing = n
+			}
+		case strings.EqualFold(string(key), "cap_base_qi"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapBaseQi = n
+			}
+		case strings.EqualFold(string(key), "cap_base_shen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapBaseShen = n
+			}
+		case strings.EqualFold(string(key), "cap_base_nei"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CapBaseNei = n
+			}
 		}
 		_ = section // 段名只用于可读性，键名已足够唯一
 	}
@@ -370,12 +437,15 @@ func describeConfig() string {
 	}
 	return fmt.Sprintf("打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
 		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
-		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v / 来源 %s",
+		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
+		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d） / 来源 %s",
 		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
 		cfg.StartJing, cfg.StartQi, cfg.StartShen,
 		cfg.CostMoveJing, cfg.CostLearnJing, cfg.CostAttackJing, cfg.CostAttackQi, cfg.CostAttackShen,
-		cfg.EquipReplyMode, cfg.EquipLoginResend, src)
+		cfg.EquipReplyMode, cfg.EquipLoginResend,
+		cfg.LearnCapSync, cfg.LearnCapSkill,
+		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei, src)
 }
