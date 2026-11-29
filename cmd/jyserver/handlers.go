@@ -659,6 +659,25 @@ func handleBoundary6F(c *Conn, args []byte) {
 	mp := uint16(args[4]) | uint16(args[5])<<8
 	x := uint16(args[6]) | uint16(args[7])<<8
 	y := uint16(args[8]) | uint16(args[9])<<8
+
+	// ⚠️ 文档 55 §3.1 / §5.1：**同图 0x6F 不是换图请求**。
+	// 三份主动切磋抓包（L670 / L1112）都是「同图 0x6F(17B) → 客户端直接发 0x30 进战斗」，
+	// 真服对这条 0x6F **零回包**，整场战斗也没有一条 0x08 落地帧。
+	// 旧实现一律走 sendSceneEntry，会把角色传送到 (x,y) 并打断战斗。
+	// 只有「目标地图 != 当前地图」才继续沿用原来的边界换图逻辑。
+	c.mu.Lock()
+	sameMap := c.lastMap == mp
+	c.mu.Unlock()
+	if cfg.BattleEnabled && sameMap {
+		ev := uint32(args[0]) | uint32(args[1])<<8 | uint32(args[2])<<16 | uint32(args[3])<<24
+		c.mu.Lock()
+		c.battleFrom6F = true
+		c.mu.Unlock()
+		c.log.Printf("[#%d] 同图 0x6F：场景事件触发（事件 %d，地图 %d，%d,%d），不回 0x08，等 0x30 进战斗",
+			c.id, ev, mp, x, y)
+		return
+	}
+
 	if c.bounceBlocked(mp) {
 		c.log.Printf("[#%d] 换图请求 0x6F → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
 		return

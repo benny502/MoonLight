@@ -70,18 +70,29 @@ func (c *Conn) dropForKills(eids []uint32) {
 
 // mobForEID 把战斗实体 id 解析成 mob_id。
 //
-// 现状：本服务端尚未实现刷怪，暂时统一回落到配置项 default_mob。
 // 文档 55 §4 已定案：S→C 0xD5 名册下发的怪 eid 满足
 //
 //	eid = 100000000 + 槽位×100000 + mob_id，故 mob_id = eid % 100000
 //
 // （黃狗 40011 / 陶孟邪 38532 / 白羊 40079 共 10 个 eid 全部命中）。
+// 本场名册由服务端在 0xE3 时存进 Conn.battleMob，优先查它；
+// 名册没命中时再用公式，且**必须确认怪表里真有这个 id** 才采用。
 //
-// ⚠️ 这条公式**只适用于 0xD5 名册 eid**！文档 55 §6.3 实测 C→S 0xDF 载荷里的
-// eid 是另一套实体编号，eid%100000 在 MOB数据.csv 里查不到。接入主动进战斗时，
-// 应把本场 0xD5 名册存进 Conn，按名册 eid 反查怪种；不要直接把
-// parseKillEIDs(0xDF) 的结果喂进来。
+// ⚠️ 文档 55 §6.3：C→S 0xDF 载荷里的 eid 是另一套特效实体编号，
+// eid%100000 在 MOB数据.csv 里查不到。settleBattleBatch 只把名册 eid 传进来，
+// 所以这里的怪表校验是对那条风险的第二道保险。
 func (c *Conn) mobForEID(eid uint32) uint32 {
+	c.mu.Lock()
+	if id, ok := c.battleMob[eid]; ok && id != 0 {
+		c.mu.Unlock()
+		return id
+	}
+	c.mu.Unlock()
+	if cfg.EIDBase > 0 && eid >= cfg.EIDBase {
+		if id := eid % 100000; id > 0 && setup.tables != nil && setup.tables.Mobs[id] != nil {
+			return id
+		}
+	}
 	return cfg.DefaultMobID
 }
 

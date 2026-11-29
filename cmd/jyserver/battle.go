@@ -13,10 +13,15 @@ package main
 //	· 0xDF 之后服务端的响应顺序固定为：掉落四连（0xE4/0x77/0xE8/0x1A）→
 //	  0xD8 多目标 ack（01 + N×(eid,4B 0)）→ 24 字节 0x7B 结算四属性。
 //
-// ⚠️ 文档 55 §6.1/§6.3 两条实现警示（尚未落地，接入主动进战斗时一并处理）：
-//	  ① 多怪会分批结算，第一批可能由 0xD7 触发、没有 0xDF，别写死单一触发点；
-//	  ② 0xDF 载荷里的 eid 是另一套实体编号，不能喂给 mobForEID() 用 eid%100000 反查怪种，
-//	     怪种必须来自本场 S→C 0xD5 名册。
+// ✅ 文档 55 §8 已落地（见 battle_scene.go）：
+//
+//	· 结算统一走 settleBattleBatch()：清怪长帧与掉落只取本场 S→C 0xD5 名册，
+//	  不再把 0xDF 载荷那套特效实体 eid 喂给 mobForEID() 反查怪种（§6.3）；
+//	· 0xD8 ack 的第三个 u32 改读存档 attr 0x18 当前气血，每次攻击 −1（§3.4）。
+//
+// ⚠️ 剩余空白：多怪分批结算时「0xD7 里哪个字段表示死亡」未定案（§9 #11）。
+// 首版仍以 C→S 0xDF 为唯一触发点，但结算已抽成独立方法，
+// 抓到字段后在 0xD7 handler 里加一行 settleBattleBatch(...) 即可，不必重写链路。
 
 import (
 	"encoding/binary"
@@ -32,15 +37,6 @@ const (
 	cmdKillReportDF = 0xDF // 击杀上报（详见本文件头注释）
 )
 
-// combatCounterStart 是 0xD8 ack 的起始值。
-//
-// ⚠️ 旧结论（文档 42 §1.1）称 0xE280=57984 是「回合倒计时初值」，已被文档 55 §3.4 证伪：
-// 那其实只是当时角色的当前气血。22:23 那场实测为 58000 起、每次攻击 −1 到 57994，
-// 且 0xDC 开战值、0xD8 ack、离场 0x7B 18 01 三点同值。
-// 本实现暂保留递减计数器以兼容旧的挂机路径；接入主动进战斗后应改为读存档 attr 0x18，
-// 每次 −1 并回写，详见文档 55 §8 第 8 步。
-const combatCounterStart = 0xE280
-
 // 结算基准（文档 43 §十二）：基础实战 60，其余三项由实战派生。
 const (
 	baseCombatPerKill = 60 // 单杀基础实战（代码内固定，与怪物无关）
@@ -53,15 +49,16 @@ func handleUnitStateD7(c *Conn, args []byte) {
 		c.log.Printf("[#%d] 0xD7 长度异常 %d，忽略", c.id, len(args))
 		return
 	}
-	c.sendCombatAck()
+	// 单位状态同步只回当前气血，不扣血（文档 55 §8 第 8 步：只有攻击上报扣 1）。
+	c.sendCombatAck(0)
 }
 
-// handleAtkReportD8 处理 C→S 0xD8：攻击结算上报，同样只回 ack。
+// handleAtkReportD8 处理 C→S 0xD8：攻击结算上报。
 //
-// 实测 10 字节（<u32 eid><u8 ?><u32 ?><u8>）与 14 字节两种，都不需要解析内容：
-// 服务端不参与伤害计算，ack 里只回玩家自己的 jyid 与当前气血（见 combatCounterStart 注释）。
+// 实测 10/14 字节两种，都不需要解析内容：服务端不参与伤害计算，
+// 每次上报把当前气血 −1 并用 9B 0xD8 推回客户端（样本③ 58000→57994 逐次递减）。
 func handleAtkReportD8(c *Conn, args []byte) {
-	c.sendCombatAck()
+	c.sendCombatAck(1)
 	// 攻击扣精气神（默认全 0 = 不扣；规则未实测，见 config.ini [vitals]）
 	c.spendVitals(vitalsDelta{
 		Jing: cfg.CostAttackJing, Qi: cfg.CostAttackQi, Shen: cfg.CostAttackShen,
@@ -69,18 +66,16 @@ func handleAtkReportD8(c *Conn, args []byte) {
 }
 
 // sendCombatAck 发一条 0xD8 战斗 ack：01 + u32(jyid) + u32(当前气血)。
-// 目前用本地递减计数器近似，接入主动进战斗后应改读 attr 0x18（文档 55 §8 第 8 步）。
-func (c *Conn) sendCombatAck() {
-	c.mu.Lock()
-	if c.battleSeq == 0 {
-		c.battleSeq = combatCounterStart
+//
+// 旧实现用硬编码 combatCounterStart=0xE280 递减冒充「回合倒计时」，
+// 文档 55 §3.4 已证伪。现在直接读存档 attr 0x18，damage>0 时先扣血再下发，
+// 这样 0xDC 开战值、逐次 ack、离场 0x7B 18 01 三点天然一致。
+func (c *Conn) sendCombatAck(damage int) {
+	if damage > 0 {
+		c.addVitals(vitalsDelta{Qi: -damage})
 	}
-	c.battleSeq--
-	seq := c.battleSeq
-	id := c.account
-	c.mu.Unlock()
-
-	if err := c.send(cmdCombatAckD8, buildCombatAck(id, seq)); err != nil {
+	v := c.vSnapshot()
+	if err := c.send(cmdCombatAckD8, buildCombatAck(c.account, uint32(v.Qi))); err != nil {
 		c.log.Printf("[#%d] 发 0xD8 ack 失败: %v", c.id, err)
 	}
 }
@@ -162,16 +157,16 @@ func handleBattleInitDA(c *Conn, args []byte) {
 	}
 	c.mu.Lock()
 	c.battleEids = eids
-	c.battleSeq = combatCounterStart
 	c.mu.Unlock()
-	c.log.Printf("[#%d] 进战斗：%d 个敌人 eid=%v", c.id, len(eids), formatEIDs(eids))
+	c.log.Printf("[#%d] 进战斗（0xDA 挂机路径）：%d 个敌人 eid=%v", c.id, len(eids), formatEIDs(eids))
 }
 
-// handleKillReportDF 处理 C→S 0xDF：击杀上报，是结算与掉落的唯一触发点。
+// handleKillReportDF 处理 C→S 0xDF：击杀上报。
 //
-// 响应顺序严格照抓包（13:30:43.947 那条 30 字节）：
-//
-//	E4 掉落 ×N → D8 多目标 ack → 7B 24 字节结算
+// ⚠️ 文档 55 §6.1/§6.3：0xDF 载荷里的 eid 是另一套特效实体编号，只用来取「本批击杀数」；
+// 清怪长帧、掉落、怪种一律以本场 S→C 0xD5 名册为准（见 settleBattleBatch）。
+// 多怪时 0xDF 可能分批上报，甚至第一批由 0xD7 触发（§9 #11 未定案），
+// 所以结算逻辑抽成独立方法，方便后续在别的触发点复用。
 func handleKillReportDF(c *Conn, args []byte) {
 	eids := parseKillEIDs(args)
 	if len(eids) == 0 {
@@ -179,17 +174,46 @@ func handleKillReportDF(c *Conn, args []byte) {
 		return
 	}
 	c.log.Printf("[#%d] 击杀上报：%d 个目标 eid=%v", c.id, len(eids), formatEIDs(eids))
+	c.settleBattleBatch(len(eids), eids)
+}
 
-	// ① 掉落（先发，与抓包一致）
+// settleBattleBatch 结算一批击杀，响应顺序严格照文档 55 §6.1：
+//
+//	0x7B(0x1B 当前内力) → 掉落四连 ×K → 0xD8(01 + N×(名册 eid + 4B 0)) → 0x7B(24B 四属性)
+//
+// 样本②（1 只陶孟邪，无掉落表）：7B 1B → D8 9B → 7B 24B；
+// 样本③（7 只白羊，两批 4+3）：每批 7B 1B → 3 组掉落四连 → D8 33B/25B → 7B 24B。
+// fallbackEids 只在「没有 0xD5 名册」的旧 0xDA 挂机路径使用，保持旧行为。
+func (c *Conn) settleBattleBatch(kills int, fallbackEids []uint32) {
+	eids := c.takeBattleBatch(kills)
+	if len(eids) == 0 {
+		eids = fallbackEids
+	}
+	if len(eids) == 0 {
+		return
+	}
+	n := len(eids)
+
+	// ① 当前内力：实测每批 428→427→426（文档 55 §9 #14，疑似战斗耗内力）。
+	// 做成配置，默认 1；填 0 则只发当前值不递减。
+	if cfg.NeiPerBatch > 0 {
+		c.addVitals(vitalsDelta{Nei: -cfg.NeiPerBatch})
+	}
+	v := c.vSnapshot()
+	if err := c.send(cmdAttr7B, buildAttrAck7B(AttrEntry{ID: AttrIDNei, Value: int64(v.Nei)})); err != nil {
+		c.log.Printf("[#%d] 结算下发 0x7B 内力失败: %v", c.id, err)
+	}
+
+	// ② 掉落四连（drop.go 现有实现实测逐字段吻合，直接复用）
 	c.dropForKills(eids)
 
-	// ② 多目标 ack：01 + N×(eid + 4 字节 0)
+	// ③ 多目标清怪 ack：01 + N×(eid + 4 字节 0)
 	if err := c.send(cmdCombatAckD8, buildMultiTargetAck(eids)); err != nil {
 		c.log.Printf("[#%d] 0xDF 回 0xD8 失败: %v", c.id, err)
 	}
 
-	// ③ 结算
-	c.settleKills(len(eids))
+	// ④ 结算四属性（24B 0x7B）
+	c.settleKills(n)
 }
 
 // settleKills 按击杀数结算四属性并下发 24 字节 0x7B。
@@ -289,7 +313,7 @@ func (c *Conn) rewardGateOpen(playerCombat int) bool {
 	}
 	mobCombat := 0
 	if setup.tables != nil {
-		if m := setup.tables.Mobs[cfg.DefaultMobID]; m != nil {
+		if m := setup.tables.Mobs[c.battleMobID()]; m != nil {
 			mobCombat = int(m.Combat)
 		}
 	}

@@ -176,11 +176,21 @@ type Conn struct {
 	dlgDoneAt   time.Time // 拜师流程完成的时间（3 秒内屏蔽点击，防自动补发顶掉成功页）
 	admitAskAt  time.Time // 上次发「缴付300两」确认对话的时间
 
-	// 战斗与掉落（C1 接入，见 battle.go / drop.go）
-	battleEids []uint32          // 本次战斗的敌人 eid 列表（C→S 0xDA 上报）
-	battleSeq  uint32            // 0xD8 ack 的递减计数器（初值 0xE280）
+	// 战斗与掉落（C1 接入，见 battle.go / drop.go / battle_scene.go）
+	battleEids []uint32          // 旧挂机路径：C→S 0xDA 上报的敌人 eid 列表
 	ground     map[uint16]uint16 // 地面物品：key=x<<8|y → itemID，一格一件
 	vipAuto    bool              // 自动拾取是否开启（C→S 0xC7 切换）
+
+	// 主动进战斗（文档 55 §8，见 battle_scene.go）。
+	// 本场名册由服务端在 0xE3 时用 0xD5 下发并保存在这里，
+	// 结算/掉落/清怪长帧一律以它为准（0xDF 载荷里的 eid 是另一套编号）。
+	battleActive      bool              // 是否处于战斗态（0x30 起、0xE5 止）
+	battleRoster      []battleUnit      // 本场敌方名册（0xD5）
+	battleMob         map[uint32]uint32 // 名册 eid → mob_id
+	battleSettled     int               // 已结算到第几只（支持分批）
+	battleSurrendered bool              // 收到 0xF9 认输 → 离场结果码 02
+	battleTargetEid   uint32            // 0x30 头 4B 的目标 eid（0 = 服务端生成）
+	battleFrom6F      bool              // 0x6F 同图事件触发标记（等 0x30）
 
 	// 状态恢复（见 vitals.go / regen.go）
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）
@@ -234,10 +244,17 @@ func (c *Conn) flushNoisy() {
 // 依据 C1 抓包（逆向分析-44）：0xE4 地面出现、0xE8 地面消失、0xD8 战斗 ack
 // 在客户端都有可见行为，走的是共用分支 FUN_00665c50，不是「静默丢弃」。
 // 不放进这张表就会在每次掉落时误报一条「客户端没有处理函数」。
+// 文档 55 主动进战斗的 5 个同属 S2CShared：0xD1 是 S2CHandler（1780B），
+// 0xD4/0xD5/0xDC/0xE6/0xF9 走共用分支，抓包里都有可见行为。
 var s2cSharedButHandled = map[byte]bool{
+	0xD4: true,
+	0xD5: true,
 	0xD8: true,
+	0xDC: true,
 	0xE4: true,
+	0xE6: true,
 	0xE8: true,
+	0xF9: true,
 }
 
 // send 组包并加密后写出。args 不含命令字。
@@ -452,6 +469,14 @@ func main() {
 		cmdKillReportDF: handleKillReportDF, // 击杀上报 → 掉落 + ack + 0x7B 结算
 		cmdDropShowE4:   handlePickupE4,     // 手动拾取（只带坐标）
 		cmdVipToggleC7:  handleVipToggleC7,  // 自动拾取开关
+		// 主动进战斗 / 战斗场景 / 怪物生成（文档 55，三份真服抓包定案）
+		// 注意 0x6F 仍由 handleBoundary6F 处理：同图时改判为「场景事件触发」不发换图帧。
+		cmdBattleStart30:  handleBattleStart30,  // 0x30 进战斗 → 0xD1/0x82/0xDC
+		cmdBattleRosterE3: handleBattleRosterE3, // 0xE3 要名单 → 0xD5×2
+		cmdBattleMiscD3:   handleBattleMiscD3,   // 0xD3 语义未定，真服无回包
+		cmdBattleActD4:    handleBattleActD4,    // 0xD4 攻击 → 6B ack
+		cmdBattleFleeF9:   handleBattleFleeF9,   // 0xF9 认输 → 01
+		cmdBattleLeaveE5:  handleBattleLeaveE5,  // 0xE5 离场 → 四连
 		// 使用物品（吃药）：真实命令字 = 0x0B（文档 49，含回声帧）；0x0C/0x0E 仅作兜底保留。
 		cmdUseItem0B: handleUseItem,
 		cmdUseItem0C: handleUseItem,
@@ -516,14 +541,13 @@ func main() {
 		}
 		id := int(atomic.AddInt64(&connSeq, 1))
 		c := &Conn{
-			id:        id,
-			sock:      sock,
-			keyIn:     serverKey,
-			keyOut:    serverKey,
-			log:       log,
-			battleSeq: combatCounterStart,
-			ground:    map[uint16]uint16{},
-			vipAuto:   cfg.AutoPickup,
+			id:      id,
+			sock:    sock,
+			keyIn:   serverKey,
+			keyOut:  serverKey,
+			log:     log,
+			ground:  map[uint16]uint16{},
+			vipAuto: cfg.AutoPickup,
 		}
 		log.Printf("[#%d] 新连接来自 %s", id, sock.RemoteAddr())
 		go c.serve()
