@@ -59,8 +59,8 @@ type serverConfig struct {
 	FoodDrain      int  // 每拍扣多少饱食
 	WaterDrain     int  // 每拍扣多少饮水
 	StarveJingLoss int  // 饱食为 0 时每拍掉多少精
-	FoodAttrID     byte // 饱食的 0x7B attr id（0 = 不下发，未钉死）
-	WaterAttrID    byte // 饮水的 0x7B attr id（0 = 不下发）
+	FoodAttrID     byte // 饱食的 0x7B attr id（文档 49 实测 0x34；0 = 不下发）
+	WaterAttrID    byte // 饮水的 0x7B attr id（文档 49 实测 0x36；0 = 不下发）
 	RestEnabled    bool // 客栈休息是否开启
 	RestFee        int  // 住店费用（两）
 	ItemUseCheck   bool // 吃药是否校验背包数量

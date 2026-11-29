@@ -149,9 +149,10 @@ var attrIDByName = map[string]byte{
 	"实战经验": AttrIDCombat,
 	"杀气":   AttrIDKill,
 	"金钱":   AttrIDMoney,
-	// 内力单独发也无副作用（0x1C 是当前值，上限在 0x1D，互不干扰）。
-	// 但「精/气/神」成对维护，统一由 vitals.go 的 sendVitals 发，
-	// 所以这里不再映射，免得两条路径打架。
+	// 内力单独发也无副作用：2026-11-29 17:44 真服抓包定案
+	// 0x1B = 当前内力、0x1C = 内力上限（旧注释「0x1C 当前值 / 0x1D 上限」是错的）。
+	// 但「精/气/神」成对维护，统一由 vitals.go 的 sendVitals / sendVitalsCaps 发，
+	// 所以这里不再映射，免得两条路径打架。全字段速查见文档 53。
 	"内力": AttrIDNei,
 }
 
