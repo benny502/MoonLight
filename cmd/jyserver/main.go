@@ -191,6 +191,8 @@ type Conn struct {
 	battleSurrendered bool              // 收到 0xF9 认输 → 离场结果码 02
 	battleTargetEid   uint32            // 0x30 头 4B 的目标 eid（0 = 服务端生成）
 	battleFrom6F      bool              // 0x6F 同图事件触发标记（等 0x30）
+	battleGridPool    [][2]byte         // C→S 0xD9 上报的战斗格坐标池（C1 挂机路径标记）
+	battleMotionSeq   uint32            // 0xD4 位置广播的轮换序号
 
 	// 状态恢复（见 vitals.go / regen.go）
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）
@@ -254,6 +256,7 @@ var s2cSharedButHandled = map[byte]bool{
 	0xE4: true,
 	0xE6: true,
 	0xE8: true,
+	0xEF: true, // C1 挂机路径：玩家自己的 0xD7 → 0xEF <eid> 23
 	0xF9: true,
 }
 
@@ -473,10 +476,14 @@ func main() {
 		// 注意 0x6F 仍由 handleBoundary6F 处理：同图时改判为「场景事件触发」不发换图帧。
 		cmdBattleStart30:  handleBattleStart30,  // 0x30 进战斗 → 0xD1/0x82/0xDC
 		cmdBattleRosterE3: handleBattleRosterE3, // 0xE3 要名单 → 0xD5×2
-		cmdBattleMiscD3:   handleBattleMiscD3,   // 0xD3 语义未定，真服无回包
-		cmdBattleActD4:    handleBattleActD4,    // 0xD4 攻击 → 6B ack
+		cmdBattleMiscD3:   handleBattleMiscD3,   // 0xD3 格坐标上报 → 驱动敌方位置广播
+		cmdBattleActD4:    handleBattleActD4,    // 0xD4 攻击 → 6B ack + 位置广播
 		cmdBattleFleeF9:   handleBattleFleeF9,   // 0xF9 认输 → 01
 		cmdBattleLeaveE5:  handleBattleLeaveE5,  // 0xE5 离场 → 四连
+		// C1 挂机初始化段（0xE3 之后客户端补发，真服无独立回包；见 battle_motion.go）
+		cmdBattleGridD9: handleBattleGridD9,
+		cmdBattleInitD2: handleBattleInitD2,
+		cmdBattleDoneDB: handleBattleDoneDB,
 		// 使用物品（吃药）：真实命令字 = 0x0B（文档 49，含回声帧）；0x0C/0x0E 仅作兜底保留。
 		cmdUseItem0B: handleUseItem,
 		cmdUseItem0C: handleUseItem,

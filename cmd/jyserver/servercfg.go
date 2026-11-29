@@ -100,6 +100,8 @@ type serverConfig struct {
 	EIDBase       uint32 // 怪 eid 基数，实测 100000000
 	EIDStep       uint32 // 槽位步进，实测 100000（eid = base + slot×step + mob_id）
 	NeiPerBatch   int    // 每批结算扣多少当前内力（实测 428→427→426，逐批 −1）
+	// 2026-11-30 联调：0xD4 ack 尾 2B 必须是战斗格坐标；开启后额外广播敌方单位位置帧。
+	BattleMotionEnabled bool
 }
 
 // defaultServerConfig 是官方/私服现状对应的默认值。
@@ -143,12 +145,13 @@ func defaultServerConfig() serverConfig {
 
 		// 主动进战斗（文档 55 §4/§8）：默认值对应样本①「2 只黃狗」的单只基线，
 		// 想复现 7 只白羊就把 spawn_count=7、spawn_mob_id=40079。
-		BattleEnabled: true,
-		SpawnMobID:    40011,
-		SpawnCount:    1,
-		EIDBase:       100000000,
-		EIDStep:       100000,
-		NeiPerBatch:   1,
+		BattleEnabled:       true,
+		SpawnMobID:          40011,
+		SpawnCount:          1,
+		EIDBase:             100000000,
+		EIDStep:             100000,
+		NeiPerBatch:         1,
+		BattleMotionEnabled: true,
 	}
 }
 
@@ -422,6 +425,8 @@ func applyConfig(data []byte) {
 			if n, ok := parseNonNeg(val); ok {
 				cfg.NeiPerBatch = n
 			}
+		case strings.EqualFold(string(key), "battle_motion_enabled"):
+			cfg.BattleMotionEnabled = truthy(val)
 		}
 		_ = section // 段名只用于可读性，键名已足够唯一
 	}
@@ -478,7 +483,7 @@ func describeConfig() string {
 		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d）"+
-		" / 主动进战斗 %v（怪 %d ×%d，eid %d+槽×%d，每批内力 -%d） / 来源 %s",
+		" / 主动进战斗 %v（怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v） / 来源 %s",
 		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
@@ -489,5 +494,6 @@ func describeConfig() string {
 		cfg.LearnCapSync, cfg.LearnCapSkill,
 		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei,
 		cfg.BattleEnabled, cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
+		cfg.BattleMotionEnabled,
 		src)
 }

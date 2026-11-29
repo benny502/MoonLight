@@ -242,6 +242,8 @@ func handleBattleStart30(c *Conn, args []byte) {
 	c.battleSettled = 0
 	c.battleRoster = nil
 	c.battleMob = nil
+	c.battleGridPool = nil
+	c.battleMotionSeq = 0
 	from6F := c.battleFrom6F
 	mapAtBattle := c.lastMap
 	c.mu.Unlock()
@@ -288,27 +290,48 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 		c.id, len(units), units[0].MobID, formatEIDs(eids))
 }
 
-// handleBattleActD4 处理 C→S 0xD4：攻击动作，回 6B ack。
+// handleBattleActD4 处理 C→S 0xD4：攻击动作，回 6B ack（目标单位战斗格坐标），
+// 并按真服样本③的形态给其它参战单位补发位置帧（见 battle_motion.go）。
+//
+// ⚠️ 尾 2B 绝不能填大地图坐标低字节：真服 22 组 ack 全在战斗格范围内，
+// 越界值会让客户端把目标放到无效格，表现为「敌人不动 / 点击攻击没伤害」。
 func handleBattleActD4(c *Conn, args []byte) {
 	if !cfg.BattleEnabled {
 		return
 	}
-	if len(args) < 4 {
+	if len(args) < 6 {
 		c.log.Printf("[#%d] 0xD4 攻击长度异常 %d，忽略", c.id, len(args))
 		return
 	}
 	eid := binary.LittleEndian.Uint32(args[0:4])
-	c.mu.Lock()
-	x, y := byte(c.lastX), byte(c.lastY)
-	c.mu.Unlock()
+	var x, y byte
+	if cfg.BattleMotionEnabled {
+		x, y = battleGridFromRequest(args[4], args[5])
+	} else {
+		// battle_motion_enabled=0：保留首版行为，仅供对照排错。
+		c.mu.Lock()
+		x, y = byte(c.lastX), byte(c.lastY)
+		c.mu.Unlock()
+	}
 	if err := c.send(cmdBattleActD4, buildBattleActAck(eid, x, y)); err != nil {
 		c.log.Printf("[#%d] 回 0xD4 ack 失败: %v", c.id, err)
 	}
+	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) → ack 格(%d,%d)",
+		c.id, eid, args[4], args[5], x, y)
+	c.broadcastBattleMotion(x, y, eid)
 }
 
-// handleBattleMiscD3 处理 C→S 0xD3（7B）。三场实测真服**无任何回包**，只记日志。
+// handleBattleMiscD3 处理 C→S 0xD3（7B）：前 2B 是战斗格坐标，后 4B 是时钟，尾 03。
+//
+// 三场切磋样本里真服对 0xD3 **无独立回包**，但每次攻击都会额外广播 0xD4 位置帧。
+// 这里在开启 battle_motion 时借 0xD3 的移动上报驱动敌方单位位置更新，
+// 否则单怪场客户端永远收不到位置帧，敌人会一直站着不动。
 func handleBattleMiscD3(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 0xD3 len=%d（语义待定，真服不回包）", c.id, len(args))
+	if cfg.BattleEnabled && cfg.BattleMotionEnabled && len(args) >= 2 {
+		x, y := battleGridFromRequest(args[0], args[1])
+		c.broadcastBattleMotion(x, y, 0)
+	}
+	c.log.Printf("[#%d] 0xD3 len=%d（格坐标上报，真服不回独立包）", c.id, len(args))
 }
 
 // handleBattleFleeF9 处理 C→S 0xF9：主动认输。回 01 并标记离场结果码 02。
@@ -339,6 +362,8 @@ func handleBattleLeaveE5(c *Conn, args []byte) {
 	c.battleActive = false
 	c.battleRoster = nil
 	c.battleMob = nil
+	c.battleGridPool = nil
+	c.battleMotionSeq = 0
 	c.battleSettled = 0
 	c.battleSurrendered = false
 	c.battleTargetEid = 0

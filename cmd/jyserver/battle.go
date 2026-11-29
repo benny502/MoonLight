@@ -43,13 +43,42 @@ const (
 	killValPerKill    = 10 // 杀气 = 10 × 击杀数（本怪种实测值）
 )
 
-// handleUnitStateD7 处理 C→S 0xD7：单位状态同步，只需回 ack。
+// handleUnitStateD7 处理 C→S 0xD7：单位状态同步。
+//
+// 两条路径的回包不同（2026-11-30 联调补正）：
+//
+//	· 切磋路径（无 0xD9/0xD2/0xDA/0xDB）：回 0xD8 当前气血，不扣血（文档 55 §8）。
+//	· C1 挂机路径（有 0xD9）：eid 为玩家自己时真服回 `0xEF <玩家eid> 23`
+//	  （文档 42 C1 抓包 10:41:34.518 / 10:45:15.843 / 10:45:21.654），不是血条。
 func handleUnitStateD7(c *Conn, args []byte) {
 	if len(args) < 4 {
 		c.log.Printf("[#%d] 0xD7 长度异常 %d，忽略", c.id, len(args))
 		return
 	}
-	// 单位状态同步只回当前气血，不扣血（文档 55 §8 第 8 步：只有攻击上报扣 1）。
+	eid := binary.LittleEndian.Uint32(args[0:4])
+	c.mu.Lock()
+	c1Path := len(c.battleGridPool) > 0
+	c.mu.Unlock()
+	if c1Path && eid == c.account {
+		if err := c.send(cmdBattleFxEF, buildBattleFxEF(c.account, battleFxPlayerState)); err != nil {
+			c.log.Printf("[#%d] 回 0xEF 玩家状态失败: %v", c.id, err)
+		}
+		return
+	}
+	// C1 挂机路径：每条 C→S 上报帧真服都回一条 0xD8 且当前气血 −1
+	// （文档 42 §1.1 的 1:1 递减，C1 实测 57984 → 57967）。首版对 0xD7
+	// 发的是「重复的当前值」，客户端拿不到推进的战斗时钟就会卡住不动。
+	if c1Path && cfg.BattleMotionEnabled {
+		if len(args) >= 27 {
+			c.log.Printf("[#%d] 0xD7 单位状态：eid=0x%08X 计数=%d 序号=%d",
+				c.id, eid,
+				binary.LittleEndian.Uint32(args[15:19]),
+				binary.LittleEndian.Uint32(args[23:27]))
+		}
+		c.sendCombatAck(1)
+		return
+	}
+	// 切磋路径（文档 55 §8 第 8 步）：0xD7 只回当前气血，不扣血、不推进时钟。
 	c.sendCombatAck(0)
 }
 
