@@ -2,15 +2,21 @@ package main
 
 // 战斗相关：握手 ack、击杀上报解析、结算。
 //
-// 全部依据 C1 抓包真值（逆向分析-42 / 43）：
+// 依据 C1 抓包真值（逆向分析-42 / 43）+ 主动切磋三份样本（逆向分析-55）：
 //
 //	· 伤害与死亡判定**在客户端**，服务端只 ack，不模拟战斗；
-//	· C→S 0xD7（28B 单位状态）与 0xD8（10/14B 攻击上报）都要回同一条 ack：
-//	  01 + u32(玩家 jyid) + u32(递减计数器)；
+//	· C→S 0xD7（28B 单位状态）与 0xD8（10/14B 攻击上报）都要回同一条 9B ack：
+//	  01 + u32(玩家 jyid) + u32(当前气血)。⚠️ 旧注释把第三个 u32 写成「递减战斗倒计时」，
+//	  文档 55 §3.4 已证伪：0xDC 开战值、0xD8 ack、离场 0x7B 0x18 三点同值且随掉血递减。
 //	· C→S 0xDF 才是「击杀上报」：<u32 攻击者><u8 标志><N×u32 敌人 eid><u32 计数><u8 尾>，
-//	  N = (len-10)/4，实测 14/26/30/46 字节分别是 1/4/5/9 个目标；
-//	· 0xDF 之后服务端的响应顺序固定为：掉落帧 → 0xD8 多目标 ack（01 + N×(eid,4B 0)）
-//	  → 24 字节 0x7B 结算四属性。
+//	  N = (len-10)/4，实测 14/22/26/30/46 字节分别是 1/3/4/5/9 个目标；
+//	· 0xDF 之后服务端的响应顺序固定为：掉落四连（0xE4/0x77/0xE8/0x1A）→
+//	  0xD8 多目标 ack（01 + N×(eid,4B 0)）→ 24 字节 0x7B 结算四属性。
+//
+// ⚠️ 文档 55 §6.1/§6.3 两条实现警示（尚未落地，接入主动进战斗时一并处理）：
+//	  ① 多怪会分批结算，第一批可能由 0xD7 触发、没有 0xDF，别写死单一触发点；
+//	  ② 0xDF 载荷里的 eid 是另一套实体编号，不能喂给 mobForEID() 用 eid%100000 反查怪种，
+//	     怪种必须来自本场 S→C 0xD5 名册。
 
 import (
 	"encoding/binary"
@@ -26,8 +32,13 @@ const (
 	cmdKillReportDF = 0xDF // 击杀上报（详见本文件头注释）
 )
 
-// combatCounterStart 是战斗倒计时初值。
-// 抓包实测 0xE280=57984 起逐条 -1（文档 42 §1.1），客户端用它显示回合倒计时。
+// combatCounterStart 是 0xD8 ack 的起始值。
+//
+// ⚠️ 旧结论（文档 42 §1.1）称 0xE280=57984 是「回合倒计时初值」，已被文档 55 §3.4 证伪：
+// 那其实只是当时角色的当前气血。22:23 那场实测为 58000 起、每次攻击 −1 到 57994，
+// 且 0xDC 开战值、0xD8 ack、离场 0x7B 18 01 三点同值。
+// 本实现暂保留递减计数器以兼容旧的挂机路径；接入主动进战斗后应改为读存档 attr 0x18，
+// 每次 −1 并回写，详见文档 55 §8 第 8 步。
 const combatCounterStart = 0xE280
 
 // 结算基准（文档 43 §十二）：基础实战 60，其余三项由实战派生。
@@ -48,7 +59,7 @@ func handleUnitStateD7(c *Conn, args []byte) {
 // handleAtkReportD8 处理 C→S 0xD8：攻击结算上报，同样只回 ack。
 //
 // 实测 10 字节（<u32 eid><u8 ?><u32 ?><u8>）与 14 字节两种，都不需要解析内容：
-// 服务端不参与伤害计算，ack 里只回玩家自己的 jyid 与倒计时。
+// 服务端不参与伤害计算，ack 里只回玩家自己的 jyid 与当前气血（见 combatCounterStart 注释）。
 func handleAtkReportD8(c *Conn, args []byte) {
 	c.sendCombatAck()
 	// 攻击扣精气神（默认全 0 = 不扣；规则未实测，见 config.ini [vitals]）
@@ -57,7 +68,8 @@ func handleAtkReportD8(c *Conn, args []byte) {
 	})
 }
 
-// sendCombatAck 发一条 0xD8 战斗 ack：01 + u32(jyid) + u32(递减计数器)。
+// sendCombatAck 发一条 0xD8 战斗 ack：01 + u32(jyid) + u32(当前气血)。
+// 目前用本地递减计数器近似，接入主动进战斗后应改读 attr 0x18（文档 55 §8 第 8 步）。
 func (c *Conn) sendCombatAck() {
 	c.mu.Lock()
 	if c.battleSeq == 0 {
@@ -73,9 +85,10 @@ func (c *Conn) sendCombatAck() {
 	}
 }
 
-// buildCombatAck 构造 9 字节战斗 ack：01 + u32(jyid) + u32(计数器)。
+// buildCombatAck 构造 9 字节战斗 ack：01 + u32(jyid) + u32(当前气血)。
 //
-// 真值（13:30:43.385）：`01 b3 11 05 00 ef dd 00 00` → jyid=332211, 计数器=0xddef。
+// 真值（13:30:43.385）：`01 b3 11 05 00 ef dd 00 00` → jyid=332211, 气血=0xddef(56815)。
+// 文档 55 §3.4：22:23 那场 `01 b3 11 05 00 8f e2 00 00` → 气血 57999（开战 58000 的 −1）。
 func buildCombatAck(jyid, seq uint32) []byte {
 	p := make([]byte, 9)
 	p[0] = 0x01
@@ -102,7 +115,11 @@ func buildMultiTargetAck(eids []uint32) []byte {
 // parseKillEIDs 解析 C→S 0xDF 的目标 eid 列表。
 //
 // 结构：<u32 攻击者><u8 标志><N×u32 敌人 eid><u32 计数><u8 尾>，故 N=(len-10)/4。
-// 实测：14→1、26→4、30→5、46→9，全部吻合。
+// 实测：14→1、22→3、26→4、30→5、46→9，全部吻合。
+//
+// ⚠️ 文档 55 §6.3：这些 eid **不是** S→C 0xD5 名册里的怪 eid，
+// 22B 那场三个 eid 的 eid%100000 在 MOB数据.csv 里全无对应项。
+// 所以本函数结果只代表「击杀数」，不要直接传给 mobForEID() 反查怪种/掉落。
 func parseKillEIDs(args []byte) []uint32 {
 	if len(args) < 10 {
 		return nil
