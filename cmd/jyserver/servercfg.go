@@ -100,7 +100,8 @@ type serverConfig struct {
 	EIDBase       uint32 // 怪 eid 基数，实测 100000000
 	EIDStep       uint32 // 槽位步进，实测 100000（eid = base + slot×step + mob_id）
 	NeiPerBatch   int    // 每批结算扣多少当前内力（实测 428→427→426，逐批 −1）
-	// 2026-11-30 联调：0xD4 ack 尾 2B 必须是战斗格坐标；开启后额外广播敌方单位位置帧。
+	// 2026-11-30 §12：仅控制「≥3 只怪时是否复刻样本③的额外 0xD4 位置帧」。
+	// 真服单/双怪场严格 1:1，故默认关闭；0xD4 格坐标映射属 bug 修复，恒定启用。
 	BattleMotionEnabled bool
 }
 
@@ -151,7 +152,7 @@ func defaultServerConfig() serverConfig {
 		EIDBase:             100000000,
 		EIDStep:             100000,
 		NeiPerBatch:         1,
-		BattleMotionEnabled: true,
+		BattleMotionEnabled: false,
 	}
 }
 

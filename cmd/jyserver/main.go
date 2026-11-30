@@ -466,7 +466,7 @@ func main() {
 		// C->S 0x31：客户端场景初始化完成（与 S2C 0x31 同号，实测带本机 IP + 服务器名）
 		cmdSceneOK: handleClientInit,
 		// C1 战斗/掉落/拾取（逆向分析-42/43/44）
-		cmdUnitStateD7:  handleUnitStateD7,  // 单位状态同步 → 回 0xD8 ack
+		cmdUnitStateD7:  handleUnitStateD7,  // 单位状态同步 → 真服不回包（文档 55 §12）
 		cmdCombatAckD8:  handleAtkReportD8,  // 攻击/结算上报 → 回 0xD8 ack
 		cmdBattleInitDA: handleBattleInitDA, // 进战斗：敌人 eid 列表
 		cmdKillReportDF: handleKillReportDF, // 击杀上报 → 掉落 + ack + 0x7B 结算
@@ -476,14 +476,15 @@ func main() {
 		// 注意 0x6F 仍由 handleBoundary6F 处理：同图时改判为「场景事件触发」不发换图帧。
 		cmdBattleStart30:  handleBattleStart30,  // 0x30 进战斗 → 0xD1/0x82/0xDC
 		cmdBattleRosterE3: handleBattleRosterE3, // 0xE3 要名单 → 0xD5×2
-		cmdBattleMiscD3:   handleBattleMiscD3,   // 0xD3 格坐标上报 → 驱动敌方位置广播
-		cmdBattleActD4:    handleBattleActD4,    // 0xD4 攻击 → 6B ack + 位置广播
+		cmdBattleMiscD3:   handleBattleMiscD3,   // 0xD3 格坐标上报 → 真服不回包
+		cmdBattleActD4:    handleBattleActD4,    // 0xD4 攻击 → 6B ack（单/双怪场严格 1:1）
 		cmdBattleFleeF9:   handleBattleFleeF9,   // 0xF9 认输 → 01
 		cmdBattleLeaveE5:  handleBattleLeaveE5,  // 0xE5 离场 → 四连
 		// C1 挂机初始化段（0xE3 之后客户端补发，真服无独立回包；见 battle_motion.go）
 		cmdBattleGridD9: handleBattleGridD9,
 		cmdBattleInitD2: handleBattleInitD2,
 		cmdBattleDoneDB: handleBattleDoneDB,
+		cmdBattlePing83: handleBattlePing83, // 0x83 战后心跳，真服无回包（静默，避免刷「未实现」）
 		// 使用物品（吃药）：真实命令字 = 0x0B（文档 49，含回声帧）；0x0C/0x0E 仅作兜底保留。
 		cmdUseItem0B: handleUseItem,
 		cmdUseItem0C: handleUseItem,

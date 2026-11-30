@@ -31,9 +31,9 @@ jyserver-go/
 | `vitals.go` / `regen.go` | 精气神内力+饱食饮水记账、定时恢复、饥饿 |
 | `itemuse.go` | `0x0B` 吃药（含回声帧）+ `药品.csv` 效果 |
 | `rest.go` | `0x57` 客栈三步（询价/开始/结算） |
-| `battle.go` | 战斗后半段：`0xD7`/`0xD8` 气血 ack、`0xDA` 建战斗、`0xDF` 结算（`settleBattleBatch`） |
-| `battle_scene.go` | 战斗前半段（文档 55）：`0x30` 进战斗三连、`0xE3` → `0xD5` 造怪名册、`0xD4` 攻击 ack、`0xF9`/`0xE5` 离场四连；`0x6F` 同图不换图 |
-| `battle_motion.go` | 战斗单位位置（文档 55 §11）：`0xD4` ack 战斗格坐标派生、`0xD3`/`0xD4` 位置广播、C1 挂机 `0xD9`/`0xD2`/`0xDB` 与 `0xEF` 构造；开关 `battle_motion_enabled` |
+| `battle.go` | 战斗后半段：`0xD8` 气血 ack、`0xDA` 建战斗、`0xDF` 结算（`settleBattleBatch`）；**`0xD7` 真服不回包**（文档 55 §12） |
+| `battle_scene.go` | 战斗前半段（文档 55）：`0x30` 进战斗三连、`0xE3` → `0xD5` 造怪名册、`0xD4` 攻击 ack（单/双怪场严格 1:1）、`0xF9`/`0xE5` 离场四连；`0x6F` 同图不换图 |
+| `battle_motion.go` | 战斗格坐标（文档 55 §12）：三套切磋棋盘平面映射 + C1 棋盘按 `0xD9` 分流、`0xD9`/`0xD2`/`0xDB`/`0x83` 静默、`0xEF` 构造；`battle_motion_enabled` 仅控制 ≥3 只怪的额外移动帧，默认 0 |
 | `drop.go` | 地面物品、掉落生成、手动/VIP 拾取、`0xC7` 与过滤；`mobForEID` 按 `0xD5` 名册反查怪种 |
 | `learn.go` | 消点熟练度模型 |
 | `skillsync.go` | `0xAA`(50 槽) / `0x70`(15 槽) 整表下发 |

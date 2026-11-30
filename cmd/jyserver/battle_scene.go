@@ -290,11 +290,14 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 		c.id, len(units), units[0].MobID, formatEIDs(eids))
 }
 
-// handleBattleActD4 处理 C→S 0xD4：攻击动作，回 6B ack（目标单位战斗格坐标），
-// 并按真服样本③的形态给其它参战单位补发位置帧（见 battle_motion.go）。
+// handleBattleActD4 处理 C→S 0xD4：攻击动作，回 6B ack（目标单位战斗格坐标）。
 //
-// ⚠️ 尾 2B 绝不能填大地图坐标低字节：真服 22 组 ack 全在战斗格范围内，
-// 越界值会让客户端把目标放到无效格，表现为「敌人不动 / 点击攻击没伤害」。
+// 尾 2B 绝不能填大地图坐标低字节：11-30 10:11 真服单怪场 5 组 ack 全在
+// 10..15，四场真服样本共 23 组全在 4..27。越界值会让客户端把目标放到
+// 无效格，表现为「敌人不动 / 点击攻击没伤害」。
+//
+// 单/双怪场严格 1 请求 1 ack；只有多怪场（≥3）且显式开启
+// battle_motion_enabled 时才补发其它单位位置帧（样本③ 20:26）。
 func handleBattleActD4(c *Conn, args []byte) {
 	if !cfg.BattleEnabled {
 		return
@@ -304,34 +307,29 @@ func handleBattleActD4(c *Conn, args []byte) {
 		return
 	}
 	eid := binary.LittleEndian.Uint32(args[0:4])
+	c.mu.Lock()
+	c1Path := len(c.battleGridPool) > 0
+	c.mu.Unlock()
 	var x, y byte
-	if cfg.BattleMotionEnabled {
-		x, y = battleGridFromRequest(args[4], args[5])
+	if c1Path {
+		x, y = battleGridFromRequestC1(args[4], args[5])
 	} else {
-		// battle_motion_enabled=0：保留首版行为，仅供对照排错。
-		c.mu.Lock()
-		x, y = byte(c.lastX), byte(c.lastY)
-		c.mu.Unlock()
+		x, y = battleGridFromRequest(args[4], args[5])
 	}
 	if err := c.send(cmdBattleActD4, buildBattleActAck(eid, x, y)); err != nil {
 		c.log.Printf("[#%d] 回 0xD4 ack 失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) → ack 格(%d,%d)",
-		c.id, eid, args[4], args[5], x, y)
+	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) → ack 格(%d,%d) 棋盘=%s",
+		c.id, eid, args[4], args[5], x, y, map[bool]string{true: "C1", false: "切磋"}[c1Path])
 	c.broadcastBattleMotion(x, y, eid)
 }
 
 // handleBattleMiscD3 处理 C→S 0xD3（7B）：前 2B 是战斗格坐标，后 4B 是时钟，尾 03。
 //
-// 三场切磋样本里真服对 0xD3 **无独立回包**，但每次攻击都会额外广播 0xD4 位置帧。
-// 这里在开启 battle_motion 时借 0xD3 的移动上报驱动敌方单位位置更新，
-// 否则单怪场客户端永远收不到位置帧，敌人会一直站着不动。
+// 四场真服样本对 0xD3 **无任何 S→C 回包**（含 10:11 单怪场的 2 条）。
+// 11-30 首版借 0xD3 驱动位置广播属误判，已撤回；这里只记诊断日志。
 func handleBattleMiscD3(c *Conn, args []byte) {
-	if cfg.BattleEnabled && cfg.BattleMotionEnabled && len(args) >= 2 {
-		x, y := battleGridFromRequest(args[0], args[1])
-		c.broadcastBattleMotion(x, y, 0)
-	}
-	c.log.Printf("[#%d] 0xD3 len=%d（格坐标上报，真服不回独立包）", c.id, len(args))
+	c.log.Printf("[#%d] 0xD3 len=%d（格坐标上报，真服不回包）", c.id, len(args))
 }
 
 // handleBattleFleeF9 处理 C→S 0xF9：主动认输。回 01 并标记离场结果码 02。

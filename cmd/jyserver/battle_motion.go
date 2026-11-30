@@ -1,27 +1,32 @@
 package main
 
-// 战斗单位位置 / 攻击表现（2026-11-30 实战联调修复）。
+// 战斗单位位置 / 攻击表现（文档 55 §11 / §12，2026-11-30 两次真服对照后重写）。
 //
-// 背景：文档 55 首版把 S→C 0xD4(6B) 的尾 2B 填成「玩家大地图坐标低字节」。
-// 实测日志里攻击帧回的是 `4B 7D F6 05 53 AD`（83,173），而真服 22 组
-// 0xD4 ack 的尾 2B 全在战斗格范围内 —— 客户端把这两个字节当作目标单位的
-// 战斗格坐标，越界值会让单位停在无效格、点击攻击也判不到目标。
+// 【真值】S→C 0xD4(6B) 尾 2B 是「目标单位在战斗棋盘上的二维格坐标」，
+// C→S 0xD4[4:6] 是客户端上报的「一维格索引」。二者不是简单加减关系，
+// 而是把线性索引拆成 <列 = v&3, 行 = v>>2> 后按本场棋盘原点平移/镜像：
 //
-// 真值（S→C 0xD4 尾 2B，均来自真服抓包）：
+//	ack = (v & 3) + base ± 4 * ((v - origin) / 4)
 //
-//	切磋棋盘（文档55 样本③，7 只白羊，请求坐标 4..11）：
-//	  (7,4)→(27,24) (10,4)→(22,24) (5,5)→(25,25) (6,4)→(26,24)
-//	  (9,9)→(21,21) (11,11)→(23,23) (4,6)→(24,26) (4,10)→(24,22)
-//	  (5,4)→(25,24) (4,11)→(24,23) (4,5)→(24,25) (6,5)→(26,25)
-//	  (4,4)→(24,24) (11,5)→(23,25) (5,10)→(25,22)   —— 15 组零例外
-//	C1 挂机棋盘（文档42，9 只怪，请求坐标 32..48）：
-//	  (38,45)→(34,41) (37,44)→(33,40) (38,44)→(34,40)
-//	  (36,35)→(32,39) (37,34)→(33,38) (38,46)→(34,42) (37,47)→(33,43)
-//	  —— X 恒为请求 −4；Y 多数 −4、少数 +4（方向随单位朝向）
+// 三场切磋真服抓包逐字节对照（共 23 组，零例外）：
 //
-// 另一处差异：C1 挂机路径（客户端在 0xE3 后补发 0xD9/0xD2/0xDA/0xDB）里，
-// eid 为玩家自己的 0xD7 真服回的是 `S→C 0xEF <玩家eid> 23`，而不是 0xD8 血条；
-// 三场切磋没有 0xEF，仍回 0xD8。见 handleUnitStateD7。
+//	· 样本③ 7 只白羊，origin=4  base=24 mirror=-4：4→24 … 7→27，8→20 … 11→23（15 组）
+//	· 样本① 2 只黄狗，origin=24 base=10 mirror=+4：24→10 25→11 28→14（3 组）
+//	· 11-30 单只黄狗，origin=32 base=12 mirror=-4：32→12 34→14 35→15 38→10 39→11（5 组）
+//
+// C1 挂机棋盘（文档 42，9 只怪）是另一套：x/y 恒为请求 −4（Y 偶有 +4），
+// 与切磋棋盘的请求区间 32..39 重叠但结果完全不同 —— 必须按是否收到 0xD9 分流。
+// 首版把两套棋盘混在一个函数里，是 11-30 00:13 联调「敌人仍在无效格」的根因。
+//
+// 【2026-11-30 10:11 真服纯切磋对照包（L2792–L2829）定案】
+//
+//	· C→S 0xD7 真服**完全不回包**（样本①②③④一致），旧实现每条回 0xD8 属多发；
+//	· C→S 0xD3 真服**完全不回包**，不能借它驱动位置广播；
+//	· 单/双怪场 0xD4 请求与 ack 严格 1:1（5:5 / 3:3 / 2:2），没有额外位置帧；
+//	· 只有样本③（7 只怪）出现 20 请求 / 26 ack，多出的帧属于多怪 AI 移动。
+//
+// 因此默认不再补发任何位置帧；battle_motion_enabled 只控制「多怪场是否复刻
+// 样本③的额外移动帧」，默认关闭。坐标映射属 bug 修复，无条件启用。
 
 import (
 	"encoding/binary"
@@ -33,44 +38,72 @@ const (
 	cmdBattleInitD2 = 0xD2 // 5B：初始化标记
 	cmdBattleDoneDB = 0xDB // 1B：初始化结束
 	cmdBattleFxEF   = 0xEF // S→C：<u32 玩家 eid><u8 状态码>
+	cmdBattlePing83 = 0x83 // 战后每 4 秒一次的心跳，真服无回包
 )
 
 const (
 	battleFxPlayerState = 0x23 // C1：玩家自己的 0xD7 → 0xEF ... 23
 	battleGridMin       = 4
-	battleGridMax       = 0x3F
+	battleGridMax       = 0x1B // 切磋棋盘上限：四场真服 ack 最大值 27（样本③）
+	battleGridC1Max     = 0x3F // C1 挂机棋盘上限
 )
 
-// battleGridAxis 把 C→S 0xD4 的一个请求坐标映射成 S→C 0xD4 的战斗格坐标。
-//
-// 两套棋盘按量级自动区分：请求值 ≤ 0x1F 是小格棋盘（切磋，镜像到敌方半场），
-// 否则是大格棋盘（C1 挂机，回退一格）。结果 clamp 在 4..0x3F 内，绝不越界。
-func battleGridAxis(v byte) byte {
-	var out int
-	switch {
-	case v <= 0x1F:
-		if v < 8 {
-			out = int(v) + 20
-		} else {
-			out = int(v) + 12
-		}
-	case v >= 4:
-		out = int(v) - 4
-	default:
-		out = battleGridMin
-	}
-	if out < battleGridMin {
-		out = battleGridMin
-	}
-	if out > battleGridMax {
-		out = battleGridMax
-	}
-	return byte(out)
+// battleGridPlane 描述一场战斗的棋盘平移参数。
+type battleGridPlane struct {
+	origin byte // 该场请求格索引的起始值
+	base   byte // 该场 ack 基准
+	mirror bool // true：每跨 4 格基准 −4（敌方在镜像半场）；false：+4
+	name   string
 }
 
-// battleGridFromRequest 派生一条 0xD4 ack 的目标格坐标。
+// 按请求值量级自动选棋盘。三套区间互不重叠。
+var battleGridPlanes = [...]battleGridPlane{
+	{origin: 4, base: 24, mirror: true, name: "7 怪小格棋盘（样本③）"},
+	{origin: 24, base: 10, mirror: false, name: "2 怪中格棋盘（样本①）"},
+	{origin: 32, base: 12, mirror: true, name: "单怪大格棋盘（11-30 真服）"},
+}
+
+func clampGrid(v, lo, hi int) byte {
+	if v < lo {
+		v = lo
+	}
+	if v > hi {
+		v = hi
+	}
+	return byte(v)
+}
+
+// battleGridAxis 把切磋路径 C→S 0xD4 的一个请求格索引映射成 ack 的棋盘坐标。
+func battleGridAxis(v byte) byte {
+	p := battleGridPlanes[0]
+	for _, cand := range battleGridPlanes {
+		if v >= cand.origin {
+			p = cand
+		}
+	}
+	seg := (int(v) - int(p.origin)) / 4
+	out := int(p.base) + int(v&3)
+	if p.mirror {
+		out -= 4 * seg
+	} else {
+		out += 4 * seg
+	}
+	return clampGrid(out, battleGridMin, battleGridMax)
+}
+
+// battleGridFromRequest 派生一条切磋路径 0xD4 ack 的目标格坐标。
 func battleGridFromRequest(a, b byte) (byte, byte) {
 	return battleGridAxis(a), battleGridAxis(b)
+}
+
+// battleGridAxisC1 是 C1 挂机棋盘的映射（文档 42：x 恒 −4，y 多数 −4）。
+func battleGridAxisC1(v byte) byte {
+	return clampGrid(int(v)-4, battleGridMin, battleGridC1Max)
+}
+
+// battleGridFromRequestC1 派生 C1 挂机路径 0xD4 ack 的目标格坐标。
+func battleGridFromRequestC1(a, b byte) (byte, byte) {
+	return battleGridAxisC1(a), battleGridAxisC1(b)
 }
 
 // buildBattleFxEF 构造 5B 的 0xEF：<u32 玩家 eid><u8 状态码>。
@@ -82,8 +115,7 @@ func buildBattleFxEF(eid uint32, code byte) []byte {
 	return p
 }
 
-// 位置抖动脉冲：让同一个单位在相邻格之间小幅移动，客户端才看得到「敌人在动」。
-// 真服样本③每次攻击会额外给 1~2 个非目标单位补发 0xD4 位置帧（20 次攻击 / 26 条 ack）。
+// 位置抖动脉冲：只用于「多怪场复刻样本③额外移动帧」的可选路径。
 var battleMotionOffsets = [...]int8{0, 2, -2, 4, -4, 1, -1, 3, -3}
 
 // nextBattleMotionSeq 取并递增本场位置序号。
@@ -97,23 +129,16 @@ func (c *Conn) nextBattleMotionSeq() uint32 {
 // motionPoint 在基准格坐标上叠加一个确定性抖动，结果始终留在合法棋盘内。
 func motionPoint(baseX, baseY byte, seq uint32) (byte, byte) {
 	off := int(battleMotionOffsets[int(seq)%len(battleMotionOffsets)])
-	clamp := func(v int) byte {
-		if v < battleGridMin {
-			v = battleGridMin
-		}
-		if v > battleGridMax {
-			v = battleGridMax
-		}
-		return byte(v)
-	}
+	clamp := func(v int) byte { return clampGrid(v, battleGridMin, battleGridMax) }
 	return clamp(int(baseX) + off), clamp(int(baseY) - off/2)
 }
 
-// broadcastBattleMotion 给本场敌方单位下发 S→C 0xD4 位置帧。
+// broadcastBattleMotion 给多怪场的其它参战单位补发 S→C 0xD4 位置帧。
 //
-// 复刻真服样本③：每次攻击除了目标 ack，还会给其它参战单位补发位置帧。
-// 只有 1 只怪时真服没有「其它单位」，但为了让单怪场也能看到敌人移动，
-// 这里改为给唯一的目标怪补发一条带抖动的新位置（由 battle_motion_enabled 控制）。
+// ⚠️ 默认不启用：真服单怪场 5:5、双怪场 3:3、NPC 单怪场 2:2 都是严格 1:1，
+// 只有样本③（7 只怪）出现 20 请求 / 26 ack。11-30 10:11 真服对照包证明
+// 单怪场多发位置帧反而会让客户端战斗状态机收不到预期的 1:1 应答。
+// 仅当 battle_motion_enabled=1 且敌方单位 ≥3 时才复刻样本③。
 // ⚠️ 不能在持 c.mu 时调用 c.send（send 内部会自己加锁），所以先取快照再发。
 func (c *Conn) broadcastBattleMotion(baseX, baseY byte, primaryEID uint32) {
 	if !cfg.BattleEnabled || !cfg.BattleMotionEnabled {
@@ -122,27 +147,26 @@ func (c *Conn) broadcastBattleMotion(baseX, baseY byte, primaryEID uint32) {
 	c.mu.Lock()
 	units := append([]battleUnit(nil), c.battleRoster...)
 	c.mu.Unlock()
-	if len(units) == 0 {
+	if len(units) < 3 {
 		return
 	}
 	for i, u := range units {
-		// 多怪场：跳过已在 ack 里回过的目标，复刻真服「补发非目标单位」。
-		if len(units) > 1 && u.EID == primaryEID {
+		if u.EID == primaryEID {
 			continue
 		}
 		seq := c.nextBattleMotionSeq() + uint32(i)
 		x, y := motionPoint(baseX, baseY, seq)
 		if err := c.send(cmdBattleActD4, buildBattleActAck(u.EID, x, y)); err != nil {
-			c.log.Printf("[#%d] 0xD4 位置广播失败: %v", c.id, err)
+			c.log.Printf("[#%d] 0xD4 多怪位置广播失败: %v", c.id, err)
 		}
 	}
 }
 
 // handleBattleGridD9 处理 C→S 0xD9：记录客户端上报的合法战斗格坐标池。
 //
-// 形态：`<u16 1><u8 头字节>` + N 组 `<u8 x><u8 y>`；三份真服样本均无独立回包。
+// 形态：`<u16 1><u8 头字节>` + N 组 `<u8 x><u8 y>`；真服样本均无独立回包。
 // 用户日志：`01 00 46 | 0D 08 0F 08 10 19 11 19 12 19 13 19 14 19 15 19`（8 组）。
-// 坐标池只作为诊断与后续扩展依据，当前位置广播仍以 0xD4 请求坐标派生为准。
+// 坐标池同时是「本场是否走 C1 挂机棋盘」的判据（见 battleGridFromRequestC1）。
 func handleBattleGridD9(c *Conn, args []byte) {
 	pool := make([][2]byte, 0, 8)
 	for off := 3; off+1 < len(args); off += 2 {
@@ -163,3 +187,6 @@ func handleBattleInitD2(c *Conn, args []byte) {
 func handleBattleDoneDB(c *Conn, args []byte) {
 	c.log.Printf("[#%d] 0xDB 战斗初始化结束 len=%d（真服不回包）", c.id, len(args))
 }
+
+// handleBattlePing83 处理 C→S 0x83：战后每 4 秒的心跳，真服无任何回包。
+func handleBattlePing83(c *Conn, args []byte) {}

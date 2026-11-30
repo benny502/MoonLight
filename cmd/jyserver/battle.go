@@ -5,9 +5,12 @@ package main
 // 依据 C1 抓包真值（逆向分析-42 / 43）+ 主动切磋三份样本（逆向分析-55）：
 //
 //	· 伤害与死亡判定**在客户端**，服务端只 ack，不模拟战斗；
-//	· C→S 0xD7（28B 单位状态）与 0xD8（10/14B 攻击上报）都要回同一条 9B ack：
-//	  01 + u32(玩家 jyid) + u32(当前气血)。⚠️ 旧注释把第三个 u32 写成「递减战斗倒计时」，
-//	  文档 55 §3.4 已证伪：0xDC 开战值、0xD8 ack、离场 0x7B 0x18 三点同值且随掉血递减。
+//	· ⚠️ C→S 0xD7（28B 单位状态）真服**完全不回包** —— 四场切磋抓包
+//	  （11-29 三场 + 11-30 10:11 单怪场）零例外。旧实现每条回 0xD8 血条，
+//	  是 11-30 00:13 联调「敌人不动 / 攻击没伤害」的多发干扰源，已在 §12 修正。
+//	  只有 C→S 0xD8（10/14B 攻击上报）才回 9B ack：01 + u32(玩家 jyid) + u32(当前气血)。
+//	  旧注释把第三个 u32 写成「递减战斗倒计时」，文档 55 §3.4 已证伪：
+//	  0xDC 开战值、0xD8 ack、离场 0x7B 0x18 三点同值且随掉血递减。
 //	· C→S 0xDF 才是「击杀上报」：<u32 攻击者><u8 标志><N×u32 敌人 eid><u32 计数><u8 尾>，
 //	  N = (len-10)/4，实测 14/22/26/30/46 字节分别是 1/3/4/5/9 个目标；
 //	· 0xDF 之后服务端的响应顺序固定为：掉落四连（0xE4/0x77/0xE8/0x1A）→
@@ -45,11 +48,14 @@ const (
 
 // handleUnitStateD7 处理 C→S 0xD7：单位状态同步。
 //
-// 两条路径的回包不同（2026-11-30 联调补正）：
+// 2026-11-30 10:11 真服纯切磋对照包（L2792–L2829）定案：
+// 两条 C→S 0xD7（玩家 + 怪）之后**没有任何 S→C 帧**；样本①②③同样如此。
+// 首版把 11-28 C1 抓包里紧跟在 0xD7 后面的 0xD8 误归因为 0xD7 的应答，
+// 导致每次状态同步都多发一条血条，客户端战斗状态机被推乱。
 //
-//	· 切磋路径（无 0xD9/0xD2/0xDA/0xDB）：回 0xD8 当前气血，不扣血（文档 55 §8）。
-//	· C1 挂机路径（有 0xD9）：eid 为玩家自己时真服回 `0xEF <玩家eid> 23`
-//	  （文档 42 C1 抓包 10:41:34.518 / 10:45:15.843 / 10:45:21.654），不是血条。
+// 唯一保留的例外：C1 挂机路径（收到 0xD9）里玩家自己的 0xD7 回
+// `0xEF <玩家eid> 23`（文档 42 C1 抓包 10:41:34.518 等三处）。
+// 该路径尚无真服对照包，仍按 C1 抓包保留，不影响本次纯切磋场景。
 func handleUnitStateD7(c *Conn, args []byte) {
 	if len(args) < 4 {
 		c.log.Printf("[#%d] 0xD7 长度异常 %d，忽略", c.id, len(args))
@@ -63,23 +69,13 @@ func handleUnitStateD7(c *Conn, args []byte) {
 		if err := c.send(cmdBattleFxEF, buildBattleFxEF(c.account, battleFxPlayerState)); err != nil {
 			c.log.Printf("[#%d] 回 0xEF 玩家状态失败: %v", c.id, err)
 		}
-		return
 	}
-	// C1 挂机路径：每条 C→S 上报帧真服都回一条 0xD8 且当前气血 −1
-	// （文档 42 §1.1 的 1:1 递减，C1 实测 57984 → 57967）。首版对 0xD7
-	// 发的是「重复的当前值」，客户端拿不到推进的战斗时钟就会卡住不动。
-	if c1Path && cfg.BattleMotionEnabled {
-		if len(args) >= 27 {
-			c.log.Printf("[#%d] 0xD7 单位状态：eid=0x%08X 计数=%d 序号=%d",
-				c.id, eid,
-				binary.LittleEndian.Uint32(args[15:19]),
-				binary.LittleEndian.Uint32(args[23:27]))
-		}
-		c.sendCombatAck(1)
-		return
+	if len(args) >= 27 {
+		c.log.Printf("[#%d] 0xD7 单位状态：eid=0x%08X 计数=%d 序号=%d（真服不回包）",
+			c.id, eid,
+			binary.LittleEndian.Uint32(args[15:19]),
+			binary.LittleEndian.Uint32(args[23:27]))
 	}
-	// 切磋路径（文档 55 §8 第 8 步）：0xD7 只回当前气血，不扣血、不推进时钟。
-	c.sendCombatAck(0)
 }
 
 // handleAtkReportD8 处理 C→S 0xD8：攻击结算上报。
