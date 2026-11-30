@@ -165,3 +165,67 @@ func TestMultiMonsterBroadcastDisabledByDefault(t *testing.T) {
 		t.Errorf("关闭额外广播不应改变格坐标映射：得到 (%d,%d)", x, y)
 	}
 }
+
+// 11-30 14:11 Go 服复测：C→S 0xD9 `01 00 46 08 08 09 08 0A 08 0B 08
+// 0A 09 0B 11 0C 11 0D 11 0E 11`，9 组合法格。
+var pool1411 = [][2]byte{
+	{0x08, 0x08}, {0x09, 0x08}, {0x0A, 0x08}, {0x0B, 0x08}, {0x0A, 0x09},
+	{0x0B, 0x11}, {0x0C, 0x11}, {0x0D, 0x11}, {0x0E, 0x11},
+}
+
+func TestBattleGridClampToPoolFrom1411Log(t *testing.T) {
+	// 该场 0xD4 请求 `4B 7D F6 05 01 18 ...`，C1 棋盘派生 (4,20)，
+	// 旧实现直接下发 `4B 7D F6 05 04 14`，x<8 且 y>17 双双越出合法池，
+	// 客户端把黃狗插值到棋盘外。收敛后应为 (8,17)。
+	x, y := battleGridFromRequestC1(0x01, 0x18)
+	if x != 0x04 || y != 0x14 {
+		t.Fatalf("C1 派生格 = (%d,%d)，应为 (4,20)", x, y)
+	}
+	gx, gy := battleGridClampToPool(x, y, pool1411)
+	if gx != 0x08 || gy != 0x11 {
+		t.Errorf("收敛后 = (%d,%d)，应为 (8,17)", gx, gy)
+	}
+	got := buildBattleActAck(0x05F67D4B, gx, gy)
+	want := testHex(t, "4B 7D F6 05 08 11")
+	if !bytes.Equal(got, want) {
+		t.Errorf("0xD4 ack = %X，应为 %X", got, want)
+	}
+	// 同场 0xD3 上报格全部落在池范围内，印证池就是本场合法棋盘。
+	for _, p := range [][2]byte{{10, 12}, {9, 15}, {9, 16}, {10, 13}, {10, 8}} {
+		cx, cy := battleGridClampToPool(p[0], p[1], pool1411)
+		if cx != p[0] || cy != p[1] {
+			t.Errorf("0xD3 格 (%d,%d) 被误改成了 (%d,%d)", p[0], p[1], cx, cy)
+		}
+	}
+}
+
+func TestBattleGridClampToPoolKeepsC1Truth(t *testing.T) {
+	// 文档 42 C1 10:45:06：0xD9 池 x31..45 / y30..43，
+	// 后续 4 条 ack 本就在范围内，绝不能被 clamp 改坏。
+	pool := [][2]byte{
+		{0x28, 0x1E}, {0x29, 0x1F}, {0x2A, 0x20}, {0x2B, 0x21}, {0x2C, 0x22},
+		{0x2D, 0x23}, {0x1F, 0x2B}, {0x20, 0x2B}, {0x21, 0x2B}, {0x22, 0x2B},
+	}
+	for _, truth := range [][2]byte{{34, 41}, {33, 40}, {34, 40}, {32, 39}} {
+		gx, gy := battleGridClampToPool(truth[0], truth[1], pool)
+		if gx != truth[0] || gy != truth[1] {
+			t.Errorf("C1 真值 ack (%d,%d) 被改成了 (%d,%d)", truth[0], truth[1], gx, gy)
+		}
+	}
+}
+
+func TestBattleGridClampToPoolNoopWithoutD9(t *testing.T) {
+	// 纯切磋路径没有 0xD9，§12 的 23 组真值必须原样保留。
+	for _, tc := range []struct{ a, b, x, y byte }{
+		{0x26, 0x23, 0x0A, 0x0F},
+		{0x27, 0x27, 0x0B, 0x0B},
+		{7, 4, 27, 24},
+		{25, 25, 11, 11},
+	} {
+		x, y := battleGridFromRequest(tc.a, tc.b)
+		gx, gy := battleGridClampToPool(x, y, nil)
+		if gx != tc.x || gy != tc.y {
+			t.Errorf("无池时请求(%d,%d) 得到 (%d,%d)，应为 (%d,%d)", tc.a, tc.b, gx, gy, tc.x, tc.y)
+		}
+	}
+}

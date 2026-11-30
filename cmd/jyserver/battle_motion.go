@@ -106,6 +106,52 @@ func battleGridFromRequestC1(a, b byte) (byte, byte) {
 	return battleGridAxisC1(a), battleGridAxisC1(b)
 }
 
+// battleGridClampToPool 把 ack 格坐标收进本场 0xD9 上报的合法棋盘范围。
+//
+// 0xD9 是客户端告诉服务端「本场有哪些合法战斗格」。C1 抓包（文档 42）复核：
+//
+//	池 x31..45 / y30..43 → 后续 ack (34,41)(33,40)(34,40)(32,39)，全在范围内（10:45:06）
+//	池 x15..29 / y19..30 → 后续 ack (20,20)(15,21)(18,20)(20,19)，全在范围内（10:45:39）
+//
+// 11-30 14:11 Go 服复测：0xD9 池 x8..14 / y8..17，同场 0xD3 上报的
+// (10,12)(9,15)(9,16)(10,13)(10,8) 也全在范围内，但 0xD4 ack 回了 (4,20)，
+// x 与 y 双双越界，客户端把黃狗插值到棋盘外 —— 用户看到的「跑到地图外」。
+//
+// 只做范围 clamp、不投影到池里的某个具体格：C1 真值 ack (34,41) 并不在池的
+// 9 个具体格列表中，强制投影反而会改坏已验证的坐标。无 0xD9（纯切磋）时原样返回，
+// 因此 §12 的 23 组切磋真值完全不受影响。
+func battleGridClampToPool(x, y byte, pool [][2]byte) (byte, byte) {
+	if len(pool) == 0 {
+		return x, y
+	}
+	minX, maxX := pool[0][0], pool[0][0]
+	minY, maxY := pool[0][1], pool[0][1]
+	for _, p := range pool[1:] {
+		if p[0] < minX {
+			minX = p[0]
+		}
+		if p[0] > maxX {
+			maxX = p[0]
+		}
+		if p[1] < minY {
+			minY = p[1]
+		}
+		if p[1] > maxY {
+			maxY = p[1]
+		}
+	}
+	clamp := func(v, lo, hi byte) byte {
+		if v < lo {
+			return lo
+		}
+		if v > hi {
+			return hi
+		}
+		return v
+	}
+	return clamp(x, minX, maxX), clamp(y, minY, maxY)
+}
+
 // buildBattleFxEF 构造 5B 的 0xEF：<u32 玩家 eid><u8 状态码>。
 // 真值（C1 10:41:34.518）：`B3 11 05 00 23`。
 func buildBattleFxEF(eid uint32, code byte) []byte {

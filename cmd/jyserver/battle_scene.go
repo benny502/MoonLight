@@ -295,6 +295,8 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 // 尾 2B 绝不能填大地图坐标低字节：11-30 10:11 真服单怪场 5 组 ack 全在
 // 10..15，四场真服样本共 23 组全在 4..27。越界值会让客户端把目标放到
 // 无效格，表现为「敌人不动 / 点击攻击没伤害」。
+// 若本场有 0xD9 合法格池，还会再 clamp 到池范围，否则单位会被插值到棋盘外
+// （11-30 14:11 复测：池 x8..14/y8..17，旧 ack 回了 (4,20)）。
 //
 // 单/双怪场严格 1 请求 1 ack；只有多怪场（≥3）且显式开启
 // battle_motion_enabled 时才补发其它单位位置帧（样本③ 20:26）。
@@ -308,19 +310,26 @@ func handleBattleActD4(c *Conn, args []byte) {
 	}
 	eid := binary.LittleEndian.Uint32(args[0:4])
 	c.mu.Lock()
-	c1Path := len(c.battleGridPool) > 0
+	pool := append([][2]byte(nil), c.battleGridPool...)
 	c.mu.Unlock()
+	c1Path := len(pool) > 0
 	var x, y byte
 	if c1Path {
 		x, y = battleGridFromRequestC1(args[4], args[5])
 	} else {
 		x, y = battleGridFromRequest(args[4], args[5])
 	}
+	rawX, rawY := x, y
+	x, y = battleGridClampToPool(x, y, pool)
+	if rawX != x || rawY != y {
+		c.log.Printf("[#%d] 0xD4 ack 格越出本场 0xD9 合法池，已收敛：(%d,%d) → (%d,%d)",
+			c.id, rawX, rawY, x, y)
+	}
 	if err := c.send(cmdBattleActD4, buildBattleActAck(eid, x, y)); err != nil {
 		c.log.Printf("[#%d] 回 0xD4 ack 失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) → ack 格(%d,%d) 棋盘=%s",
-		c.id, eid, args[4], args[5], x, y, map[bool]string{true: "C1", false: "切磋"}[c1Path])
+	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) → ack 格(%d,%d) 棋盘=%s 合法池=%d组",
+		c.id, eid, args[4], args[5], x, y, map[bool]string{true: "C1", false: "切磋"}[c1Path], len(pool))
 	c.broadcastBattleMotion(x, y, eid)
 }
 
