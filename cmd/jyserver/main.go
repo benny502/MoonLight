@@ -177,7 +177,7 @@ type Conn struct {
 	admitAskAt  time.Time // 上次发「缴付300两」确认对话的时间
 
 	// 战斗与掉落（C1 接入，见 battle.go / drop.go / battle_scene.go）
-	battleEids []uint32          // 旧挂机路径：C→S 0xDA 上报的敌人 eid 列表
+	battleEids []uint32          // 旧名册上报路径：C→S 0xDA 上报的敌人 eid 列表
 	ground     map[uint16]uint16 // 地面物品：key=x<<8|y → itemID，一格一件
 	vipAuto    bool              // 自动拾取是否开启（C→S 0xC7 切换）
 
@@ -258,7 +258,7 @@ var s2cSharedButHandled = map[byte]bool{
 	0xE4: true,
 	0xE6: true,
 	0xE8: true,
-	0xEF: true, // C1 挂机路径：玩家自己的 0xD7 → 0xEF <eid> 23
+	0xEF: true, // 文档 42 C1 分支：玩家自己的 0xD7 → 0xEF <eid> 23
 	0xF9: true,
 }
 
@@ -482,7 +482,7 @@ func main() {
 		cmdBattleActD4:    handleBattleActD4,    // 0xD4 攻击 → 6B ack（单/双怪场严格 1:1）
 		cmdBattleFleeF9:   handleBattleFleeF9,   // 0xF9 认输 → 01
 		cmdBattleLeaveE5:  handleBattleLeaveE5,  // 0xE5 离场 → 四连
-		// C1 挂机初始化段（0xE3 之后客户端补发，真服无独立回包；见 battle_motion.go）
+		// 站位初始化段（0xE3 之后客户端补发，真服无独立回包；见 battle_motion.go）
 		cmdBattleGridD9: handleBattleGridD9,
 		cmdBattleInitD2: handleBattleInitD2,
 		cmdBattleDoneDB: handleBattleDoneDB,

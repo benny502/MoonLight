@@ -53,9 +53,10 @@ const (
 // 首版把 11-28 C1 抓包里紧跟在 0xD7 后面的 0xD8 误归因为 0xD7 的应答，
 // 导致每次状态同步都多发一条血条，客户端战斗状态机被推乱。
 //
-// 唯一保留的例外：C1 挂机路径（收到 0xD9）里玩家自己的 0xD7 回
+// 唯一保留的例外：带 0xD9 站位初始化的场次里玩家自己的 0xD7 回
 // `0xEF <玩家eid> 23`（文档 42 C1 抓包 10:41:34.518 等三处）。
-// 该路径尚无真服对照包，仍按 C1 抓包保留，不影响本次纯切磋场景。
+// 文档 42 的 C1 抓包本身就是真服样本（见 §15），但 0xEF 与 0xD7 的因果
+// 尚未逐帧闭环；此处保守保留旧行为，不影响纯切磋场景。
 func handleUnitStateD7(c *Conn, args []byte) {
 	if len(args) < 4 {
 		c.log.Printf("[#%d] 0xD7 长度异常 %d，忽略", c.id, len(args))
@@ -183,7 +184,7 @@ func handleBattleInitDA(c *Conn, args []byte) {
 	c.mu.Lock()
 	c.battleEids = eids
 	c.mu.Unlock()
-	c.log.Printf("[#%d] 进战斗（0xDA 挂机路径）：%d 个敌人 eid=%v", c.id, len(eids), formatEIDs(eids))
+	c.log.Printf("[#%d] 进战斗（0xDA 站位初始化分支）：%d 个敌人 eid=%v", c.id, len(eids), formatEIDs(eids))
 }
 
 // handleKillReportDF 处理 C→S 0xDF：击杀上报。
@@ -208,7 +209,7 @@ func handleKillReportDF(c *Conn, args []byte) {
 //
 // 样本②（1 只陶孟邪，无掉落表）：7B 1B → D8 9B → 7B 24B；
 // 样本③（7 只白羊，两批 4+3）：每批 7B 1B → 3 组掉落四连 → D8 33B/25B → 7B 24B。
-// fallbackEids 只在「没有 0xD5 名册」的旧 0xDA 挂机路径使用，保持旧行为。
+// fallbackEids 只在「没有 0xD5 名册」的旧 0xDA 站位初始化分支使用，保持旧行为。
 func (c *Conn) settleBattleBatch(kills int, fallbackEids []uint32) {
 	eids := c.takeBattleBatch(kills)
 	if len(eids) == 0 {
