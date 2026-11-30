@@ -33,7 +33,7 @@ jyserver-go/
 | `rest.go` | `0x57` 客栈三步（询价/开始/结算） |
 | `battle.go` | 战斗后半段：`0xD8` 气血 ack、`0xDA` 建战斗、`0xDF` 结算（`settleBattleBatch`）；**`0xD7` 真服不回包**（文档 55 §12） |
 | `battle_scene.go` | 战斗前半段（文档 55）：`0x30` 进战斗三连、`0xE3` → `0xD5` 造怪名册、`0xD4` 攻击 ack（单/双怪场严格 1:1）、`0xF9`/`0xE5` 离场四连；`0x6F` 同图不换图 |
-| `battle_motion.go` | 战斗格坐标（文档 55 §12/§13）：三套切磋棋盘平面映射 + C1 棋盘按 `0xD9` 分流、**`battleGridClampToPool` 把 ack 收敛进本场合法格池**、`0xD9`/`0xD2`/`0xDB`/`0x83` 静默、`0xEF` 构造；`battle_motion_enabled` 仅控制 ≥3 只怪的额外移动帧，默认 0 |
+| `battle_motion.go` | 战斗格坐标（**文档 55 §14**）：`S→C 0xD4` 尾 2B = 请求 `[4:6]` XOR 本场掩码 K；`battleGridRectFromPool` 求合法矩形、`battleGridAutoMask` 从首条请求自动反推 K 并本场缓存、收到新 `0xD9` 重置；`battle_grid_mask` 可手动固定（默认 `-1`=auto）；`0xD9`/`0xD2`/`0xDB`/`0x83` 静默、`0xEF` 构造；`battle_motion_enabled` 仅控制 ≥3 只怪的额外移动帧，默认 0 |
 | `drop.go` | 地面物品、掉落生成、手动/VIP 拾取、`0xC7` 与过滤；`mobForEID` 按 `0xD5` 名册反查怪种 |
 | `learn.go` | 消点熟练度模型 |
 | `skillsync.go` | `0xAA`(50 槽) / `0x70`(15 槽) 整表下发 |

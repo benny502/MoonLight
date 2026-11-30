@@ -103,6 +103,10 @@ type serverConfig struct {
 	// 2026-11-30 §12：仅控制「≥3 只怪时是否复刻样本③的额外 0xD4 位置帧」。
 	// 真服单/双怪场严格 1:1，故默认关闭；0xD4 格坐标映射属 bug 修复，恒定启用。
 	BattleMotionEnabled bool
+	// 2026-11-30 §14：本场 0xD4 格坐标 XOR 掩码。-1 = auto（按 0xD9 合法矩形
+	// 从第一条请求反推并缓存），0..255 = 手动固定（精确复刻某场真服：
+	// 样本①18 / 样本②6 / 样本③28 / 11-30 单怪 44）。
+	BattleGridMask int
 }
 
 // defaultServerConfig 是官方/私服现状对应的默认值。
@@ -153,6 +157,7 @@ func defaultServerConfig() serverConfig {
 		EIDStep:             100000,
 		NeiPerBatch:         1,
 		BattleMotionEnabled: false,
+		BattleGridMask:      -1,
 	}
 }
 
@@ -428,6 +433,11 @@ func applyConfig(data []byte) {
 			}
 		case strings.EqualFold(string(key), "battle_motion_enabled"):
 			cfg.BattleMotionEnabled = truthy(val)
+		case strings.EqualFold(string(key), "battle_grid_mask"):
+			// -1 = auto；0..255 = 固定掩码；其余值保留默认。
+			if n, err := strconv.Atoi(string(val)); err == nil && n >= -1 && n <= 255 {
+				cfg.BattleGridMask = n
+			}
 		}
 		_ = section // 段名只用于可读性，键名已足够唯一
 	}
@@ -484,7 +494,7 @@ func describeConfig() string {
 		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d）"+
-		" / 主动进战斗 %v（怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v） / 来源 %s",
+		" / 主动进战斗 %v（怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格掩码 %s） / 来源 %s",
 		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
@@ -495,6 +505,14 @@ func describeConfig() string {
 		cfg.LearnCapSync, cfg.LearnCapSkill,
 		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei,
 		cfg.BattleEnabled, cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
-		cfg.BattleMotionEnabled,
+		cfg.BattleMotionEnabled, gridMaskText(cfg.BattleGridMask),
 		src)
+}
+
+// gridMaskText 把 battle_grid_mask 格式化成启动摘要里的可读文本。
+func gridMaskText(mask int) string {
+	if mask < 0 {
+		return "auto"
+	}
+	return strconv.Itoa(mask)
 }

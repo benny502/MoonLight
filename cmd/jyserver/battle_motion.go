@@ -1,32 +1,36 @@
 package main
 
-// 战斗单位位置 / 攻击表现（文档 55 §11 / §12，2026-11-30 两次真服对照后重写）。
+// 战斗单位位置 / 攻击表现（文档 55 §14，2026-11-30 20:31 复测后重写）。
 //
-// 【真值】S→C 0xD4(6B) 尾 2B 是「目标单位在战斗棋盘上的二维格坐标」，
-// C→S 0xD4[4:6] 是客户端上报的「一维格索引」。二者不是简单加减关系，
-// 而是把线性索引拆成 <列 = v&3, 行 = v>>2> 后按本场棋盘原点平移/镜像：
+// 【定案】S→C 0xD4(6B) 尾 2B = C→S 0xD4[4:6] XOR 一个「每场固定」的掩码 K。
+// 不是坐标平移、不是平面映射、不是大地图坐标低字节。合计 157 组逐字节零例外：
 //
-//	ack = (v & 3) + base ± 4 * ((v - origin) / 4)
+//	· 样本① 2 只黃狗   L680–L685   K=18  3 组
+//	· 样本② 陶孟邪     L932–L936   K=6   2 组
+//	· 样本③ 7 只白羊   L1122–L1199 K=28 20 组（+6 条多怪额外位置帧解扰后同样合法）
+//	· 11-30 真服单怪   L2802–L2821 K=44  5 组
+//	· 文档 42 C1 挂机  按 0xD9 分 8 段，127 组全部「双轴同掩码、段内唯一恒定」：
+//	  K = 4 / 43 / 10 / 9 / 17 / 21 / 17 / 22
 //
-// 三场切磋真服抓包逐字节对照（共 23 组，零例外）：
+// 也就是说：客户端把战斗格坐标按本场掩码加扰后上报，服务端解扰后把明文格坐标
+// 放进 ack 尾 2B。K 与角色 eid 无关（样本①②③同一个号却分别是 18/6/28），
+// **段内恒定、每收到一次 0xD9 就换一段**（C1 的 8 段掩码互不相同，正是证据），
+// 所以 handleBattleGridD9 会清除已缓存的掩码、让下一条 0xD4 重新求 K。
+// K 究竟由开战序列哪个字段下发仍未定案（§9 #24）——扫描过
+// 0x30/0xD1/0x82/0xDC/0xD5/0xE3/0xD9/0x6F 的全部字节，没有逐场恒等于 K 的位置。
 //
-//	· 样本③ 7 只白羊，origin=4  base=24 mirror=-4：4→24 … 7→27，8→20 … 11→23（15 组）
-//	· 样本① 2 只黄狗，origin=24 base=10 mirror=+4：24→10 25→11 28→14（3 组）
-//	· 11-30 单只黄狗，origin=32 base=12 mirror=-4：32→12 34→14 35→15 38→10 39→11（5 组）
+// 【历史上的两次误判，保留作溯源】
 //
-// C1 挂机棋盘（文档 42，9 只怪）是另一套：x/y 恒为请求 −4（Y 偶有 +4），
-// 与切磋棋盘的请求区间 32..39 重叠但结果完全不同 —— 必须按是否收到 0xD9 分流。
-// 首版把两套棋盘混在一个函数里，是 11-30 00:13 联调「敌人仍在无效格」的根因。
+//	· §12 的「ack = (v&3)+base±4*((v-origin)/4) 三套棋盘」只是在请求值落在
+//	  4..39 窄区间时与 XOR 的数值巧合，换一场就失效；
+//	· §13 的「clamp 到 0xD9 池 min/max」会把解扰后越界的值推到棋盘四角，
+//	  14:11 回 (8,17)、20:31 回 (14,17)→(14,8)，两次攻击间跳 9 格，
+//	  这正是用户看到的「敌人移动很随机 / 第二次直接移出地图外」。
 //
-// 【2026-11-30 10:11 真服纯切磋对照包（L2792–L2829）定案】
-//
-//	· C→S 0xD7 真服**完全不回包**（样本①②③④一致），旧实现每条回 0xD8 属多发；
-//	· C→S 0xD3 真服**完全不回包**，不能借它驱动位置广播；
-//	· 单/双怪场 0xD4 请求与 ack 严格 1:1（5:5 / 3:3 / 2:2），没有额外位置帧；
-//	· 只有样本③（7 只怪）出现 20 请求 / 26 ack，多出的帧属于多怪 AI 移动。
-//
-// 因此默认不再补发任何位置帧；battle_motion_enabled 只控制「多怪场是否复刻
-// 样本③的额外移动帧」，默认关闭。坐标映射属 bug 修复，无条件启用。
+// 【当前实现】运行时自动求本场 K：以第一条 0xD4 请求为样本，在 0..255 中选一个
+// 使解扰格落进本场合法矩形、且离矩形中心最近的掩码，本场缓存固定。
+// 合法矩形来自 C→S 0xD9 池的 x/y 范围；无 0xD9（纯切磋）时用四场真服 ack 的
+// 并集 4..27。仍可用 battle_grid_mask 手动指定 K，精确复刻某一场真服。
 
 import (
 	"encoding/binary"
@@ -43,24 +47,38 @@ const (
 
 const (
 	battleFxPlayerState = 0x23 // C1：玩家自己的 0xD7 → 0xEF ... 23
-	battleGridMin       = 4
-	battleGridMax       = 0x1B // 切磋棋盘上限：四场真服 ack 最大值 27（样本③）
-	battleGridC1Max     = 0x3F // C1 挂机棋盘上限
+	battleGridMin       = 4    // 四场真服 ack 的最小格坐标
+	battleGridMax       = 0x1B // 四场真服 ack 的最大格坐标 27
 )
 
-// battleGridPlane 描述一场战斗的棋盘平移参数。
-type battleGridPlane struct {
-	origin byte // 该场请求格索引的起始值
-	base   byte // 该场 ack 基准
-	mirror bool // true：每跨 4 格基准 −4（敌方在镜像半场）；false：+4
-	name   string
-}
+// battleGridRect 是本场合法战斗格矩形。
+type battleGridRect struct{ loX, hiX, loY, hiY byte }
 
-// 按请求值量级自动选棋盘。三套区间互不重叠。
-var battleGridPlanes = [...]battleGridPlane{
-	{origin: 4, base: 24, mirror: true, name: "7 怪小格棋盘（样本③）"},
-	{origin: 24, base: 10, mirror: false, name: "2 怪中格棋盘（样本①）"},
-	{origin: 32, base: 12, mirror: true, name: "单怪大格棋盘（11-30 真服）"},
+// battleGridDefaultRect：纯切磋路径没有 0xD9，用四场真服 ack 的并集 4..27。
+var battleGridDefaultRect = battleGridRect{loX: battleGridMin, hiX: battleGridMax, loY: battleGridMin, hiY: battleGridMax}
+
+// battleGridRectFromPool 由 C→S 0xD9 的格池求出本场合法矩形。
+// 0xD9 只列出双方初始站位，不是全部合法格，所以取 x/y 的 min/max 作为包围盒。
+func battleGridRectFromPool(pool [][2]byte) battleGridRect {
+	if len(pool) == 0 {
+		return battleGridDefaultRect
+	}
+	r := battleGridRect{loX: pool[0][0], hiX: pool[0][0], loY: pool[0][1], hiY: pool[0][1]}
+	for _, p := range pool[1:] {
+		if p[0] < r.loX {
+			r.loX = p[0]
+		}
+		if p[0] > r.hiX {
+			r.hiX = p[0]
+		}
+		if p[1] < r.loY {
+			r.loY = p[1]
+		}
+		if p[1] > r.hiY {
+			r.hiY = p[1]
+		}
+	}
+	return r
 }
 
 func clampGrid(v, lo, hi int) byte {
@@ -73,83 +91,64 @@ func clampGrid(v, lo, hi int) byte {
 	return byte(v)
 }
 
-// battleGridAxis 把切磋路径 C→S 0xD4 的一个请求格索引映射成 ack 的棋盘坐标。
-func battleGridAxis(v byte) byte {
-	p := battleGridPlanes[0]
-	for _, cand := range battleGridPlanes {
-		if v >= cand.origin {
-			p = cand
-		}
+func (r battleGridRect) clamp(v byte, axisX bool) byte {
+	lo, hi := r.loY, r.hiY
+	if axisX {
+		lo, hi = r.loX, r.hiX
 	}
-	seg := (int(v) - int(p.origin)) / 4
-	out := int(p.base) + int(v&3)
-	if p.mirror {
-		out -= 4 * seg
-	} else {
-		out += 4 * seg
+	if v < lo {
+		return lo
 	}
-	return clampGrid(out, battleGridMin, battleGridMax)
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
-// battleGridFromRequest 派生一条切磋路径 0xD4 ack 的目标格坐标。
-func battleGridFromRequest(a, b byte) (byte, byte) {
-	return battleGridAxis(a), battleGridAxis(b)
-}
-
-// battleGridAxisC1 是 C1 挂机棋盘的映射（文档 42：x 恒 −4，y 多数 −4）。
-func battleGridAxisC1(v byte) byte {
-	return clampGrid(int(v)-4, battleGridMin, battleGridC1Max)
-}
-
-// battleGridFromRequestC1 派生 C1 挂机路径 0xD4 ack 的目标格坐标。
-func battleGridFromRequestC1(a, b byte) (byte, byte) {
-	return battleGridAxisC1(a), battleGridAxisC1(b)
-}
-
-// battleGridClampToPool 把 ack 格坐标收进本场 0xD9 上报的合法棋盘范围。
+// battleGridAutoMask 从第一条请求反推本场掩码。
 //
-// 0xD9 是客户端告诉服务端「本场有哪些合法战斗格」。C1 抓包（文档 42）复核：
-//
-//	池 x31..45 / y30..43 → 后续 ack (34,41)(33,40)(34,40)(32,39)，全在范围内（10:45:06）
-//	池 x15..29 / y19..30 → 后续 ack (20,20)(15,21)(18,20)(20,19)，全在范围内（10:45:39）
-//
-// 11-30 14:11 Go 服复测：0xD9 池 x8..14 / y8..17，同场 0xD3 上报的
-// (10,12)(9,15)(9,16)(10,13)(10,8) 也全在范围内，但 0xD4 ack 回了 (4,20)，
-// x 与 y 双双越界，客户端把黃狗插值到棋盘外 —— 用户看到的「跑到地图外」。
-//
-// 只做范围 clamp、不投影到池里的某个具体格：C1 真值 ack (34,41) 并不在池的
-// 9 个具体格列表中，强制投影反而会改坏已验证的坐标。无 0xD9（纯切磋）时原样返回，
-// 因此 §12 的 23 组切磋真值完全不受影响。
-func battleGridClampToPool(x, y byte, pool [][2]byte) (byte, byte) {
-	if len(pool) == 0 {
-		return x, y
-	}
-	minX, maxX := pool[0][0], pool[0][0]
-	minY, maxY := pool[0][1], pool[0][1]
-	for _, p := range pool[1:] {
-		if p[0] < minX {
-			minX = p[0]
+// 判据：解扰后的 (x,y) 必须都落进合法矩形；在满足者里选离矩形中心曼哈顿距离
+// 最小的 K；并列时取最小 K，保证结果确定、可测。若没有任何 K 能让两轴同时
+// 落进矩形（异常棋盘），退回「只约束 X 轴」的中心最优值。
+func battleGridAutoMask(rx, ry byte, r battleGridRect) byte {
+	cx := (int(r.loX) + int(r.hiX)) / 2
+	cy := (int(r.loY) + int(r.hiY)) / 2
+	bestK, bestDist, found := byte(0), 1<<30, false
+	bestXK, bestXDist := byte(0), 1<<30
+	for k := 0; k <= 255; k++ {
+		x, y := int(rx^byte(k)), int(ry^byte(k))
+		dx, dy := x-cx, y-cy
+		if dx < 0 {
+			dx = -dx
 		}
-		if p[0] > maxX {
-			maxX = p[0]
+		if dy < 0 {
+			dy = -dy
 		}
-		if p[1] < minY {
-			minY = p[1]
+		if x >= int(r.loX) && x <= int(r.hiX) {
+			if d := dx + dy; d < bestXDist {
+				bestXK, bestXDist = byte(k), d
+			}
 		}
-		if p[1] > maxY {
-			maxY = p[1]
+		if x < int(r.loX) || x > int(r.hiX) || y < int(r.loY) || y > int(r.hiY) {
+			continue
+		}
+		if d := dx + dy; d < bestDist {
+			bestK, bestDist, found = byte(k), d, true
 		}
 	}
-	clamp := func(v, lo, hi byte) byte {
-		if v < lo {
-			return lo
-		}
-		if v > hi {
-			return hi
-		}
-		return v
+	if found {
+		return bestK
 	}
-	return clamp(x, minX, maxX), clamp(y, minY, maxY)
+	return bestXK
+}
+
+// battleGridDecode 解扰一条 0xD4 请求，得到要回给客户端的明文格坐标。
+// clamped 表示 XOR 结果本场首次越出合法矩形、被额外收敛过。
+func battleGridDecode(rx, ry, mask byte, r battleGridRect) (x, y byte, clamped bool) {
+	x, y = rx^mask, ry^mask
+	cx, cy := r.clamp(x, true), r.clamp(y, false)
+	clamped = cx != x || cy != y
+	return cx, cy, clamped
 }
 
 // buildBattleFxEF 构造 5B 的 0xEF：<u32 玩家 eid><u8 状态码>。
@@ -211,8 +210,7 @@ func (c *Conn) broadcastBattleMotion(baseX, baseY byte, primaryEID uint32) {
 // handleBattleGridD9 处理 C→S 0xD9：记录客户端上报的合法战斗格坐标池。
 //
 // 形态：`<u16 1><u8 头字节>` + N 组 `<u8 x><u8 y>`；真服样本均无独立回包。
-// 用户日志：`01 00 46 | 0D 08 0F 08 10 19 11 19 12 19 13 19 14 19 15 19`（8 组）。
-// 坐标池同时是「本场是否走 C1 挂机棋盘」的判据（见 battleGridFromRequestC1）。
+// 池的 x/y 包围盒用来求本场合法矩形（§14），不再作为「C1 / 切磋」路径判据。
 func handleBattleGridD9(c *Conn, args []byte) {
 	pool := make([][2]byte, 0, 8)
 	for off := 3; off+1 < len(args); off += 2 {
@@ -220,6 +218,7 @@ func handleBattleGridD9(c *Conn, args []byte) {
 	}
 	c.mu.Lock()
 	c.battleGridPool = pool
+	c.battleGridMaskSet = false // 换了棋盘就重新求掩码
 	c.mu.Unlock()
 	c.log.Printf("[#%d] 0xD9 战斗格坐标池：%d 组（真服不回包）", c.id, len(pool))
 }

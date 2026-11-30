@@ -191,7 +191,9 @@ type Conn struct {
 	battleSurrendered bool              // 收到 0xF9 认输 → 离场结果码 02
 	battleTargetEid   uint32            // 0x30 头 4B 的目标 eid（0 = 服务端生成）
 	battleFrom6F      bool              // 0x6F 同图事件触发标记（等 0x30）
-	battleGridPool    [][2]byte         // C→S 0xD9 上报的战斗格坐标池（C1 挂机路径标记）
+	battleGridPool    [][2]byte         // C→S 0xD9 上报的战斗格坐标池（本场合法矩形）
+	battleGridMask    byte              // 本场 0xD4 格坐标 XOR 掩码（§14）
+	battleGridMaskSet bool              // 本场掩码是否已求出
 	battleMotionSeq   uint32            // 0xD4 位置广播的轮换序号
 
 	// 状态恢复（见 vitals.go / regen.go）
