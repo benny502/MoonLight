@@ -184,17 +184,19 @@ type Conn struct {
 	// 主动进战斗（文档 55 §8，见 battle_scene.go）。
 	// 本场名册由服务端在 0xE3 时用 0xD5 下发并保存在这里，
 	// 结算/掉落/清怪长帧一律以它为准（0xDF 载荷里的 eid 是另一套编号）。
-	battleActive      bool              // 是否处于战斗态（0x30 起、0xE5 止）
-	battleRoster      []battleUnit      // 本场敌方名册（0xD5）
-	battleMob         map[uint32]uint32 // 名册 eid → mob_id
-	battleSettled     int               // 已结算到第几只（支持分批）
-	battleSurrendered bool              // 收到 0xF9 认输 → 离场结果码 02
-	battleTargetEid   uint32            // 0x30 头 4B 的目标 eid（0 = 服务端生成）
-	battleFrom6F      bool              // 0x6F 同图事件触发标记（等 0x30）
-	battleGridPool    [][2]byte         // C→S 0xD9 上报的战斗格坐标池（本场合法矩形）
-	battleGridMask    byte              // 本场 0xD4 格坐标 XOR 掩码（§14）
-	battleGridMaskSet bool              // 本场掩码是否已求出
-	battleMotionSeq   uint32            // 0xD4 位置广播的轮换序号
+	battleActive      bool                     // 是否处于战斗态（0x30 起、0xE5 止）
+	battleRoster      []battleUnit             // 本场敌方名册（0xD5）
+	battleMob         map[uint32]uint32        // 名册 eid → mob_id
+	battleSettled     int                      // 已结算到第几只（支持分批）
+	battleSurrendered bool                     // 收到 0xF9 认输 → 离场结果码 02
+	battleTargetEid   uint32                   // 0x30 头 4B 的目标 eid（0 = 服务端生成）
+	battleFrom6F      bool                     // 0x6F 同图事件触发标记（等 0x30）
+	battleGridPool    [][2]byte                // C→S 0xD9 上报的战斗格坐标池（本场合法矩形）
+	battleGridMask    byte                     // 本场 0xD4 格坐标 XOR 掩码（§14）
+	battleGridMaskSet bool                     // 本场掩码是否已求出
+	battleMotionSeq   uint32                   // 0xD4 位置广播的轮换序号
+	battleEnemyHits   map[uint32]enemyHitState // 0xD8 受击者句柄 → 敌人 eid/受击次数（每只独立计数）
+	battleHitCursor   int                      // 新句柄按名册顺序轮转分配 eid 的游标
 
 	// 状态恢复（见 vitals.go / regen.go）
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）

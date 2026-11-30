@@ -79,16 +79,133 @@ func handleUnitStateD7(c *Conn, args []byte) {
 	}
 }
 
+// combatAckSide 判定 C→S 0xD8 这一击的受击方。
+//
+// 14B 布局：<u32 攻击者句柄><u8 动作标志><u32 受击者句柄><u32 战斗序号><u8 校验>；
+// 10B 布局：<u32 攻击者句柄><u8 00><u32 战斗序号><u8 校验>（真服零回包）。
+//
+// 2026-11-30 22:18 真服击杀样本 + 10:11 / 11-29 三场共 5 场零例外：
+// 攻击者句柄最高字节 05（敌方 jyid 段）→ 敌打我 → 9B ack 里写玩家 eid + 当前气血；
+// 00（我方 jyid 段）→ 我打敌 → 写敌人 eid + 敌人血量（100 活 / 0 死）。
+// 旧实现不解析这个字节，一律写玩家 eid，客户端把玩家自己的每次攻击都算成
+// 「玩家受击」，敌人血条永远不动 —— 这就是联调里「玩家打不掉血」的直接原因。
+func combatAckSide(args []byte) int {
+	if len(args) < 14 {
+		return -1 // 10B：真服不回包
+	}
+	switch args[3] {
+	case 0x00:
+		return 1 // 我方攻击 → 敌人受击
+	case 0x05:
+		return 0 // 敌方攻击 → 玩家受击
+	default:
+		return 0 // 未知阵营保守沿用旧行为（玩家受击）
+	}
+}
+
 // handleAtkReportD8 处理 C→S 0xD8：攻击结算上报。
 //
-// 实测 10/14 字节两种，都不需要解析内容：服务端不参与伤害计算，
-// 每次上报把当前气血 −1 并用 9B 0xD8 推回客户端（样本③ 58000→57994 逐次递减）。
+// 伤害/死亡判定仍在客户端，服务端只把这一击归属到正确的受击者并回 9B 血条：
+// 敌打我 → 玩家 eid + 当前气血 −1；我打敌 → 敌人 eid + 敌人血量。
 func handleAtkReportD8(c *Conn, args []byte) {
-	c.sendCombatAck(1)
+	switch combatAckSide(args) {
+	case -1:
+		c.log.Printf("[#%d] 0xD8 %dB 上报（真服不回包）", c.id, len(args))
+	case 1:
+		// [5:9] = 受击者句柄；真服服务端不靠它查目标，这里只用于多怪分账。
+		handle := uint32(0)
+		if len(args) >= 9 {
+			handle = binary.LittleEndian.Uint32(args[5:9])
+		}
+		c.sendEnemyHitAck(handle)
+	default:
+		c.sendCombatAck(1)
+	}
 	// 攻击扣精气神（默认全 0 = 不扣；规则未实测，见 config.ini [vitals]）
 	c.spendVitals(vitalsDelta{
 		Jing: cfg.CostAttackJing, Qi: cfg.CostAttackQi, Shen: cfg.CostAttackShen,
 	})
+}
+
+// enemyHitState 记录某个 C→S 0xD8 受击者句柄对应的敌人 eid 与受击次数。
+//
+// 私服 srv.exe 反编译定案（FUN_0040db88 / FUN_00406bc5，2026-11-30 §14）：
+//   - 服务端用「连接名字符串」在战斗单位数组 DAT_00dd8518 里定位当前玩家
+//     （+0x58 = 名称键，+0x50 = 单位索引），客户端 0xD8 里的 u32 句柄
+//     **从不参与**目标查找；
+//   - 0xD8 ack 的 eid/hp 取自同一个战斗单位对象（+0x5c / 属性 0x80000301），
+//     而句柄↔eid 的绑定只存在于服务端内存，从不下发网络。
+//
+// 因此 Go 服无法从抓包层面还原真服的句柄映射。这里按「句柄首次出现顺序
+// 轮转分配本场名册 eid」做工程兜底：单敌人行为与真服逐字节一致，
+// 多敌人时每只独立计数，避免旧实现把全部伤害都算到 roster[0] 头上。
+type enemyHitState struct {
+	eid  uint32
+	hits int
+}
+
+// enemyAckHPForHits 按本敌人累计受击次数给出 ack 里的血量：
+// 默认 100（活），达到 enemy_hits_to_kill 后回 0（死亡信号）。
+func enemyAckHPForHits(hits int) int {
+	hp := cfg.EnemyAckHP
+	if hp < 0 {
+		return 0
+	}
+	if cfg.EnemyHitsToKill > 0 && hits >= cfg.EnemyHitsToKill {
+		return 0
+	}
+	return hp
+}
+
+// battleEnemyEidsLocked 返回本场敌人 eid 列表，调用方须已持 c.mu。
+func (c *Conn) battleEnemyEidsLocked() []uint32 {
+	if len(c.battleRoster) > 0 {
+		out := make([]uint32, 0, len(c.battleRoster))
+		for _, u := range c.battleRoster {
+			out = append(out, u.EID)
+		}
+		return out
+	}
+	return c.battleEids
+}
+
+// sendEnemyHitAck 回「我方攻击敌人」的 9B 0xD8：01 + 敌人 eid + 敌人血量。
+//
+// targetHandle = C→S 0xD8 的 [5:9] 受击者句柄（真服是客户端本地实体句柄）。
+// 血量真值（11-30 10:11 / 22:18 两场）：100 = 活着，0 = 这一击击杀。
+//
+// ⚠️ 私服 srv.exe 反编译（文档 56 §14.2）证明真服其实**按伤害值维护单位气血**
+// （伤害 ×10/100 写回属性 0x80000301），ack 里的 hp 是真实当前值；
+// 黄狗 100→0 / 白羊一击 0 是伤害与怪血的结果，不是固定击数规则。
+// 这里沿用累计受击次数只是工程兜底：enemy_hits_to_kill=0 关掉模拟，恒回 enemy_ack_hp。
+func (c *Conn) sendEnemyHitAck(targetHandle uint32) {
+	c.mu.Lock()
+	if c.battleEnemyHits == nil {
+		c.battleEnemyHits = make(map[uint32]enemyHitState)
+	}
+	eids := c.battleEnemyEidsLocked()
+	if len(eids) == 0 {
+		c.mu.Unlock()
+		c.log.Printf("[#%d] 0xD8 我方攻击：无敌人名册，跳过血条 ack", c.id)
+		return
+	}
+	st, ok := c.battleEnemyHits[targetHandle]
+	if !ok {
+		// 新句柄：按首次出现顺序轮转分配名册里的一只敌人。
+		st = enemyHitState{eid: eids[c.battleHitCursor%len(eids)]}
+		c.battleHitCursor++
+	}
+	st.hits++
+	c.battleEnemyHits[targetHandle] = st
+	eid, hits := st.eid, st.hits
+	c.mu.Unlock()
+
+	hp := enemyAckHPForHits(hits)
+	if err := c.send(cmdCombatAckD8, buildCombatAck(eid, uint32(hp))); err != nil {
+		c.log.Printf("[#%d] 回 0xD8 敌人血条失败: %v", c.id, err)
+	}
+	c.log.Printf("[#%d] 0xD8 我方攻击：句柄 0x%08X → 敌人 eid=0x%08X 第 %d 击 → 血量 %d",
+		c.id, targetHandle, eid, hits, hp)
 }
 
 // sendCombatAck 发一条 0xD8 战斗 ack：01 + u32(jyid) + u32(当前气血)。

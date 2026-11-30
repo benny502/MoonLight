@@ -100,6 +100,11 @@ type serverConfig struct {
 	EIDBase       uint32 // 怪 eid 基数，实测 100000000
 	EIDStep       uint32 // 槽位步进，实测 100000（eid = base + slot×step + mob_id）
 	NeiPerBatch   int    // 每批结算扣多少当前内力（实测 428→427→426，逐批 −1）
+	// 2026-11-30 22:18 真服击杀样本：C→S 0xD8 的回包对象按「攻击者句柄最高字节」分阵营。
+	// 我方攻击敌人时回 01 + <敌人eid> + EnemyAckHP（活）/ 0（死），
+	// 旧实现一律回玩家 eid，客户端把玩家的每次攻击都算成「玩家受击」，敌人血条不动。
+	EnemyAckHP      int // 敌人受击 ack 的第三个 u32；真服 黃狗 D/E 两场都是 100
+	EnemyHitsToKill int // 本场第 N 次敌人受击回 0（死亡信号）；0 = 不模拟死亡，恒回 EnemyAckHP
 	// 2026-11-30 §12：仅控制「≥3 只怪时是否复刻样本③的额外 0xD4 位置帧」。
 	// 真服单/双怪场严格 1:1，故默认关闭；0xD4 格坐标映射属 bug 修复，恒定启用。
 	BattleMotionEnabled bool
@@ -156,6 +161,8 @@ func defaultServerConfig() serverConfig {
 		EIDBase:             100000000,
 		EIDStep:             100000,
 		NeiPerBatch:         1,
+		EnemyAckHP:          100,
+		EnemyHitsToKill:     2,
 		BattleMotionEnabled: false,
 		BattleGridMask:      -1,
 	}
@@ -431,6 +438,14 @@ func applyConfig(data []byte) {
 			if n, ok := parseNonNeg(val); ok {
 				cfg.NeiPerBatch = n
 			}
+		case strings.EqualFold(string(key), "enemy_ack_hp"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.EnemyAckHP = n
+			}
+		case strings.EqualFold(string(key), "enemy_hits_to_kill"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.EnemyHitsToKill = n
+			}
 		case strings.EqualFold(string(key), "battle_motion_enabled"):
 			cfg.BattleMotionEnabled = truthy(val)
 		case strings.EqualFold(string(key), "battle_grid_mask"):
@@ -494,7 +509,7 @@ func describeConfig() string {
 		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d）"+
-		" / 主动进战斗 %v（怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格掩码 %s） / 来源 %s",
+		" / 主动进战斗 %v（怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格掩码 %s，敌人受击 hp %d/%d击） / 来源 %s",
 		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
@@ -506,6 +521,7 @@ func describeConfig() string {
 		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei,
 		cfg.BattleEnabled, cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
 		cfg.BattleMotionEnabled, gridMaskText(cfg.BattleGridMask),
+		cfg.EnemyAckHP, cfg.EnemyHitsToKill,
 		src)
 }
 

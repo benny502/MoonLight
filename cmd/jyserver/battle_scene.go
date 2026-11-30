@@ -246,6 +246,8 @@ func handleBattleStart30(c *Conn, args []byte) {
 	c.battleGridMask = 0
 	c.battleGridMaskSet = false
 	c.battleMotionSeq = 0
+	c.battleEnemyHits = make(map[uint32]enemyHitState)
+	c.battleHitCursor = 0
 	from6F := c.battleFrom6F
 	mapAtBattle := c.lastMap
 	c.mu.Unlock()
@@ -378,6 +380,8 @@ func handleBattleLeaveE5(c *Conn, args []byte) {
 	c.battleGridMask = 0
 	c.battleGridMaskSet = false
 	c.battleMotionSeq = 0
+	c.battleEnemyHits = nil
+	c.battleHitCursor = 0
 	c.battleSettled = 0
 	c.battleSurrendered = false
 	c.battleTargetEid = 0
