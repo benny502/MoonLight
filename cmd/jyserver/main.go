@@ -191,6 +191,8 @@ type Conn struct {
 	battleSurrendered bool                     // 收到 0xF9 认输 → 离场结果码 02
 	battleTargetEid   uint32                   // 0x30 头 4B 的目标 eid（0 = 服务端生成）
 	battleFrom6F      bool                     // 0x6F 同图事件触发标记（等 0x30）
+	battleMap         uint16                   // 本场战斗的地图（0x30 上报，0 则用 lastMap）
+	battlePoint       uint32                   // 本场战斗的刷怪点号（0x30[18:22]），刷怪表按它选怪
 	battleGridPool    [][2]byte                // C→S 0xD9 上报的战斗格坐标池（本场合法矩形）
 	battleGridMask    byte                     // 本场 0xD4 格坐标 XOR 掩码（§14）
 	battleGridMaskSet bool                     // 本场掩码是否已求出
@@ -422,6 +424,12 @@ func loadData(dir string) error {
 		return fmt.Errorf("静态数据表: %w", err)
 	}
 	setup.tables = tables
+
+	// 刷怪表进热重载槽：之后改 data/刷怪表.csv 存盘即生效
+	if cfg.SpawnTableOn {
+		setSpawns(tables.Spawns)
+		startSpawnWatcher(dir)
+	}
 	return nil
 }
 
@@ -534,9 +542,12 @@ func main() {
 		c["装备数据"], c["武学系数"], c["MOB数据"], c["NPC掉落"], c["药品"])
 	log.Printf("              标记 %d / 商城 %d / 答题 %d / 兑换 %d / 防挂验证 %d",
 		c["标记"], c["商城"], c["答题"], c["兑换"], c["防挂验证"])
+	log.Printf("              刷怪表 %d 行（本服自建分布，[battle] spawn_table=%v）",
+		c["刷怪表"], cfg.SpawnTableOn)
 	absDB, _ := filepath.Abs(dbPath)
 	log.Printf("  存档 %s：现有 %d 个玩家（位置实时落库，学武/消点立刻落库，另有 60s 兜底）", absDB, players)
-	log.Printf("  客户端请用：登录器(双).exe  →  maina\\loginp.exe -1  →  端口 %d", *port)
+	log.Printf("  客户端请用：登录器(双).exe  →  maina\\loginp.exe -%d  →  端口 %d（端口 = 6732 − 参数）",
+		6732-*port, *port)
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *bind, *port))
 	if err != nil {

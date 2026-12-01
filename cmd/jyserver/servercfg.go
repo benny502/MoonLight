@@ -95,6 +95,7 @@ type serverConfig struct {
 
 	// 主动进战斗 / 战斗场景 / 怪物生成（文档 55 §8，三份真服抓包定案）
 	BattleEnabled bool   // 总开关：关掉则 0x6F 恢复旧「一律换图」行为、战斗 handler 全部空转
+	SpawnTableOn  bool   // 刷怪表开关：按 data/刷怪表.csv 的 (地图,点号) 选怪；关掉回落到 spawn_mob_id
 	SpawnMobID    uint32 // 0x30 头 eid=0（对话式切磋）时生成的怪种；40011 黃狗 / 40079 白羊
 	SpawnCount    int    // 敌方名册 N（实测 1 / 2 / 7）
 	EIDBase       uint32 // 怪 eid 基数，实测 100000000
@@ -156,6 +157,7 @@ func defaultServerConfig() serverConfig {
 		// 主动进战斗（文档 55 §4/§8）：默认值对应样本①「2 只黃狗」的单只基线，
 		// 想复现 7 只白羊就把 spawn_count=7、spawn_mob_id=40079。
 		BattleEnabled:       true,
+		SpawnTableOn:        true,
 		SpawnMobID:          40011,
 		SpawnCount:          1,
 		EIDBase:             100000000,
@@ -418,6 +420,8 @@ func applyConfig(data []byte) {
 			}
 		case strings.EqualFold(string(key), "battle_enabled"):
 			cfg.BattleEnabled = truthy(val)
+		case strings.EqualFold(string(key), "spawn_table"):
+			cfg.SpawnTableOn = truthy(val)
 		case strings.EqualFold(string(key), "spawn_mob_id"):
 			if n, err := strconv.ParseUint(val, 10, 32); err == nil {
 				cfg.SpawnMobID = uint32(n)
@@ -509,7 +513,7 @@ func describeConfig() string {
 		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d）"+
-		" / 主动进战斗 %v（怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格掩码 %s，敌人受击 hp %d/%d击） / 来源 %s",
+		" / 主动进战斗 %v（刷怪表 %v，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格掩码 %s，敌人受击 hp %d/%d击） / 来源 %s",
 		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
@@ -519,7 +523,7 @@ func describeConfig() string {
 		cfg.EquipReplyMode, cfg.EquipLoginResend,
 		cfg.LearnCapSync, cfg.LearnCapSkill,
 		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei,
-		cfg.BattleEnabled, cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
+		cfg.BattleEnabled, cfg.SpawnTableOn, cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
 		cfg.BattleMotionEnabled, gridMaskText(cfg.BattleGridMask),
 		cfg.EnemyAckHP, cfg.EnemyHitsToKill,
 		src)

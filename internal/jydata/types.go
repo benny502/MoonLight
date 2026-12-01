@@ -147,7 +147,28 @@ type AntiCheat struct {
 	School        uint32
 }
 
-// Tables 是 10 张新接入表的内存索引，按 id 查。
+// SpawnEntry 是「刷怪表.csv」的一行：某地图某点号的一档刷怪。
+//
+// 这是本服**自建**的怪物分布，不来自原版：原版服务端没有可读的刷怪表，
+// 它是用 `39192 + 3×(map−13000) + 档位` 这类公式现场算出来的（见逆向分析 62）。
+//
+//	Map    = 0        → 任意地图
+//	Point  = -1       → 该图任意点号
+//	Count  = 6 或 4-6 → 固定数量，或区间内随机
+//	Weight <= 0       → 按 1 处理
+//
+// 同一 (Map, Point) 有多行时按权重抽一行，再用该行的怪物与数量入场。
+type SpawnEntry struct {
+	Map      uint16
+	Point    int64
+	MobID    uint32
+	CountMin int
+	CountMax int
+	Weight   float64
+	Note     string
+}
+
+// Tables 是静态表的内存索引，按 id 查。
 type Tables struct {
 	Equipment  map[uint32]*Equipment
 	Skills     map[uint32]*SkillCoef
@@ -159,6 +180,7 @@ type Tables struct {
 	Quizzes    map[uint32]*Quiz
 	Exchanges  map[uint32]*Exchange
 	AntiCheats map[uint32]*AntiCheat
+	Spawns     []*SpawnEntry // 刷怪表：顺序扫描，条数很小
 }
 
 // NewTables 建空索引。
@@ -193,6 +215,7 @@ func (t *Tables) Counts() map[string]int {
 		"答题":    len(t.Quizzes),
 		"兑换":    len(t.Exchanges),
 		"防挂验证":  len(t.AntiCheats),
+		"刷怪表":   len(t.Spawns),
 	}
 }
 

@@ -12,7 +12,7 @@
 jyserver-go/
 ├── cmd/jyserver/            服务端主程序（构建产物 jyserver.exe）
 │   ├── config/config.ini    全部可调参数
-│   ├── data/                14 张静态表（商人/师傅/武功/事件/药品/掉落/MOB/…）
+│   ├── data/                15 张表（14 张静态表 + 刷怪表.csv：本服自建怪物分布）
 │   └── *.go                 见下表
 ├── cmd/jyrelay/             抓包中继（双向解码：S→C 帧 + C→S 上行 `F6 11`）
 ├── internal/jyproto/        分帧、异或、Big5、0x1E 解析与构造
@@ -39,8 +39,10 @@ jyserver-go/
 | `skillsync.go` | `0xAA`(50 槽) / `0x70`(15 槽) 整表下发 |
 | `save.go` / `sqlite.go` | 存档：`entered` 守卫、即时落库、位置实时写、登录载入 |
 | `shop.go` / `shopcsv.go` | 商人 `0x09` → `0x1B` |
-| `tables.go` | 静态表加载与索引 |
-| `servercfg.go` | `config.ini`（含私服 GBK 中文键兼容） |
+| `tables.go` | 静态表加载与索引；`loadSpawns()` / `parseSpawnCount()` 解析刷怪表（320 行，支持 `*` 通配与 `4-6` 数量区间） |
+| `spawn_store.go` | 刷怪表热重载：`atomic.Value` + 2s 轮询 mtime/size，改表存盘即生效，解析失败保留旧表 |
+| `spawn_table_test.go` | 刷怪表 5 组单测：实测回放、帮派85+寨类17图公式覆盖、未配置图兜底、三级查找、权重抽取 |
+| `servercfg.go` | `config.ini`（含私服 GBK 中文键兼容）；`[battle] spawn_table` 开关 |
 | `masters.go` / `mastercsv.go` | 师傅课表、拜师注册 |
 | `clicktable.go` / `clickmap.go` | `0x6B` 字段解析与 NPC 对照 |
 

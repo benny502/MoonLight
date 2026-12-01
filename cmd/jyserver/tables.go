@@ -30,6 +30,7 @@ const (
 	quizCSVName      = "答题.csv"
 	exchangeCSVName  = "兑换.csv"
 	anticheatCSVName = "防挂验证.csv"
+	spawnCSVName     = "刷怪表.csv" // 本服自建（原版无表可抄，见逆向分析 62）
 )
 
 func readRows(path string) ([][]string, error) {
@@ -370,6 +371,83 @@ func loadAntiCheats(t *jydata.Tables, path string) error {
 }
 
 // loadTables 依次加载 10 张新表，任一失败即返回错误。
+// parseSpawnCount 解析数量列：`6` → 6..6，`4-6` → 4..6，`*`/空 → 1..1。
+func parseSpawnCount(s string) (int, int) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "*" {
+		return 1, 1
+	}
+	if i := strings.IndexAny(s, "-~"); i > 0 {
+		lo, err1 := strconv.Atoi(strings.TrimSpace(s[:i]))
+		hi, err2 := strconv.Atoi(strings.TrimSpace(s[i+1:]))
+		if err1 == nil && err2 == nil {
+			if lo < 1 {
+				lo = 1
+			}
+			if hi < lo {
+				hi = lo
+			}
+			return lo, hi
+		}
+	}
+	if v, err := strconv.Atoi(s); err == nil {
+		if v < 1 {
+			v = 1
+		}
+		return v, v
+	}
+	return 1, 1
+}
+
+// loadSpawns 载入「刷怪表.csv」：本服自建的怪物分布。
+//
+//	地图,点号,怪物ID,数量,权重,备注
+//	13000,3,39192,6,1,青牛幫幫眾
+//	13000,*,39192,4-6,1,该图任意点号
+//	*,*,40011,2,1,兜底
+//
+// 地图 `*` = 任意图；点号 `*` = 该图任意点号；文件不存在不算错误
+// （关掉 spawn_table 时就靠 config 的 spawn_mob_id / spawn_count 兜底）。
+func loadSpawns(t *jydata.Tables, path string) error {
+	rows, err := readRows(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	n := 0
+	for _, row := range rows {
+		// 第一列允许 `*`（任意地图），所以不能用 isHeader（它把非数字首列都当表头）。
+		if len(row) < 3 || strings.HasPrefix(strings.TrimSpace(cell(row, 0)), "//") {
+			continue
+		}
+		mob := u32(cell(row, 2))
+		if mob == 0 {
+			continue
+		}
+		e := &jydata.SpawnEntry{Map: uint16(u32(cell(row, 0))), Point: -1,
+			MobID: mob, Weight: 1, Note: cell(row, 5)}
+		if pt := strings.TrimSpace(cell(row, 1)); pt != "" && pt != "*" && pt != "-" {
+			if v, err := strconv.ParseInt(pt, 10, 64); err == nil {
+				e.Point = v
+			}
+		}
+		e.CountMin, e.CountMax = parseSpawnCount(cell(row, 3))
+		if w := strings.TrimSpace(cell(row, 4)); w != "" {
+			if f, err := strconv.ParseFloat(w, 64); err == nil && f > 0 {
+				e.Weight = f
+			}
+		}
+		t.Spawns = append(t.Spawns, e)
+		n++
+	}
+	if n == 0 {
+		return fmt.Errorf("刷怪表没有有效行")
+	}
+	return nil
+}
+
 func loadTables(dir string) (*jydata.Tables, error) {
 	t := jydata.NewTables()
 	jobs := []struct {
@@ -386,6 +464,7 @@ func loadTables(dir string) (*jydata.Tables, error) {
 		{quizCSVName, loadQuizzes},
 		{exchangeCSVName, loadExchanges},
 		{anticheatCSVName, loadAntiCheats},
+		{spawnCSVName, loadSpawns},
 	}
 	for _, j := range jobs {
 		p := filepath.Join(dir, j.name)

@@ -23,6 +23,9 @@ package main
 
 import (
 	"encoding/binary"
+	"math/rand"
+
+	"jyserver/internal/jydata"
 )
 
 // 上行命令字（C→S）。
@@ -148,19 +151,44 @@ func (c *Conn) battleIsActive() bool {
 // 0x05F67784 → 38532 陶孟邪）；头 4B 为 0 时（对话式切磋，样本①③）
 // 用 [battle] spawn_mob_id 配置。10 个实测 eid 全部命中该公式。
 func (c *Conn) spawnBattleUnits() []battleUnit {
-	mobID := cfg.SpawnMobID
 	c.mu.Lock()
 	target := c.battleTargetEid
+	mapID := c.battleMap
+	point := c.battlePoint
+	from6F := c.battleFrom6F
 	c.mu.Unlock()
+
+	// ① 点场景里已存在的怪（0x30 头 4B 非 0）：怪种由 eid 反查，分布表不参与。
 	if target >= cfg.EIDBase {
 		if id := target % 100000; id > 0 && setup.tables != nil && setup.tables.Mobs[id] != nil {
-			mobID = id
+			return c.makeBattleUnits(id, cfg.SpawnCount)
 		}
 	}
+
+	// ② 自建刷怪表：按 (地图, 点号) 抽一档。这就是本服的怪物分布。
+	if cfg.SpawnTableOn && len(currentSpawns()) > 0 {
+		if mob, n, ok := pickSpawn(mapID, point); ok {
+			c.log.Printf("[#%d] 刷怪表命中 map=%d point=%d → mob=%d ×%d（%s）",
+				c.id, mapID, point, mob, n, spawnMobName(mob))
+			return c.makeBattleUnits(mob, n)
+		}
+		c.log.Printf("[#%d] 刷怪表未覆盖 map=%d point=%d（from6F=%v），回落默认怪",
+			c.id, mapID, point, from6F)
+	}
+
+	// ③ 兜底：config 的 spawn_mob_id。
+	mobID := cfg.SpawnMobID
 	if mobID == 0 {
 		mobID = cfg.DefaultMobID
 	}
-	n := cfg.SpawnCount
+	return c.makeBattleUnits(mobID, cfg.SpawnCount)
+}
+
+// makeBattleUnits 按 eid = base + 槽位×step + mob_id 摊出 n 只同名怪。
+func (c *Conn) makeBattleUnits(mobID uint32, n int) []battleUnit {
+	if mobID == 0 {
+		mobID = cfg.DefaultMobID
+	}
 	if n < 1 {
 		n = 1
 	}
@@ -173,6 +201,72 @@ func (c *Conn) spawnBattleUnits() []battleUnit {
 		units = append(units, battleUnit{EID: eid, Tag: battleTagEnemy, MobID: mobID})
 	}
 	return units
+}
+
+// pickSpawn 在刷怪表里按优先级取一档：
+//
+//	① (地图, 点号) 精确   ② (地图, 任意点号)   ③ (任意地图, 任意点号)
+//
+// 同一档内多行按权重抽一行；数量在该行的 [CountMin, CountMax] 内随机。
+func pickSpawn(mapID uint16, point uint32) (uint32, int, bool) {
+	entries := currentSpawns() // 支持热重载：改表存盘即生效
+	if len(entries) == 0 {
+		return 0, 0, false
+	}
+	tiers := [3][]*jydata.SpawnEntry{}
+	for _, e := range entries {
+		switch {
+		case e.Map == 0:
+			tiers[2] = append(tiers[2], e)
+		case e.Map == mapID && e.Point >= 0 && uint32(e.Point) == point:
+			tiers[0] = append(tiers[0], e)
+		case e.Map == mapID && e.Point < 0:
+			tiers[1] = append(tiers[1], e)
+		}
+	}
+	for _, cand := range tiers {
+		if len(cand) == 0 {
+			continue
+		}
+		total := 0.0
+		for _, e := range cand {
+			w := e.Weight
+			if w <= 0 {
+				w = 1
+			}
+			total += w
+		}
+		r := rand.Float64() * total
+		pick := cand[len(cand)-1]
+		for _, e := range cand {
+			w := e.Weight
+			if w <= 0 {
+				w = 1
+			}
+			r -= w
+			if r <= 0 {
+				pick = e
+				break
+			}
+		}
+		n := pick.CountMin
+		if pick.CountMax > pick.CountMin {
+			n = pick.CountMin + rand.Intn(pick.CountMax-pick.CountMin+1)
+		}
+		return pick.MobID, n, true
+	}
+	return 0, 0, false
+}
+
+// spawnMobName 取 MOB 表里的中文名，只用于日志。
+func spawnMobName(mob uint32) string {
+	if setup.tables == nil {
+		return "?"
+	}
+	if m := setup.tables.Mobs[mob]; m != nil && m.GBKName != "" {
+		return m.GBKName
+	}
+	return "?"
 }
 
 // takeBattleBatch 从名册里顺序取出本批被击杀的怪 eid（支持分批结算）。
@@ -235,9 +329,21 @@ func handleBattleStart30(c *Conn, args []byte) {
 		c.log.Printf("[#%d] 回 0xDC 失败: %v", c.id, err)
 	}
 
+	mapx := binary.LittleEndian.Uint32(args[10:14])
+	pt := uint32(0)
+	if len(args) >= 26 {
+		pt = binary.LittleEndian.Uint32(args[18:22])
+	}
+
 	c.mu.Lock()
 	c.battleActive = true
 	c.battleTargetEid = target
+	if mapx%100 == 0 && mapx > 0 {
+		c.battleMap = uint16(mapx / 100)
+	} else {
+		c.battleMap = c.lastMap
+	}
+	c.battlePoint = pt
 	c.battleSurrendered = false
 	c.battleSettled = 0
 	c.battleRoster = nil
