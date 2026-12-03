@@ -133,8 +133,8 @@ func TestShouldExecuteEventThreeLayers(t *testing.T) {
 		8118: {6: "拜师300", 15: "拜师标记"},
 	})
 	eventTriggerAllow = map[[2]uint32]bool{
-		{2824, 7}: true,
-		{1311, 6}: true,
+		{2824, 7}:  true,
+		{1311, 6}:  true,
 		{3311, 24}: true,
 	}
 

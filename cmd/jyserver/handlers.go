@@ -304,9 +304,6 @@ func handleLearn5E(c *Conn, args []byte) {
 		return
 	}
 
-	// 消点扣精：只有请求通过校验才扣（默认 0 = 不扣，规则未实测）
-	c.spendVitals(vitalsDelta{Jing: cfg.CostLearnJing})
-
 	c.mu.Lock()
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
@@ -339,12 +336,19 @@ func handleLearn5E(c *Conn, args []byte) {
 	gain := learnGain(pts, wis)
 	coef := skillCoefOf(skill)
 
+	// 扣精放在全部校验之后：官服拒绝消点时不扣（文档 63）。
+	// 精走 0x68 回执、不额外推 0x7B，与官服 21:03 样本逐帧一致。
+	jCost, sCost, costSrc := learnCost(pts, wis, coef)
+	jb := c.vSnapshot()
+	c.spendLearnVitals(jCost, sCost)
+	ja := c.vSnapshot()
+
 	expKey := skillExpKey(int(skill))
 	c.mu.Lock()
 	exp0 := c.evState.Attrs[expKey]
 	c.mu.Unlock()
 
-	next, expLeft := applyLearnExp(cur, exp0, gain, tgt.Limit, coef)
+	next, expLeft := applyLearnExpFor(cur, exp0, gain, tgt.Limit, coef, skill)
 	left -= pts
 
 	c.mu.Lock()
@@ -355,7 +359,7 @@ func handleLearn5E(c *Conn, args []byte) {
 
 	// 0x68 末 2 字节回的是「当前精」，客户端拿它刷新面板。
 	// 早期当成固定 0xDB92，导致一消点面板精就变成 56210（上限仍是 260）。
-	jing := c.vSnapshot().Jing
+	jing := ja.Jing
 	p := buildSkill68(uint16(skill), uint16(next), uint32(expLeft), uint16(left),
 		uint16(clampInt(jing, 0, 0xFFFF)))
 	if err := c.send(0x68, p); err != nil {
@@ -368,7 +372,9 @@ func handleLearn5E(c *Conn, args []byte) {
 	}
 	c.log.Printf("[#%d] 消点 %s（%d，上限 %d，%s）：投 %d 点 × 悟性 %d / 2 = 熟练度 +%d（系数 %.2f，%d 级需 %d）→ %d → %d 级，熟练度 %d，剩学习点数 %d",
 		c.id, tgt.SkillName, skill, tgt.Limit, capSrc, pts, wis, gain, coef,
-		cur, skillNeedExp(cur, coef), cur, next, expLeft, left)
+		cur, skillNeedExpFor(skill, cur, coef), cur, next, expLeft, left)
+	c.log.Printf("[#%d] 消点耗精 %s：精 %d → %d（-%d，%s模型，投 %d 点）神 %d → %d（-%d）",
+		c.id, tgt.SkillName, jb.Jing, ja.Jing, jCost, costSrc, pts, jb.Shen, ja.Shen, sCost)
 
 	// 私服改动（文档 48 §1.3，2026-11-29 17:44 真服抓包）：消「基本內功 8006」时
 	// 直接抬高精/气/神/内力上限，0x68 之后按真服格式回 4 帧单 attr 0x7B。
@@ -670,11 +676,25 @@ func handleBoundary6F(c *Conn, args []byte) {
 	c.mu.Unlock()
 	if cfg.BattleEnabled && sameMap {
 		ev := uint32(args[0]) | uint32(args[1])<<8 | uint32(args[2])<<16 | uint32(args[3])<<24
+		// 新版服务端只保留明雷：客户端旧逻辑仍会为暗雷发同图 0x6F，服务端直接不认。
+		// 不在白名单里的事件只记日志，不置 battleFrom6F、不回包；
+		// handleBattleStart30 会连带忽略紧随其后的 0x30(tgt=0)，避免「走着走着进战斗」。
+		if cfg.SuppressAmbush && !isAllowedSceneEvent(mp, ev, x) {
+			c.mu.Lock()
+			c.battleFrom6F = false
+			c.ambushSuppressed = true
+			c.ambushSuppressedAt = time.Now()
+			c.mu.Unlock()
+			c.log.Printf("[#%d] 同图 0x6F 事件 %d（地图 %d 点 %d）不在明雷白名单：按新版服务端屏蔽暗雷，不回包、忽略后续 0x30",
+				c.id, ev, mp, x)
+			return
+		}
 		c.mu.Lock()
 		c.battleFrom6F = true
+		c.ambushSuppressed = false
 		c.mu.Unlock()
-		c.log.Printf("[#%d] 同图 0x6F：场景事件触发（事件 %d，地图 %d，%d,%d），不回 0x08，等 0x30 进战斗",
-			c.id, ev, mp, x, y)
+		c.log.Printf("[#%d] 同图 0x6F：明雷点触发（事件 %d，地图 %d 点 %d），不回 0x08，等 0x30 进战斗",
+			c.id, ev, mp, x)
 		return
 	}
 
@@ -995,6 +1015,57 @@ func handleReady(c *Conn, args []byte) {
 	// 实证：F4 44 04 31（空参数）
 	if err := c.send(cmdSceneOK, nil); err != nil {
 		c.log.Printf("[#%d] 发 0x31 失败: %v", c.id, err)
+	}
+	// 登录探针（实验开关，默认空）：登录末尾按序下发额外帧，用于 A/B 定位
+	// 「官服客户端不发暗雷」到底是登录期哪个配置帧造成的。见 parseLoginProbe。
+	c.sendLoginProbe()
+}
+
+// parseLoginProbe 解析 `login_probe=cmd:HEX;cmd:HEX`。
+// 例：`a9:960000000000000000000100000000;c2:0601000200030004`。
+// cmd 为 1~2 位十六进制，HEX 为偶数长度；任一段非法则跳过该段并继续。
+func parseLoginProbe(spec string) []struct {
+	cmd     byte
+	payload []byte
+} {
+	type frame = struct {
+		cmd     byte
+		payload []byte
+	}
+	var out []frame
+	for _, part := range strings.Split(spec, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		cs, hs, ok := strings.Cut(part, ":")
+		if !ok {
+			continue
+		}
+		cmd, err := strconv.ParseUint(strings.TrimSpace(cs), 16, 8)
+		if err != nil {
+			continue
+		}
+		payload, err := hex.DecodeString(strings.TrimSpace(hs))
+		if err != nil {
+			continue
+		}
+		out = append(out, frame{byte(cmd), payload})
+	}
+	return out
+}
+
+func (c *Conn) sendLoginProbe() {
+	frames := parseLoginProbe(cfg.LoginProbe)
+	for _, f := range frames {
+		if err := c.send(f.cmd, f.payload); err != nil {
+			c.log.Printf("[#%d] 登录探针下发 0x%02X 失败: %v", c.id, f.cmd, err)
+			continue
+		}
+		c.log.Printf("[#%d] 登录探针下发 cmd=0x%02X len=%d payload=%X", c.id, f.cmd, len(f.payload), f.payload)
+	}
+	if len(frames) > 0 {
+		c.log.Printf("[#%d] 登录探针共下发 %d 帧", c.id, len(frames))
 	}
 }
 

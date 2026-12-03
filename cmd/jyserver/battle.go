@@ -28,6 +28,8 @@ package main
 
 import (
 	"encoding/binary"
+	"fmt"
+	"strings"
 
 	"jyserver/internal/jyevents"
 )
@@ -119,7 +121,9 @@ func handleAtkReportD8(c *Conn, args []byte) {
 		}
 		c.sendEnemyHitAck(handle)
 	default:
-		c.sendCombatAck(1)
+		// 怪物打我：伤害同样由服务端算（文档 72 §3.3）。
+		// MOB 表「不良少年」攻=2、玩家防=1 ⇒ 恒 1，与官服 32 次 −1 的实测完全一致。
+		c.sendCombatAck(c.mobHitDamage())
 	}
 	// 攻击扣精气神（默认全 0 = 不扣；规则未实测，见 config.ini [vitals]）
 	c.spendVitals(vitalsDelta{
@@ -206,6 +210,37 @@ func (c *Conn) sendEnemyHitAck(targetHandle uint32) {
 	}
 	c.log.Printf("[#%d] 0xD8 我方攻击：句柄 0x%08X → 敌人 eid=0x%08X 第 %d 击 → 血量 %d",
 		c.id, targetHandle, eid, hits, hp)
+	c.maybeSettleOnHPZero(hp)
+}
+
+// maybeSettleOnHPZero 在「这一击把敌人打到 0 血」时按开关补一次结算。
+//
+// 依据（文档 67 §4.2）：官服剧情战里怪被清零的那一毫秒，服务端**没有**等任何 0xDF
+// 就直接发了 0x7B 收益（实战 +5 / 学点 +1 / 杀气 2）—— 结算点是「服务端判定怪死」，
+// 客户端那 13 条 0xDF 只是一路上的过程上报。我们只在 C→S 0xDF 结算，
+// 碰到这种「归零无 0xDF」的战斗就会一分收益都没有。
+//
+// 默认关（settle_on_hp_zero=false）：普通野怪战官服/私服都会在击杀后发 0xDF，
+// 保持现有链路；打开后由本函数抢在 0xDF 前结算，随后到达的 0xDF 因为名册已被
+// takeBattleBatch 消费掉，会命中 settleBattleBatch 的「已结算完」分支而不再重复发奖，
+// 天然幂等（TestSettleIgnoresDFAfterRosterDone）。
+func (c *Conn) maybeSettleOnHPZero(hp int) {
+	if hp != 0 || !cfg.SettleOnHPZero {
+		return
+	}
+	c.log.Printf("[#%d] 敌人血量归零 ⇒ 结算（settle_on_hp_zero，不等 0xDF）", c.id)
+	c.settleBattleBatch(1, nil)
+}
+
+// mobHitDamage 怪物打玩家的一击伤害。
+//
+// diff 模式：max(MOB.攻 − 玩家防, 1)。MOB 表「不良少年」攻=2、player_def 默认 1
+// ⇒ 恒 1，正是官服真帧里我方气血 449→417 每次只掉 1 的来源（文档 72 §3.2）。
+func (c *Conn) mobHitDamage() int {
+	if cfg.DamageModel == damageModelDiff {
+		return int(battleDamageDiff(mobAttack(setup.tables, c.battleMobID()), cfg.PlayerDef, cfg.DamageJitterPct))
+	}
+	return 1
 }
 
 // sendCombatAck 发一条 0xD8 战斗 ack：01 + u32(jyid) + u32(当前气血)。
@@ -300,24 +335,256 @@ func handleBattleInitDA(c *Conn, args []byte) {
 	}
 	c.mu.Lock()
 	c.battleEids = eids
+	oldRoster := len(c.battleRoster)
+	mapID := c.battleMap
 	c.mu.Unlock()
 	c.log.Printf("[#%d] 进战斗（0xDA 站位初始化分支）：%d 个敌人 eid=%v", c.id, len(eids), formatEIDs(eids))
+
+	// 两类地图的权威不同（2026-12-02 定案，见逆向分析 62 / 用户推断）：
+	//   ① 服务端权威图（练功洞 12994~13078、寨类 13083~13099、动物图 2654/2801/4000）：
+	//      怪完全由刷怪表决定。真服里这些图的 DA 上报 eid 就等于 D5 名册本身
+	//      （21:36:31 样本：13000 点5 的 DA 6 个 eid 与 D5 逐个相同），换不换都一样，
+	//      所以跳过替换，名册保持刷怪表的结果。
+	//   ② 其余地图（如 5000 京城）：客户端手里有场景怪数据，DA 上报的才是画面里真正
+	//      被打的那只。刷怪表生成的另一套 eid 会让 D8 血条与 D4 移动都不认
+	//      （23:57 实测：DA=不良少年 0x05F675EF，D5=黃狗 0x05F67D4B，攻击不掉血）。
+	//      用 DA 的 eid 反查 mob_id 重建名册，让血条与结算对上。
+	if cfg.PreferSceneEIDs && cfg.BattleEnabled {
+		if isSpawnAuthorityMap(mapID) {
+			c.log.Printf("[#%d] 服务端权威图 map=%d：怪由刷怪表决定，忽略 0xDA 的场景 eid（%d 只）",
+				c.id, mapID, len(eids))
+			return
+		}
+		units := make([]battleUnit, 0, len(eids))
+		for _, eid := range eids {
+			if eid < cfg.EIDBase {
+				continue
+			}
+			mob := eid % 100000
+			if mob == 0 || setup.tables == nil || setup.tables.Mobs[mob] == nil {
+				continue
+			}
+			units = append(units, battleUnit{EID: eid, Tag: battleTagEnemy, MobID: mob})
+		}
+		if len(units) > 0 {
+			c.mu.Lock()
+			c.battleRoster = units
+			// 名册换了，eid→mob 映射也必须跟着换，否则掉落结算仍查到旧的黄狗。
+			c.battleMob = make(map[uint32]uint32, len(units))
+			for _, u := range units {
+				c.battleMob[u.EID] = u.MobID
+			}
+			pending := c.battleEnemyD5Pend
+			c.mu.Unlock()
+			c.log.Printf("[#%d] 场景实体优先：用 0xDA 的 %d 只怪替换刷怪表名册（原 %d 只）",
+				c.id, len(units), oldRoster)
+
+			// 真服 17:24:29.076 抓包定案（battle_keyframes.log #1284/#1285）：
+			//   C→S E3 → 客户端补 D9/D2/DA/DB → S→C 两条 D5，
+			//   敌方 D5 = 01 00 EF 75 F6 05 55 07，正是 DA 上报的场景怪 eid。
+			// 即真服最终名册的唯一来源是 DA，D5 在 DA 之后才定稿。
+			// Go 服此前只在内存里换名册、没把修正后的 D5 补发给客户端，
+			// 画面停在 E3 时刷怪表发的黄狗上 → 客户端不认那只单位、不发 C→S D4 → 敌人不动。
+			if err := c.send(cmdBattleRosterD5, buildBattleRoster(units)); err != nil {
+				c.log.Printf("[#%d] 补发 0xD5 敌方名单失败: %v", c.id, err)
+			} else {
+				c.mu.Lock()
+				c.battleEnemyD5Pend = false
+				c.mu.Unlock()
+				if pending {
+					c.log.Printf("[#%d] 下发 0xD5 敌方名单（E3 时延后，此处按 0xDA 场景怪 eid 首次定稿）", c.id)
+				} else {
+					c.log.Printf("[#%d] 补发 0xD5 敌方名单（与 0xDA 场景怪 eid 对齐）", c.id)
+				}
+			}
+		}
+	}
 }
 
-// handleKillReportDF 处理 C→S 0xDF：击杀上报。
+// handleKillReportDF 处理 C→S 0xDF：**攻击结算请求**（不是击杀上报）。
 //
-// ⚠️ 文档 55 §6.1/§6.3：0xDF 载荷里的 eid 是另一套特效实体编号，只用来取「本批击杀数」；
-// 清怪长帧、掉落、怪种一律以本场 S→C 0xD5 名册为准（见 settleBattleBatch）。
-// 多怪时 0xDF 可能分批上报，甚至第一批由 0xD7 触发（§9 #11 未定案），
-// 所以结算逻辑抽成独立方法，方便后续在别的触发点复用。
+// 帧布局与解密见 battle_damage.go 的 parseAttackDF / battleDecodeEID。
+// 链路（单机版 0x457FD0 + 官服 kill_window 62 条 0xD8 交叉）：
+//
+//	0xDF → 解出目标 → 目标 HP -= damage → HP ≤ 0 置 0
+//	      → 广播 0xD8(01|eid|hp) → 归零则清怪 + 结算
+//
+// ⚠️ §28 写的「广播 0xEF(<eid><hp>)」已被官服真帧推翻：0xEF 是 5B `<eid><1B>`，
+// 值恒 10/16、不随气血变；气血广播一直是 0xD8（文档 70 §3.2/§3.3）。
+//
+// 若解密失败（没有 arandseed，或包被截断），退回旧行为：只记录，
+// 仅当 kill_report_types 显式配置时才按旧方式结算（A/B 对照用）。
 func handleKillReportDF(c *Conn, args []byte) {
-	eids := parseKillEIDs(args)
-	if len(eids) == 0 {
-		c.log.Printf("[#%d] 0xDF 长度异常 %d，忽略", c.id, len(args))
+	if !cfg.BattleEnabled {
 		return
 	}
-	c.log.Printf("[#%d] 击杀上报：%d 个目标 eid=%v", c.id, len(eids), formatEIDs(eids))
-	c.settleBattleBatch(len(eids), eids)
+	typ, counter := parseDFMeta(args)
+
+	c.mu.Lock()
+	seed, seedOK := c.battleRandSeed, c.battleRandSeedSet
+	c.mu.Unlock()
+
+	atk, ok := parseAttackDF(args, int32(c.account), seed)
+	if !ok || !seedOK {
+		eids := parseKillEIDs(args)
+		c.log.Printf("[#%d] 0xDF 无法解密（len=%d seed=%v 首字节=0x%02X 尾计数=%d）：只记录",
+			c.id, len(args), seedOK, typ, counter)
+		if len(eids) > 0 && killReportAllowed(typ) {
+			c.settleBattleBatch(len(eids), eids)
+		}
+		return
+	}
+
+	// 解出的目标必须在名册里，否则说明这一帧不是「我打怪」——
+	// （seed 不同步、已结算的怪、或别的用途的 0xDF）。此时不动血量最安全。
+	if !c.battleUnitInRoster(atk.Target) {
+		c.log.Printf("[#%d] 0xDF 目标 0x%08X 不在本场名册（type=0x%02X 计数=%d）：忽略",
+			c.id, atk.Target, atk.Type, atk.Tail)
+		return
+	}
+
+	hp, maxHP, dead, hit := c.applyBattleHit(atk.Target)
+	if !hit {
+		c.log.Printf("[#%d] 0xDF 攻击 0x%08X：未命中（闪避/格挡，官服同样不回包）", c.id, atk.Target)
+		return
+	}
+	if dead {
+		c.log.Printf("[#%d] 0xDF 攻击 0x%08X：气血归零 → 死亡", c.id, atk.Target)
+		// 死亡一律由「气血归零」触发（§23 定的原则），不再看任何包的类型。
+		c.settleBattleBatch(1, nil)
+		return
+	}
+	c.log.Printf("[#%d] 0xDF 攻击 0x%08X：气血 %d/%d", c.id, atk.Target, hp, maxHP)
+	if cfg.BattleHpBroadcast {
+		// 官服血条走 0xD8（`01|eid|hp`，9B），不是 0xEF —— 见 battle_damage.go
+		// buildBattleHpAck 的注释与文档 70 §3.2（kill_window_full.log 62 条真帧）。
+		if err := c.send(cmdCombatAckD8, buildBattleHpAck(atk.Target, hp)); err != nil {
+			c.log.Printf("[#%d] 0xD8 血量广播失败: %v", c.id, err)
+		} else {
+			c.log.Printf("[#%d] 0xD8 血量广播：eid=0x%08X hp=%d/%d", c.id, atk.Target, hp, maxHP)
+		}
+	}
+}
+
+// battleUnitInRoster 判断 eid 是否还在本场名册里。
+func (c *Conn) battleUnitInRoster(eid uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, u := range c.battleRoster {
+		if u.EID == eid {
+			return true
+		}
+	}
+	return false
+}
+
+// applyBattleHit 对名册内的一个单位扣一次血。
+//
+// 返回 (剩余气血, 最大气血, 是否死亡, 是否命中)。不在名册里的 eid 一律忽略 ——
+// 这样重复上报或已结算的怪不会被二次扣血/二次结算。
+//
+// 命中/伤害都由服务端算（文档 72）：客户端只上报「什么时刻对谁放了哪一手」，
+// 载荷里没有伤害值（args[9:13] 经实测是客户端本地时钟，见 battle_damage.go 顶部）。
+func (c *Conn) applyBattleHit(eid uint32) (hp, maxHP int32, dead, hit bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	inRoster := false
+	for _, u := range c.battleRoster {
+		if u.EID == eid {
+			inRoster = true
+			break
+		}
+	}
+	if !inRoster {
+		return 0, 0, false, false
+	}
+
+	if c.battleHP == nil {
+		c.battleHP = make(map[uint32]int32, len(c.battleRoster))
+	}
+	if c.battleMaxHP == nil {
+		c.battleMaxHP = make(map[uint32]int32, len(c.battleRoster))
+	}
+
+	// 最大气血只在首次出场时算一次。若错拿 battleHP 当上限，
+	// 会出现「越打越难死」：第 2 下的上限变成第 1 下的剩余血量。
+	maxHP = c.battleMaxHP[eid]
+	if maxHP <= 0 {
+		maxHP = mobMaxHP(setup.tables, c.battleMob[eid])
+		c.battleMaxHP[eid] = maxHP
+	}
+	hp, seen := c.battleHP[eid]
+	if !seen {
+		hp = maxHP // 首次出场视为满血
+	}
+
+	// 命中判定 + 伤害计算（文档 72 §3）。未命中直接返回，气血不变、不回任何包 ——
+	// 官服 45 次「我→敌」上报里有 17 次没有紧跟任何 S→C 0xD8，正是闪避。
+	var dmg int32
+	switch cfg.DamageModel {
+	case damageModelDiff:
+		if !battleHitRoll(cfg.PlayerHitRate) {
+			c.battleHP[eid] = hp
+			return hp, maxHP, false, false
+		}
+		dmg = battleDamageDiff(cfg.PlayerAtk, mobDefense(setup.tables, c.battleMob[eid]), cfg.DamageJitterPct)
+	default:
+		dmg = battleDamage(maxHP, cfg.EnemyHitsToKill)
+	}
+
+	hp -= dmg
+	if hp < 0 {
+		hp = 0
+	}
+	c.battleHP[eid] = hp
+	return hp, maxHP, hp <= 0, true
+}
+
+// killReportAllowed 判断 0xDF 的 type 是否代表「击杀上报」。
+//
+// 【2026-12-03 18:10 单机版反汇编定案】args[4] **不是 type，是「击中数量」的密文**：
+//
+//	0x47EAEC = "[IN:0xDf],开始播放武功光影,攻击者[%d],击中数量[%u]"
+//	0x47EB30 = "[IN:0xD8],结束播放武功光影,攻击者[%d],击中数量[%u]"
+//
+// 所以 0xDF/0xD8 是一对「攻击动画开始/结束」帧，**语义上根本不是击杀**。
+// 以前把 0x13/0x17 当击杀 type 也是误读 —— 那是命中数的密文恰好等于 19/23。
+// 默认白名单为空：0xDF 只解析、记录、不结算；真要 A/B 对照再用
+// kill_report_types 显式打开。击杀应改由「血量归零」触发（§23）。
+func killReportAllowed(typ byte) bool {
+	for _, t := range cfg.KillReportTypes {
+		if t == typ {
+			return true
+		}
+	}
+	return false
+}
+
+func formatKillTypes() string {
+	if len(cfg.KillReportTypes) == 0 {
+		return "(空)"
+	}
+	parts := make([]string, 0, len(cfg.KillReportTypes))
+	for _, t := range cfg.KillReportTypes {
+		parts = append(parts, fmt.Sprintf("0x%02X", t))
+	}
+	return strings.Join(parts, ",")
+}
+
+// parseDFMeta 取 0xDF 的两个旁证字段，**不参与判定**，只为日志留痕。
+//
+// 结构（与 parseKillEIDs 同一套，文档 55 §6）：<u32 攻击者><u8 标志><N×u32><u32 计数><u8 尾>。
+// 官方剧情战那 13 条是 type=0x0C、计数 158→579 单调递增；私服击杀样本是 0x13(1 只)/0x17(3 只)、
+// 计数 23/92。type 到底是不是「上报类型」还没定案，所以这里只打日志、不做过滤——
+// 先靠它攒够对照样本再决定要不要按 type 分流（文档 67 §4.2）。
+func parseDFMeta(args []byte) (typ byte, counter uint32) {
+	if len(args) < 10 {
+		return 0, 0
+	}
+	typ = args[4]
+	counter = binary.LittleEndian.Uint32(args[len(args)-5:])
+	return typ, counter
 }
 
 // settleBattleBatch 结算一批击杀，响应顺序严格照文档 55 §6.1：
@@ -330,6 +597,15 @@ func handleKillReportDF(c *Conn, args []byte) {
 func (c *Conn) settleBattleBatch(kills int, fallbackEids []uint32) {
 	eids := c.takeBattleBatch(kills)
 	if len(eids) == 0 {
+		// ⚠️ 文档 67 §4.2：名册**已结算完**（本场怪已清完）时绝不能回落到 0xDF 载荷里的 eid。
+		// 官服那条 0xDF 是「1 个目标 + 单调递增计数」的过程上报，13 条全是同一只怪
+		// （22:00:15 → 22:01:47，血量归零前 3.7s 为止），其 u32 根本不是名册 eid。
+		// 回落会用脏 eid 再结算一遍：多发 0xD8 清怪帧、多给杀气/掉落。
+		// fallbackEids 只服务「本场压根没有 0xD5 名册」的旧 0xDA 站位分支。
+		if n := c.battleRosterCount(); n > 0 {
+			c.log.Printf("[#%d] 本场名册 %d 只已全部结算，忽略多余 0xDF（不重复发收益/掉落）", c.id, n)
+			return
+		}
 		eids = fallbackEids
 	}
 	if len(eids) == 0 {

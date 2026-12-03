@@ -71,10 +71,25 @@ type serverConfig struct {
 	// 只把入口预留好；实测后填 config.ini 即可，不用改代码。
 	StartJing, StartQi, StartShen int // 新角色登录时的当前值（0 = 用上限；调试用）
 	CostMoveJing                  int // 每次 0x06 移动报点扣精
-	CostLearnJing                 int // 每次 0x5E 消点扣精
-	CostAttackJing                int // 每次 0xD8 攻击上报扣精
-	CostAttackQi                  int // 同上，扣气
-	CostAttackShen                int // 同上，扣神
+	CostLearnJing                 int // 每投 1 点学点扣精（fixed 模型）
+	CostLearnShen                 int // 每投 1 点学点扣神（fixed 模型，官服实测 0）
+	// 消点扣精模型：
+	//   fixed   = 每点 cost_learn_jing（默认；官服 2026-12-02 21:03 样本：投 1 点 → 精 52→45，扣 7）
+	//   formula = 社区拟合式逐点版 floor(武学系数 / 悟性) + learn_jing_k
+	LearnJingModel string
+	LearnJingK     int // formula 模型的常数偏移 K（官服样本反推 7，社区给原版收费服 K≈10）
+	// 升级阈值缩放（百分比）：need = (级+1)³ × 系数 × pct/100。
+	// 100 = 文档 46 的原式；官服 2026-12-02 21:25 样本反推 8006 的 7→8 级只扣 415
+	// （原式 2560），即 ≈16%。单点样本不足以改曲线，默认 100 不动，见文档 65 §4。
+	LearnNeedPct int
+	// 升级阈值**实测覆盖表**开关（文档 66）：data/升级阈值.csv 里写了 (武功, 等级, 熟练度)
+	// 就用实测值，没写的等级回落到 need=(级+1)³×系数×learn_need_pct。
+	// **默认 off**：武学升级不追求和官服逐点拟合（官服阈值分武学/基本功两支且互相矛盾），
+	// 拿不准就先按我们自己的立方模型。on = 按表覆盖，用于对照/复现官服样本。
+	NeedTableOn    bool
+	CostAttackJing int // 每次 0xD8 攻击上报扣精
+	CostAttackQi   int // 同上，扣气
+	CostAttackShen int // 同上，扣神
 
 	// 武功灯笼 0x61（文档 51）：真服实测确认帧 = S→C 0x6E + 上行 3 字节原样回声。
 	// 6e   = 定案实现（默认）；none = 只落库不回包；echo = 旧实验回 0x61（已证伪）。
@@ -93,26 +108,99 @@ type serverConfig struct {
 	CapPerLevelJing, CapPerLevelQi, CapPerLevelShen, CapPerLevelNei int
 	CapBaseJing, CapBaseQi, CapBaseShen, CapBaseNei                 int // 仅 absolute 用
 
+	// 修炼内功（文档 64，官服 2026-12-02 21:22 抓包）：客户端 0x62 → 服务端五帧
+	// （0x7B气 / 0x76×2 / 0x7B四项 / 0x6F / 0x80）。
+	// 样本里精/气/神/内力一项没变，所以默认「只回包、不给收益」：
+	//   NeigongReply  = official（默认，按官服回五帧）| off（静默，旧行为）
+	//   NeigongGain   = 每次修炼加多少熟练度（0 = 不加，官服样本无法反推）
+	//   NeigongNeiCost= 每次修炼扣多少内力（0 = 不扣）
+	NeigongReply   string
+	NeigongGain    int
+	NeigongNeiCost int
+
 	// 主动进战斗 / 战斗场景 / 怪物生成（文档 55 §8，三份真服抓包定案）
-	BattleEnabled bool   // 总开关：关掉则 0x6F 恢复旧「一律换图」行为、战斗 handler 全部空转
-	SpawnTableOn  bool   // 刷怪表开关：按 data/刷怪表.csv 的 (地图,点号) 选怪；关掉回落到 spawn_mob_id
-	SpawnMobID    uint32 // 0x30 头 eid=0（对话式切磋）时生成的怪种；40011 黃狗 / 40079 白羊
-	SpawnCount    int    // 敌方名册 N（实测 1 / 2 / 7）
-	EIDBase       uint32 // 怪 eid 基数，实测 100000000
-	EIDStep       uint32 // 槽位步进，实测 100000（eid = base + slot×step + mob_id）
-	NeiPerBatch   int    // 每批结算扣多少当前内力（实测 428→427→426，逐批 −1）
+	BattleEnabled bool // 总开关：关掉则 0x6F 恢复旧「一律换图」行为、战斗 handler 全部空转
+	SpawnTableOn  bool // 刷怪表开关：按 data/刷怪表.csv 的 (地图,点号) 选怪；关掉回落到 spawn_mob_id
+	// 2026-12-01 23:57 地图 5000 实测：客户端 0xDA 上报的场景怪 eid（1e8+slot*1e5+mob_id）
+	// 才是画面里真正被打的那只；刷怪表生成的另一套 eid 会让血条/移动都不认。
+	// 打开则用 DA 的 eid + 反查 mob 覆盖本场名册；关掉则完全以刷怪表为准。
+	PreferSceneEIDs bool
+	// 服务端权威地图（练功洞 + 实测动物图）：这些图的怪完全由刷怪表决定，
+	// 忽略 0xDA 上报的场景 eid（真服里这些图的 DA 回传的就是 D5 名册本身，
+	// 见 2026-12-01 21:36 样本：13000 点5 的 DA 6 个 eid 与 D5 逐个相同）。
+	// 其余地图按客户端场景怪走（PreferSceneEIDs 生效）。
+	// 格式：`12994-13078,13083-13099,2654,2801,4000`；空串 = 没有权威图（全按场景怪）。
+	SpawnAuthorityMaps string
+	// 2026-12-02 定案：暗雷（大地图走到某点自动遇敌）是旧版机制，新版客户端仍会发
+	// 同图 0x6F，但服务端已屏蔽，只保留明雷（可看见的场景怪/事件点）。
+	// SuppressAmbush=1 时，白名单外的同图 0x6F 不进战斗，并忽略紧随其后的 0x30(tgt=0)。
+	SuppressAmbush bool
+	// 明雷白名单，格式 `地图:点号`（点号 = 0x6F[6:8]，如不良少年 5000:321）。
+	// ⚠️ 不要用事件号做键：文档 55 §15.4/56 §5 已定案事件号两边 8 场从未相同，
+	// 是客户端进程动态编号（369/430/476/581 都指向同一个 5000:321 不良少年）。
+	// 为兼容旧配置，第二字段也会匹配事件号（0x6F[0:4]）；优先按点号理解。
+	SceneEventAllowlist string
+	// 登录探针（实验用，默认空）：在 handleReady 末尾按序下发额外帧，格式 `cmd:HEX;cmd:HEX`。
+	// 2026-12-02 20:09 官服抓到稳定复现的走路暗雷，证明「登录期开关」假设错误，
+	// A9/B9/B7/C2 全部排除；探针保留仅为通用调试工具，正常运行留空。
+	LoginProbe string
+	// 2026-12-02 20:09 官服抓包（darkthunder）：D1 头 2B 是战斗句柄（样本 0x0017），
+	// 客户端在随后的 0xD9/0xD2 原样回传；官服按场次递增，Go 服从 BattleHandleBase 起递增。
+	// 句柄不参与任何服务端校验，仅用于逐字节还原；默认 1 保持旧行为。
+	BattleHandleBase uint16
+	// 开战帧格式：true = 官服 0xDD 14B（01 01 | eid | 当前气血 | 00×4，20:09 抓包）；
+	// false = 旧 0xDC 23B（文档 55 私服样本）。默认 true 对齐官服客户端。
+	BattleOpenDD bool
+	SpawnMobID   uint32 // 0x30 头 eid=0（对话式切磋）时生成的怪种；40011 黃狗 / 40079 白羊
+	SpawnCount   int    // 敌方名册 N（实测 1 / 2 / 7）
+	EIDBase      uint32 // 怪 eid 基数，实测 100000000
+	EIDStep      uint32 // 槽位步进，实测 100000（eid = base + slot×step + mob_id）
+	NeiPerBatch  int    // 每批结算扣多少当前内力（实测 428→427→426，逐批 −1）
 	// 2026-11-30 22:18 真服击杀样本：C→S 0xD8 的回包对象按「攻击者句柄最高字节」分阵营。
 	// 我方攻击敌人时回 01 + <敌人eid> + EnemyAckHP（活）/ 0（死），
 	// 旧实现一律回玩家 eid，客户端把玩家的每次攻击都算成「玩家受击」，敌人血条不动。
 	EnemyAckHP      int // 敌人受击 ack 的第三个 u32；真服 黃狗 D/E 两场都是 100
-	EnemyHitsToKill int // 本场第 N 次敌人受击回 0（死亡信号）；0 = 不模拟死亡，恒回 EnemyAckHP
+	EnemyHitsToKill int // divide 模式：本场第 N 次敌人受击归零；0 = 不模拟死亡，恒回 EnemyAckHP
+	// 2026-12-03 19:20 伤害模型（文档 72）。三源交叉后改为「服务端算伤害」：
+	//   · MOB 表自带 攻/防/回避/命中/聚气速度，原版服务端就是用它们算的；
+	//   · 官服真帧：不良少年 攻=2，玩家每击只掉 1 血 ⇒ 差值型且下限 1；
+	//     玩家每击 12~15，基准 14、±10% 浮动正好覆盖 12.6~15.4；
+	//   · 45 次我方攻击只有 28 次掉血（62.2%），与「闪避独立 roll」吻合。
+	//
+	// "diff"（默认）= max(攻−防, 1) × (1 ± jitter%)；"divide" = 旧等分模型（A/B 用）。
+	DamageModel     string
+	PlayerAtk       int32 // 玩家总攻击（diff 模式）；实测反推 14（打防 2 的怪掉 12~15）
+	PlayerDef       int32 // 玩家总防御（diff 模式）；实测反推 1（怪攻 2 → 掉 1 = 下限）
+	PlayerHitRate   int   // 我方攻击命中率百分比（实测 62）；0 = 必中
+	DamageJitterPct int   // 伤害**正向**浮动上限百分比（实测 25：12 → 12..15；1 → 恒 1）
+	// 2026-12-03 §22：C→S 0xDF 里哪些 type 算「击杀上报」。默认 0x13(1只)/0x17(3只)。
+	// 0x0C 是剧情战过程上报、0x45 是敌人攻击类过程上报（实测误差 ⇒ 敌人"自杀"），
+	// 都不能结算。unknown type 只记日志；实测到新的击杀 type 时加进这里即可。
+	KillReportTypes []byte
+	// 2026-12-03 18:45：0xDF 扣血后是否发 0xD8 血条广播（01 | eid | hp，9B）。
+	// 官服 kill_window_full.log 62 条真帧定案（文档 70 §3.2）；默认开。
+	// 关掉只影响「血条是否绿」，气血账本照常扣，死亡判定不变（仅调试用）。
+	BattleHpBroadcast bool
+	// 文档 67 §4.2：官服剧情战里怪归零的同一毫秒就发了收益，**没有**等到任何 C→S 0xDF
+	// （那 13 条 0xDF 全是战斗中的过程上报）。开着它就在「这一击把敌人打到 0 血」时
+	// 先结算一次，之后到达的 0xDF 因名册已消费而不重复发奖。默认关 = 保持现有 0xDF 链路。
+	SettleOnHPZero bool
 	// 2026-11-30 §12：仅控制「≥3 只怪时是否复刻样本③的额外 0xD4 位置帧」。
 	// 真服单/双怪场严格 1:1，故默认关闭；0xD4 格坐标映射属 bug 修复，恒定启用。
 	BattleMotionEnabled bool
-	// 2026-11-30 §14：本场 0xD4 格坐标 XOR 掩码。-1 = auto（按 0xD9 合法矩形
-	// 从第一条请求反推并缓存），0..255 = 手动固定（精确复刻某场真服：
-	// 样本①18 / 样本②6 / 样本③28 / 11-30 单怪 44）。
+	// 文档 55 §20：本场 0xD4 格坐标 XOR 掩码。
+	//   -1 = 公式（默认）：K = (userid + 0x30 arandseed + 6) % 50，官服真战斗 10/10 命中；
+	//   -2 = 强制按 0xD9 合法矩形反推（只在调试「没有 arandseed」时用）；
+	//   0..255 = 手动固定（逐字节复刻某一场抓包用，例如官服 11-30 单怪 44）。
+	// 官服/官方客户端只有 XOR 这一种形态；私服那套镜像编码属于它自己改造的客户端，已移除。
 	BattleGridMask int
+	// 是否把还原出的 ack 格坐标钳进本场 0xD9 矩形（默认 false）。
+	//
+	// 官服 2026-12-02 20:51 不良少年场证明 ack 会**越出** 0xD9 包围盒
+	// （矩形 x21..27，真值 ack x 到 19），因为 0xD9 只是双方初始站位的包围盒，
+	// 不是全图合法格。所以默认不钳 —— 钳了反而把正确坐标改错（19→21）。
+	// 只有确认某场出现「怪被画到地图外」且坐标明显离谱时才开。
+	BattleGridRectClamp bool
 }
 
 // defaultServerConfig 是官方/私服现状对应的默认值。
@@ -154,10 +242,27 @@ func defaultServerConfig() serverConfig {
 		CapBaseShen:     210,
 		CapBaseNei:      1,
 
+		// 升级阈值缩放：100 = 文档 46 原式（(级+1)³×系数）。官服 21:25 样本反推 ≈16，
+		// 但只有一个升级点，默认先不动，见文档 65 §4。
+		LearnNeedPct: 100,
+		NeedTableOn:  false,
+
+		// 修炼内功（文档 64）：只复刻官服回包，不凭空给收益（样本四项状态未变）。
+		NeigongReply:   "official",
+		NeigongGain:    0,
+		NeigongNeiCost: 0,
+
 		// 主动进战斗（文档 55 §4/§8）：默认值对应样本①「2 只黃狗」的单只基线，
 		// 想复现 7 只白羊就把 spawn_count=7、spawn_mob_id=40079。
 		BattleEnabled:       true,
 		SpawnTableOn:        true,
+		PreferSceneEIDs:     true,
+		SpawnAuthorityMaps:  "12994-13078,13083-13099,2654,2801,4000",
+		SuppressAmbush:      false, // 20:09 官服抓包证明服务端不屏蔽暗雷
+		SceneEventAllowlist: "5000:321",
+		LoginProbe:          "",
+		BattleHandleBase:    1,
+		BattleOpenDD:        true, // 对齐官服 0xDD 14B 开战帧
 		SpawnMobID:          40011,
 		SpawnCount:          1,
 		EIDBase:             100000000,
@@ -165,8 +270,17 @@ func defaultServerConfig() serverConfig {
 		NeiPerBatch:         1,
 		EnemyAckHP:          100,
 		EnemyHitsToKill:     2,
+		DamageModel:         "diff", // 实测锚定：MOB 攻防 + 下限 1 + ±10%
+		PlayerAtk:           14,     // 打防 2 的怪掉 12~15，反推总攻 14
+		PlayerDef:           1,      // 怪攻 2 → 掉 1，反推防御 ≥1 且被下限吃住
+		PlayerHitRate:       62,     // 45 次上报 / 28 次掉血 = 62.2%
+		DamageJitterPct:     25, // 正向上限：12→12..15，1→恒 1
+		BattleHpBroadcast:   true,
+		KillReportTypes:     nil, // 默认空：0xDF 已确认是「攻击光影开始」，不结算
+		SettleOnHPZero:      false,
 		BattleMotionEnabled: false,
 		BattleGridMask:      -1,
+		BattleGridRectClamp: false,
 	}
 }
 
@@ -345,6 +459,42 @@ func applyConfig(data []byte) {
 			if n, ok := parseNonNeg(val); ok {
 				cfg.CostLearnJing = n
 			}
+		case strings.EqualFold(string(key), "cost_learn_shen"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CostLearnShen = n
+			}
+		case strings.EqualFold(string(key), "learn_jing_model"):
+			switch strings.ToLower(strings.TrimSpace(string(val))) {
+			case "formula":
+				cfg.LearnJingModel = "formula"
+			default:
+				cfg.LearnJingModel = "fixed"
+			}
+		case strings.EqualFold(string(key), "learn_jing_k"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.LearnJingK = n
+			}
+		case strings.EqualFold(string(key), "learn_need_pct"):
+			if n, ok := parseNonNeg(val); ok && n > 0 {
+				cfg.LearnNeedPct = n
+			}
+		case strings.EqualFold(string(key), "need_table"):
+			cfg.NeedTableOn = truthy(val)
+		case strings.EqualFold(string(key), "neigong_reply"):
+			switch strings.ToLower(strings.TrimSpace(string(val))) {
+			case "0", "off", "false", "no", "none":
+				cfg.NeigongReply = "off"
+			default:
+				cfg.NeigongReply = "official"
+			}
+		case strings.EqualFold(string(key), "neigong_gain"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.NeigongGain = n
+			}
+		case strings.EqualFold(string(key), "neigong_nei_cost"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.NeigongNeiCost = n
+			}
 		case strings.EqualFold(string(key), "cost_attack_jing"):
 			if n, ok := parseNonNeg(val); ok {
 				cfg.CostAttackJing = n
@@ -422,6 +572,22 @@ func applyConfig(data []byte) {
 			cfg.BattleEnabled = truthy(val)
 		case strings.EqualFold(string(key), "spawn_table"):
 			cfg.SpawnTableOn = truthy(val)
+		case strings.EqualFold(string(key), "prefer_scene_eids"):
+			cfg.PreferSceneEIDs = truthy(val)
+		case strings.EqualFold(string(key), "spawn_authority_maps"):
+			cfg.SpawnAuthorityMaps = val
+		case strings.EqualFold(string(key), "suppress_ambush"):
+			cfg.SuppressAmbush = truthy(val)
+		case strings.EqualFold(string(key), "scene_event_allowlist"):
+			cfg.SceneEventAllowlist = val
+		case strings.EqualFold(string(key), "login_probe"):
+			cfg.LoginProbe = val
+		case strings.EqualFold(string(key), "battle_handle_base"):
+			if n, err := strconv.ParseUint(val, 0, 16); err == nil {
+				cfg.BattleHandleBase = uint16(n)
+			}
+		case strings.EqualFold(string(key), "battle_open_dd"):
+			cfg.BattleOpenDD = truthy(val)
 		case strings.EqualFold(string(key), "spawn_mob_id"):
 			if n, err := strconv.ParseUint(val, 10, 32); err == nil {
 				cfg.SpawnMobID = uint32(n)
@@ -450,13 +616,66 @@ func applyConfig(data []byte) {
 			if n, ok := parseNonNeg(val); ok {
 				cfg.EnemyHitsToKill = n
 			}
+		case strings.EqualFold(string(key), "damage_model"):
+			// diff = 差值型（默认）；divide = 旧等分模型（A/B 对照）。
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "diff", "difference":
+				cfg.DamageModel = "diff"
+			case "divide":
+				cfg.DamageModel = "divide"
+			}
+		case strings.EqualFold(string(key), "player_atk"):
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				cfg.PlayerAtk = int32(n)
+			}
+		case strings.EqualFold(string(key), "player_def"):
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				cfg.PlayerDef = int32(n)
+			}
+		case strings.EqualFold(string(key), "player_hit_rate"):
+			if n, ok := parseNonNeg(val); ok {
+				if n > 100 {
+					n = 100
+				}
+				cfg.PlayerHitRate = n
+			}
+		case strings.EqualFold(string(key), "damage_jitter_pct"):
+			if n, ok := parseNonNeg(val); ok {
+				if n > 100 {
+					n = 100
+				}
+				cfg.DamageJitterPct = n
+			}
+		case strings.EqualFold(string(key), "battle_hp_broadcast"):
+			// 1 = 扣血后发 0xEF 广播新气血（默认）；0 = 只扣血不广播（调试）。
+			cfg.BattleHpBroadcast = truthy(val)
+		case strings.EqualFold(string(key), "kill_report_types"):
+			// 逗号分隔的十六进制 type，例如 "0x13,0x17"。写空/非法则保留默认。
+			var out []byte
+			for _, part := range strings.Split(string(val), ",") {
+				p := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(part), "0x"), "0X"))
+				if p == "" {
+					continue
+				}
+				if n, err := strconv.ParseUint(p, 16, 8); err == nil {
+					out = append(out, byte(n))
+				}
+			}
+			if len(out) > 0 {
+				cfg.KillReportTypes = out
+			}
+		case strings.EqualFold(string(key), "settle_on_hp_zero"):
+			cfg.SettleOnHPZero = truthy(val)
 		case strings.EqualFold(string(key), "battle_motion_enabled"):
 			cfg.BattleMotionEnabled = truthy(val)
 		case strings.EqualFold(string(key), "battle_grid_mask"):
-			// -1 = auto；0..255 = 固定掩码；其余值保留默认。
-			if n, err := strconv.Atoi(string(val)); err == nil && n >= -1 && n <= 255 {
+			// -1 = 公式（默认）；-2 = 强制矩形反推；0..255 = 固定掩码；其余值保留默认。
+			if n, err := strconv.Atoi(string(val)); err == nil && n >= -2 && n <= 255 {
 				cfg.BattleGridMask = n
 			}
+		case strings.EqualFold(string(key), "battle_grid_rect_clamp"):
+			// 1 = 把 ack 格坐标钳进本场 0xD9 矩形。默认 0：官服真值会越出该包围盒。
+			cfg.BattleGridRectClamp = truthy(val)
 		}
 		_ = section // 段名只用于可读性，键名已足够唯一
 	}
@@ -469,6 +688,74 @@ func parseNonNeg(s string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// isSpawnAuthorityMap 判断地图是否「服务端权威」（练功洞/动物图）。
+// 这类图的怪完全由刷怪表决定，忽略 0xDA 上报的场景怪 eid。
+// 配置格式：`12994-13078,13083-13099,2654,2801,4000`（区间含端点，支持单项）。
+func isSpawnAuthorityMap(mapID uint16) bool {
+	if mapID == 0 {
+		return false
+	}
+	for _, part := range strings.Split(cfg.SpawnAuthorityMaps, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "-") {
+			ab := strings.SplitN(part, "-", 2)
+			lo, e1 := strconv.Atoi(strings.TrimSpace(ab[0]))
+			hi, e2 := strconv.Atoi(strings.TrimSpace(ab[1]))
+			if e1 == nil && e2 == nil && mapID >= uint16(lo) && mapID <= uint16(hi) {
+				return true
+			}
+		} else if n, err := strconv.Atoi(part); err == nil && int(mapID) == n {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedSceneEvent 判断同图 0x6F 是否在「明雷」白名单里。
+//
+// 白名单格式：`地图:点号`，多个用逗号分隔；地图或点号可写 `*`。
+// 点号 = 0x6F[6:8]（args[6:8]），是稳定的明雷触发点（不良少年 = 5000:321）。
+// ⚠️ 事件号 0x6F[0:4] 每次触发都在变（8 场从未相同，文档 55/56），不能做键；
+// 但为兼容旧配置 `5000:430,5000:476`，第二字段若匹配事件号也放行。
+// 白名单为空 = 一律不放行（新版服务端屏蔽暗雷的缺省行为）。
+func isAllowedSceneEvent(mapID uint16, event uint32, point uint16) bool {
+	if mapID == 0 {
+		return false
+	}
+	for _, part := range strings.Split(cfg.SceneEventAllowlist, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		mp, key, ok := strings.Cut(part, ":")
+		if !ok {
+			continue
+		}
+		mp, key = strings.TrimSpace(mp), strings.TrimSpace(key)
+		if mp != "*" {
+			n, err := strconv.Atoi(mp)
+			if err != nil || n < 0 || n > 65535 || uint16(n) != mapID {
+				continue
+			}
+		}
+		if key == "*" {
+			return true
+		}
+		n, err := strconv.ParseUint(key, 10, 32)
+		if err != nil {
+			continue
+		}
+		// 优先按点号匹配；兼容旧配置把事件号写在第二字段。
+		if uint64(point) == n || uint64(event) == n {
+			return true
+		}
+	}
+	return false
 }
 
 // truthy 解析布尔值：1/true/yes/on/开 都算真。
@@ -511,28 +798,32 @@ func describeConfig() string {
 	}
 	return fmt.Sprintf("打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
 		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
-		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
-		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d）"+
-		" / 主动进战斗 %v（刷怪表 %v，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格掩码 %s，敌人受击 hp %d/%d击） / 来源 %s",
-		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
+		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
+		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d，阈值 %d%% 实测表 %v）"+
+		" / 修炼内功 %s（每次 +%d 熟练度，-%d 内力）"+
+		" / 主动进战斗 %v（刷怪表 %v，场景eid优先 %v，暗雷屏蔽 %v 明雷白名单 [%s]，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s，敌人受击 hp %d/%d击） / 来源 %s", cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
 		cfg.StartJing, cfg.StartQi, cfg.StartShen,
-		cfg.CostMoveJing, cfg.CostLearnJing, cfg.CostAttackJing, cfg.CostAttackQi, cfg.CostAttackShen,
+		cfg.CostMoveJing, cfg.CostLearnJing, cfg.CostLearnShen, learnJingText(),
+		cfg.CostAttackJing, cfg.CostAttackQi, cfg.CostAttackShen,
 		cfg.EquipReplyMode, cfg.EquipLoginResend,
 		cfg.LearnCapSync, cfg.LearnCapSkill,
 		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei,
-		cfg.BattleEnabled, cfg.SpawnTableOn, cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
-		cfg.BattleMotionEnabled, gridMaskText(cfg.BattleGridMask),
+		cfg.LearnNeedPct, cfg.NeedTableOn,
+		cfg.NeigongReply, cfg.NeigongGain, cfg.NeigongNeiCost,
+		cfg.BattleEnabled, cfg.SpawnTableOn, cfg.PreferSceneEIDs, cfg.SuppressAmbush, cfg.SceneEventAllowlist,
+		cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
+		cfg.BattleMotionEnabled, gridText(cfg.BattleGridMask),
 		cfg.EnemyAckHP, cfg.EnemyHitsToKill,
 		src)
 }
 
-// gridMaskText 把 battle_grid_mask 格式化成启动摘要里的可读文本。
-func gridMaskText(mask int) string {
+// gridText 把 0xD4 格坐标还原方案格式化成启动摘要里的可读文本。
+func gridText(mask int) string {
 	if mask < 0 {
-		return "auto"
+		return "xor 公式(userid+arandseed+6)%50"
 	}
-	return strconv.Itoa(mask)
+	return fmt.Sprintf("xor 固定 %d", mask)
 }

@@ -184,21 +184,29 @@ type Conn struct {
 	// 主动进战斗（文档 55 §8，见 battle_scene.go）。
 	// 本场名册由服务端在 0xE3 时用 0xD5 下发并保存在这里，
 	// 结算/掉落/清怪长帧一律以它为准（0xDF 载荷里的 eid 是另一套编号）。
-	battleActive      bool                     // 是否处于战斗态（0x30 起、0xE5 止）
-	battleRoster      []battleUnit             // 本场敌方名册（0xD5）
-	battleMob         map[uint32]uint32        // 名册 eid → mob_id
-	battleSettled     int                      // 已结算到第几只（支持分批）
-	battleSurrendered bool                     // 收到 0xF9 认输 → 离场结果码 02
-	battleTargetEid   uint32                   // 0x30 头 4B 的目标 eid（0 = 服务端生成）
-	battleFrom6F      bool                     // 0x6F 同图事件触发标记（等 0x30）
-	battleMap         uint16                   // 本场战斗的地图（0x30 上报，0 则用 lastMap）
-	battlePoint       uint32                   // 本场战斗的刷怪点号（0x30[18:22]），刷怪表按它选怪
-	battleGridPool    [][2]byte                // C→S 0xD9 上报的战斗格坐标池（本场合法矩形）
-	battleGridMask    byte                     // 本场 0xD4 格坐标 XOR 掩码（§14）
-	battleGridMaskSet bool                     // 本场掩码是否已求出
-	battleMotionSeq   uint32                   // 0xD4 位置广播的轮换序号
-	battleEnemyHits   map[uint32]enemyHitState // 0xD8 受击者句柄 → 敌人 eid/受击次数（每只独立计数）
-	battleHitCursor   int                      // 新句柄按名册顺序轮转分配 eid 的游标
+	battleActive       bool                     // 是否处于战斗态（0x30 起、0xE5 止）
+	battleRoster       []battleUnit             // 本场敌方名册（0xD5）
+	battleMob          map[uint32]uint32        // 名册 eid → mob_id
+	battleEnemyD5Pend  bool                     // 敌方 D5 已延后（非权威图等 0xDA 定稿，防先发刷怪表名单再覆盖）
+	battleSettled      int                      // 已结算到第几只（支持分批）
+	battleSurrendered  bool                     // 收到 0xF9 认输 → 离场结果码 02
+	battleTargetEid    uint32                   // 0x30 头 4B 的目标 eid（0 = 服务端生成）
+	battleHandle       uint16                   // D1 头 2B 战斗句柄（官服按场次递增，客户端在 0xD9/0xD2 原样回传）
+	battleFrom6F       bool                     // 0x6F 同图事件触发标记（等 0x30）
+	ambushSuppressed   bool                     // 最近一条同图 0x6F 是旧版暗雷，已被服务端屏蔽
+	ambushSuppressedAt time.Time                // 屏蔽时间：只拦紧随其后的 0x30(tgt=0)
+	battleMap          uint16                   // 本场战斗的地图（0x30 上报，0 则用 lastMap）
+	battlePoint        uint32                   // 本场战斗的刷怪点号（0x30[18:22]），刷怪表按它选怪
+	battleGridPool     [][2]byte                // C→S 0xD9 上报的战斗格坐标池（本场合法矩形）
+	battleGridMask     byte                     // 本场 0xD4 格坐标 XOR 掩码（§14）
+	battleGridMaskSet  bool                     // 本场掩码是否已求出
+	battleRandSeed     int32                    // 本场 arandseed（0x30 args[14:18]），算 K 用
+	battleRandSeedSet  bool                     // arandseed 是否已拿到（拿到才能套公式）
+	battleHP           map[uint32]int32          // 本场各单位**当前**气血（键 = eid；文档 55 §28）
+	battleMaxHP        map[uint32]int32          // 本场各单位**最大**气血（扣血不能覆盖它，否则越打越难死）
+	battleMotionSeq    uint32                   // 0xD4 位置广播的轮换序号
+	battleEnemyHits    map[uint32]enemyHitState // 0xD8 受击者句柄 → 敌人 eid/受击次数（每只独立计数）
+	battleHitCursor    int                      // 新句柄按名册顺序轮转分配 eid 的游标
 
 	// 状态恢复（见 vitals.go / regen.go）
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）
@@ -430,6 +438,18 @@ func loadData(dir string) error {
 		setSpawns(tables.Spawns)
 		startSpawnWatcher(dir)
 	}
+
+	// 升级阈值实测覆盖表（逆向分析 66）：命中 (武功,等级) 用官服实测值，其余回落公式。
+	// 文件缺失/写错都只打日志，不影响启动（回落公式就退回加文档 46 的老行为）。
+	if cfg.NeedTableOn {
+		rows, err := loadNeedTable(filepath.Join(dir, needCSVName))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "警告：%s 读不了（%v），阈值全部按公式算\n", needCSVName, err)
+		} else {
+			setNeeds(rows)
+			startNeedWatcher(dir)
+		}
+	}
 	return nil
 }
 
@@ -473,6 +493,7 @@ func main() {
 		cmdShop09:        handleShop09,       // 请求商品列表
 		cmdBuy0A:         handleBuy0A,        // 购买
 		cmdLearn5E:       handleLearn5E,      // 消点（向师傅投入学习点数）
+		cmdNeigong62:     handleNeigong62,    // 修炼内功（官服五帧回包，文档 64）
 		cmdRestReq57:     handleRest57,       // 客栈住店三步握手（03/01/02）
 		cmdEquip61:       handleEquip61,      // 武功灯笼：指定使用/切换武功（文档 51，回 0x6E 确认帧）
 		// C->S 0x31：客户端场景初始化完成（与 S2C 0x31 同号，实测带本机 IP + 服务器名）
@@ -544,6 +565,18 @@ func main() {
 		c["标记"], c["商城"], c["答题"], c["兑换"], c["防挂验证"])
 	log.Printf("              刷怪表 %d 行（本服自建分布，[battle] spawn_table=%v）",
 		c["刷怪表"], cfg.SpawnTableOn)
+	log.Printf("              升级阈值实测表 %d 点（[learn] need_table=%v；未命中回落 (级+1)³×系数×%d%%，文档 66）",
+		needRowCount(), cfg.NeedTableOn, cfg.LearnNeedPct)
+	log.Printf("              权威图 [%s]：怪由刷怪表决定；其余图按客户端 0xDA 场景怪（prefer_scene_eids=%v）",
+		cfg.SpawnAuthorityMaps, cfg.PreferSceneEIDs)
+	log.Printf("              暗雷屏蔽 %v（默认关：官服 20:09 抓包证实服务端不屏蔽走路暗雷；%s=1 仅为旧行为 A/B 对照）",
+		cfg.SuppressAmbush, "suppress_ambush")
+	log.Printf("              开战帧 %s；D1 句柄基数 %d（官服 20:09 样本句柄 0x17，0xDD 14B）",
+		map[bool]string{true: "0xDD 14B（官服）", false: "0xDC 23B（旧私服）"}[cfg.BattleOpenDD], cfg.BattleHandleBase)
+	if strings.TrimSpace(cfg.LoginProbe) != "" {
+		log.Printf("              ⚠ 登录探针 %d 帧：%s（实验开关，定位完请留空）",
+			len(parseLoginProbe(cfg.LoginProbe)), cfg.LoginProbe)
+	}
 	absDB, _ := filepath.Abs(dbPath)
 	log.Printf("  存档 %s：现有 %d 个玩家（位置实时落库，学武/消点立刻落库，另有 60s 兜底）", absDB, players)
 	log.Printf("  客户端请用：登录器(双).exe  →  maina\\loginp.exe -%d  →  端口 %d（端口 = 6732 − 参数）",

@@ -171,3 +171,48 @@ func TestRewardGateOpen(t *testing.T) {
 		t.Error("门槛比为 0 时应放行")
 	}
 }
+
+// 2026-12-03 18:00 官方客户端实测：0xDF 不都是击杀上报。
+//
+// 那一场怪刚贴身攻击，客户端发来 14B 的 type=0x45；旧代码一律结算，
+// 于是名册唯一一只怪被 0xD8 清掉，画面表现为「敌人攻击完把自己杀了」。
+func TestKillReportTypeFilter(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+	cfg = defaultServerConfig()
+	cfg.BattleEnabled = true
+
+	newConn := func() (*Conn, *captureSock) {
+		s := &captureSock{}
+		return &Conn{
+			battleActive: true,
+			battleRoster: []battleUnit{{EID: 0x05F675EF, Tag: battleTagEnemy, MobID: 38127}},
+			sock:         s,
+			log:          &Logger{},
+		}, s
+	}
+
+	// 实测原帧：攻击者 0x05FA8C3C | type=0x45 | eid 0x000D74A5 | 计数 9 | 尾 CF
+	attack := []byte{0x3C, 0x8C, 0xFA, 0x05, 0x45, 0xA5, 0x74, 0x0D, 0x00, 0x09, 0x00, 0x00, 0x00, 0xCF}
+	c, sock := newConn()
+	handleKillReportDF(c, attack)
+	if len(sock.frames) != 0 || c.battleSettled != 0 {
+		t.Fatalf("type=0x45 是过程上报，不应结算：发了 %d 帧、settled=%d", len(sock.frames), c.battleSettled)
+	}
+
+	// 默认白名单为空：0x13 也不结算（它只是「命中 1 只」的密文，不是击杀 type）。
+	kill := []byte{0x3C, 0x8C, 0xFA, 0x05, 0x13, 0xA5, 0x74, 0x0D, 0x00, 0x17, 0x00, 0x00, 0x00, 0xCF}
+	c2, sock2 := newConn()
+	handleKillReportDF(c2, kill)
+	if len(sock2.frames) != 0 || c2.battleSettled != 0 {
+		t.Fatalf("默认不应按 0xDF 结算：发了 %d 帧、settled=%d", len(sock2.frames), c2.battleSettled)
+	}
+
+	// 显式配置才回到旧行为（A/B 对照用）。
+	cfg.KillReportTypes = []byte{0x13}
+	c3, sock3 := newConn()
+	handleKillReportDF(c3, kill)
+	if len(sock3.frames) == 0 || c3.battleSettled == 0 {
+		t.Fatalf("显式配置 0x13 后应结算：发了 %d 帧、settled=%d", len(sock3.frames), c3.battleSettled)
+	}
+}

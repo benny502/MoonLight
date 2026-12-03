@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 
 	"jyserver/internal/jyproto"
@@ -35,6 +36,16 @@ import (
 // skillNeedExp 返回「从 level 升到 level+1」所需熟练度，即 floor((level+1)³ × 系数)。
 //
 // level 传 0 时按 1 算（0→1 与 1→2 同价，避免新学的武功白送一级）。
+//
+// ⚠️ 2026-12-02 21:25 官服三连消点样本（文档 65）把这个公式**证伪了一半**：
+// 8006 基本内功 7→8 级实测只扣了 **415**，而本式给 8³×5 = 2560（差 6.17 倍）。
+//
+// 2026-12-02 21:40 官服第二个样本（文档 66）把形状也否了：3921 蒋家心法实测
+// need(3/4/5)=35/64/107（二阶差分恒 14，二次曲线），与立方曲线比值 0.55/0.51/0.50 —— 递减，
+// 不是常数，调 pct 只能凑一两个等级。两条样本还互相矛盾（415 无法用「曲线×系数」解释）。
+//
+// 结论：**公式保留作回落，实测点走 need_store.go 的覆盖表**（data/升级阈值.csv），
+// 由 skillNeedExpFor() 统一查询。learn_need_pct 仍是全局缩放，只影响没写进表的等级。
 func skillNeedExp(level int, coef float64) int {
 	if level < 1 {
 		level = 1
@@ -42,11 +53,41 @@ func skillNeedExp(level int, coef float64) int {
 	if coef <= 0 {
 		coef = 1
 	}
-	need := math.Pow(float64(level+1), 3) * coef
+	need := math.Pow(float64(level+1), 3) * coef * needScale()
 	if need > math.MaxInt32 {
 		return math.MaxInt32
 	}
 	return int(need)
+}
+
+// skillNeedExpFor 是消点/修炼内功**实际使用**的入口：先查实测覆盖表（data/升级阈值.csv），
+// 命中就用官服实测值；没命中才回落到公式 skillNeedExp()。
+//
+// 为什么不是「把公式改成二次」（逆向分析 66）：
+//   - 3921 蒋家心法（系数 1）实测 need(3/4/5)=35/64/107，三点二阶差分恒 14 ⇒ 二次曲线；
+//   - 8006 基本內功（系数 5）实测 need(7)=415，而「曲线 × 系数」要求 need(7) > 5×107=535，矛盾；
+//   - 所以阈值至少是两支（武学/基本功），甚至可能就是表。用表覆盖，已知点逐字节对齐，
+//     未测点保持原公式，不拿一个未验证的曲线去改所有武学。
+//
+// **默认不开**（cfg.NeedTableOn=false）：武学升级不追求和官服逐点拟合，拿不准就先按我们自己的
+// 立方模型跑；表只是把 4 个实测点留档，想逐点复现官服样本时把 [learn] need_table 改成 on。
+func skillNeedExpFor(skill uint32, level int, coef float64) int {
+	if cfg.NeedTableOn {
+		if v, ok := needOverride(skill, level); ok {
+			return v
+		}
+	}
+	return skillNeedExp(level, coef)
+}
+
+// needScale 是升级阈值的百分比缩放（config: learn_need_pct，默认 100）。
+//
+// 只影响「升一级要多少熟练度」，不影响每点投点的 gain（悟性/2）与扣精。
+func needScale() float64 {
+	if cfg.LearnNeedPct <= 0 {
+		return 1
+	}
+	return float64(cfg.LearnNeedPct) / 100
 }
 
 // skillCoefOf 取该武学的熟练度系数；表里查不到（或为 0）时按 1 处理。
@@ -60,8 +101,9 @@ func skillCoefOf(skill uint32) float64 {
 // wisdom 取玩家悟性。
 //
 // 优先用存档里的「悟性」（事件/道具加过悟性时以它为准）；
-// 没有则读 0x1E 模板的属性区（新布局 0x240 起 7 个 u8：臂力 胆识 悟性 富源 定力 机敏 根骨，
-// 悟性是第 3 个 → 0x242），当前模板值 26；
+// 没有则读 0x1E 模板的属性区。新布局七维在**包尾 −837**（jyproto.OffAttrsFromEnd），
+// 顺序 臂力 胆识 悟性 富源 定力 机敏 根骨，悟性是第 3 个 → 偏移 +2。
+// 1413 字节模板对应 @0x242，值 26；用相对偏移是为了兼容不同长度的 0x1E（文档 71 §2.1）。
 // 模板也读不到时退回 20，保证不会因为缺字段变成「投点不加熟练度」。
 func (c *Conn) wisdom() int {
 	c.mu.Lock()
@@ -72,9 +114,11 @@ func (c *Conn) wisdom() int {
 		}
 	}
 	c.mu.Unlock()
-	if raw := jyproto.CharTemplateNew(); len(raw) > 0x242 {
-		if w := int(raw[0x242]); w > 0 {
-			return w
+	if raw := jyproto.CharTemplateNew(); len(raw) > jyproto.OffAttrsFromEnd {
+		if o := len(raw) - jyproto.OffAttrsFromEnd; o+3 <= len(raw) {
+			if w := int(raw[o+2]); w > 0 {
+				return w
+			}
 		}
 	}
 	return 20
@@ -93,10 +137,16 @@ func learnGain(pts, wisdom int) int {
 // limit 是等级上限（师傅能教到的级数；<=0 表示不限）。到达上限后不再升级，
 // 多余熟练度仍留在 exp 里（私服在满级时会回「超过熟练度最大天书!」，这条提示我们暂时不发）。
 func applyLearnExp(cur, exp, gain, limit int, coef float64) (level, left int) {
+	return applyLearnExpFor(cur, exp, gain, limit, coef, 0)
+}
+
+// applyLearnExpFor 与 applyLearnExp 相同，但带上武功 id —— 升级阈值要按武功查实测覆盖表
+// （data/升级阈值.csv）。skill 传 0 等于「不查表」。
+func applyLearnExpFor(cur, exp, gain, limit int, coef float64, skill uint32) (level, left int) {
 	level = cur
 	left = exp + gain
 	for limit <= 0 || level < limit {
-		need := skillNeedExp(level, coef)
+		need := skillNeedExpFor(skill, level, coef)
 		if need <= 0 || left < need {
 			break
 		}
@@ -104,4 +154,67 @@ func applyLearnExp(cur, exp, gain, limit int, coef float64) (level, left int) {
 		level++
 	}
 	return level, left
+}
+
+// === 消点精力/神消耗 ===
+//
+// 官服从来没有公开过消点扣精公式（文档 63）。现有两条依据：
+//
+//  1. 官服实测（2026-12-02 21:03 clearpoint_snapshot.pcapng，唯一一份带"消点前后精"的样本）：
+//     21:02:32 S→C 0x7B  16 01 34 00 00 00 → 精 52
+//     21:03:10 S→C 0x68  51 0F 02 00 00 00 00 00 38 00 2D 00 → 投 1 点，回执末字段精 45
+//     21:03:14 S→C 0x7B  16 01 2D 00 00 00 → 精 45（这条 0x7B 是随后 0x61 灯笼确认触发的，不是消点发的）
+//     同期 神 0x1A = 0x016F = 367 前后不变，且 0x19(神上限) 也是 367 → **官服消点不扣神**
+//   ⇒ 投 1 点 = 扣 7 精，且 0x5E 只回 0x68 一帧（不额外推 0x7B）。
+//
+//  2. 老玩家社区拟合式（非官方，原版收费服 K≈10）：
+//         本次精耗 = 系数 × 投点 / 悟性 + K
+//     把 K 取 7 就能对上上面的样本（蒋家心法系数 1、悟性≈16 → 1×1/16 = 0 取整后 + 7 = 7）。
+//     ⚠️ 该式的「系数项」在本样本里恒为 0（所有武学系数 ÷ 悟性 都 < 1），
+//     所以「高系数武功更吃精」这一半**没有任何数据支持**，只能等更多样本。
+//
+// 因此默认走 fixed（每点固定 cost_learn_jing），formula 只作为可选项保留。
+
+// learnCostModel 返回规范化后的扣精模型（空 / 未知 → fixed）。
+func learnCostModel() string {
+	if cfg.LearnJingModel == "formula" {
+		return "formula"
+	}
+	return "fixed"
+}
+
+// learnCost 返回本次消点应扣的（精, 神）点数与来源说明。
+//
+// fixed   : 精 = 每点 cost_learn_jing × 投点；神 = 每点 cost_learn_shen × 投点
+// formula : 每点 = floor(武学系数 / 悟性) + learn_jing_k，再乘投点（逐点计，见上面的说明）
+//
+// pts<=0 或悟性异常时按 1 点、悟性 1 兜底，保证不会算出负数或除零。
+func learnCost(pts, wisdom int, coef float64) (jing, shen int, src string) {
+	if pts < 1 {
+		pts = 1
+	}
+	switch learnCostModel() {
+	case "formula":
+		if wisdom < 1 {
+			wisdom = 1
+		}
+		if coef < 0 {
+			coef = 0
+		}
+		per := int(coef/float64(wisdom)) + cfg.LearnJingK
+		if per < 0 {
+			per = 0
+		}
+		return per * pts, 0, "formula"
+	default:
+		return cfg.CostLearnJing * pts, cfg.CostLearnShen * pts, "fixed"
+	}
+}
+
+// learnJingText 是启动摘要里「消%d神%d（…）」括号中的可读说明。
+func learnJingText() string {
+	if learnCostModel() == "formula" {
+		return fmt.Sprintf("formula ⌊系数/悟性⌋+%d", cfg.LearnJingK)
+	}
+	return "fixed"
 }

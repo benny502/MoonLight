@@ -24,6 +24,8 @@ package main
 import (
 	"encoding/binary"
 	"math/rand"
+	"sync/atomic"
+	"time"
 
 	"jyserver/internal/jydata"
 )
@@ -40,11 +42,16 @@ const (
 
 // 下行命令字（S→C）。0x82 复用 handlers.go 的 cmdAck82，0x7B 复用 attrsend.go 的 cmdAttr7B。
 const (
-	cmdBattleStartAckD1 = 0xD1 // 24B：<u16 1><u32 目标eid><18B 参数块>
+	cmdBattleStartAckD1 = 0xD1 // 24B：<u16 战斗句柄><u32 目标eid><18B 参数块>
 	cmdBattleRosterD5   = 0xD5 // 2+6N：<u16 N> + N×(<u32 eid><u16 tag>)
-	cmdBattleOpenDC     = 0xDC // 23B：开战状态，第 4 个 u32 = 当前气血
+	cmdBattleOpenDC     = 0xDC // 23B：旧私服开战帧，第 4 个 u32 = 当前气血
+	cmdBattleOpenDD     = 0xDD // 14B：官服开战帧（20:09 抓包）：01 01 | <u32 eid> | <u32 当前气血> | 00×4
 	cmdBattleResult81   = 0x81 // 1B：01 正常结束 / 02 中途认输
 	cmdBattleLeaveE6    = 0xE6 // 4B：<u32 玩家 eid>
+	// 0xEF 5B：<u32 eid><1B 值>。官服 22 条真帧里值只有 10(我方)/16(敌方)，
+	// 全程不随气血变化 ⇒ 不是气血，暂不实现（文档 70 §3.3）。
+	// 气血广播是 0xD8 的 9B ack：01 | eid | hp（＝ buildCombatAck）。
+	cmdBattleHpEF = 0xEF
 )
 
 // 0x82 状态码与 0xD5 阵营 tag（三场实测恒定）。
@@ -64,14 +71,24 @@ type battleUnit struct {
 
 // ---------- 帧构造（纯函数，便于单测逐字节对照抓包） ----------
 
-// buildBattleStartAckD1 构造 24B 开战确认：01 00 + <u32 目标eid> + <18B 参数块>。
+// battleHandleSeq 全局战斗句柄计数器；官服按场次递增（20:09 样本头 2B = 0x0017）。
+// 客户端把 D1 头 2B 原样回传到随后的 0xD9/0xD2，但不做校验，仅用于逐字节还原。
+var battleHandleSeq atomic.Uint32
+
+// nextBattleHandle 取下一个战斗句柄。基数来自配置（默认 1），之后逐场 +1。
+func nextBattleHandle() uint16 {
+	return cfg.BattleHandleBase + uint16(battleHandleSeq.Add(1)-1)
+}
+
+// buildBattleStartAckD1 构造 24B 开战确认：<u16 战斗句柄> + <u32 目标eid> + <18B 参数块>。
 //
-// 参数块 = C→S 0x30[4:22] 原样回显。真服会把块内偏移 10 的 2 字节改成服务端时钟
+// 句柄：官服 20:09 抓包为 0x0017（旧私服样本为 0x0001），按场次递增，见 nextBattleHandle。
+// 参数块 = C→S 0x30[4:22] 原样回显。私服会把块内偏移 10 的 2 字节改成服务端时钟
 // （样本① 18 A8→3D A8、② AD 0E→0F 0F、③ 2A D1→61 D1），语义未定；
 // 文档 55 §3.2 建议按不透明 blob 原样回显，首版照此实现。
-func buildBattleStartAckD1(targetEID uint32, params []byte) []byte {
+func buildBattleStartAckD1(handle uint16, targetEID uint32, params []byte) []byte {
 	p := make([]byte, 6, 24)
-	p[0], p[1] = 0x01, 0x00
+	binary.LittleEndian.PutUint16(p[0:2], handle)
 	binary.LittleEndian.PutUint32(p[2:6], targetEID)
 	blk := make([]byte, 18)
 	copy(blk, params)
@@ -98,6 +115,25 @@ func buildBattleOpenDC(eid, hp uint32) []byte {
 	binary.LittleEndian.PutUint32(p[2:6], eid)
 	binary.LittleEndian.PutUint32(p[6:10], 1)
 	binary.LittleEndian.PutUint32(p[10:14], hp)
+	return p
+}
+
+// buildBattleOpenDD 构造官服 14B 开战帧（2026-12-02 20:09 darkthunder_snapshot.pcapng）。
+//
+// 真值：`01 01 | 76 8D 01 00 | D2 00 00 00 | 00 00 00 00`
+//
+//	[0:2] = 01 01（固定）
+//	[2:6] = <u32 玩家 eid>（样本 0x00018D76 = 101750）
+//	[6:10] = <u32 当前气血>（样本 210）
+//	[10:14] = 00×4
+//
+// 与旧私服 0xDC(23B) 完全不同：命令字、长度、字段布局都不同。客户端版本与官服一致，
+// 故默认走这条（cfg.BattleOpenDD）；0xDC 仅在显式关闭时保留作旧版对照。
+func buildBattleOpenDD(eid, hp uint32) []byte {
+	p := make([]byte, 14)
+	p[0], p[1] = 0x01, 0x01
+	binary.LittleEndian.PutUint32(p[2:6], eid)
+	binary.LittleEndian.PutUint32(p[6:10], hp)
 	return p
 }
 
@@ -295,6 +331,17 @@ func (c *Conn) takeBattleBatch(kills int) []uint32 {
 	return out
 }
 
+// battleRosterCount 返回本场名册人数（**含已结算的**）。
+//
+// takeBattleBatch 在「没有名册」和「名册已结算完」两种情况下都返回 nil，
+// 但二者的处理必须不同：没名册才允许回落到 0xDF 载荷里的 eid（旧 0xDA 分支），
+// 名册结算完则必须忽略后续 0xDF（官服会一只怪连发十几条过程上报，见文档 67 §4.2）。
+func (c *Conn) battleRosterCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.battleRoster)
+}
+
 // battleMobID 给收益门槛用：优先本场怪种，没有名册时回落到 default_mob。
 func (c *Conn) battleMobID() uint32 {
 	c.mu.Lock()
@@ -317,15 +364,49 @@ func handleBattleStart30(c *Conn, args []byte) {
 		return
 	}
 	target := binary.LittleEndian.Uint32(args[0:4])
-	v := c.vSnapshot()
 
-	if err := c.send(cmdBattleStartAckD1, buildBattleStartAckD1(target, args[4:22])); err != nil {
+	// 2026-12-02 20:09 官服抓包定案：服务端不屏蔽走路暗雷，0x6F + 0x30(tgt=0)
+	// 与点怪走同一条进战斗链路。屏蔽逻辑降级为显式 opt-in（cfg.SuppressAmbush=true）
+	// 仅作旧行为 A/B 对照；默认关闭时这里不拦，完整复刻官服。
+	c.mu.Lock()
+	ambush := cfg.SuppressAmbush && c.ambushSuppressed && time.Since(c.ambushSuppressedAt) < 2*time.Second
+	c.ambushSuppressed = false
+	c.mu.Unlock()
+	if ambush && target == 0 {
+		c.log.Printf("[#%d] 0x30 是已屏蔽暗雷事件的跟随包（tgt=0，SuppressAmbush=1）：不进战斗", c.id)
+		return
+	}
+
+	v := c.vSnapshot()
+	handle := nextBattleHandle()
+	c.mu.Lock()
+	c.battleHandle = handle
+	// 文档 55 §20：本场 0xD4 的 XOR 掩码 K = (userid + arandseed + 6) % 50，
+	// arandseed 取自 0x30 args[14:18]（官服 11 场 10/10 命中，见 §20.2）。
+	// battleSeedFrom30 会挡掉 100B+ 的非战斗 0x30，避免污染整场 K。
+	if s, ok := battleSeedFrom30(args); ok {
+		c.battleRandSeed = s
+		c.battleRandSeedSet = true
+	} else {
+		c.battleRandSeedSet = false
+	}
+	c.mu.Unlock()
+	if len(args) < 18 || len(args) > 32 {
+		c.log.Printf("[#%d] 0x30 长度 %d 非真战斗形态（27B），不取 arandseed；本场 0xD4 走矩形兜底",
+			c.id, len(args))
+	}
+
+	if err := c.send(cmdBattleStartAckD1, buildBattleStartAckD1(handle, target, args[4:22])); err != nil {
 		c.log.Printf("[#%d] 回 0xD1 失败: %v", c.id, err)
 	}
 	if err := c.send(cmdAck82, buildStatus82(c.account, battleStatusFighting)); err != nil {
 		c.log.Printf("[#%d] 回 0x82(战斗中) 失败: %v", c.id, err)
 	}
-	if err := c.send(cmdBattleOpenDC, buildBattleOpenDC(c.account, uint32(v.Qi))); err != nil {
+	if cfg.BattleOpenDD {
+		if err := c.send(cmdBattleOpenDD, buildBattleOpenDD(c.account, uint32(v.Qi))); err != nil {
+			c.log.Printf("[#%d] 回 0xDD 失败: %v", c.id, err)
+		}
+	} else if err := c.send(cmdBattleOpenDC, buildBattleOpenDC(c.account, uint32(v.Qi))); err != nil {
 		c.log.Printf("[#%d] 回 0xDC 失败: %v", c.id, err)
 	}
 
@@ -346,8 +427,11 @@ func handleBattleStart30(c *Conn, args []byte) {
 	c.battlePoint = pt
 	c.battleSurrendered = false
 	c.battleSettled = 0
+	c.battleEnemyD5Pend = false
 	c.battleRoster = nil
 	c.battleMob = nil
+	c.battleHP = nil // §28：本场气血随名册一起作废
+	c.battleMaxHP = nil
 	c.battleGridPool = nil
 	c.battleGridMask = 0
 	c.battleGridMaskSet = false
@@ -380,9 +464,6 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 		c.log.Printf("[#%d] 回 0xD5 我方名单失败: %v", c.id, err)
 	}
 	units := c.spawnBattleUnits()
-	if err := c.send(cmdBattleRosterD5, buildBattleRoster(units)); err != nil {
-		c.log.Printf("[#%d] 回 0xD5 敌方名单失败: %v", c.id, err)
-	}
 
 	c.mu.Lock()
 	c.battleRoster = units
@@ -390,12 +471,37 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 	for _, u := range units {
 		c.battleMob[u.EID] = u.MobID
 	}
+	mapID := c.battleMap
 	c.mu.Unlock()
 
 	eids := make([]uint32, 0, len(units))
 	for _, u := range units {
 		eids = append(eids, u.EID)
 	}
+
+	// 非权威图（5000 京城这类客户端自带场景怪的地图）：敌方名单**必须等 0xDA 定稿**。
+	//
+	// 官服 20:09 暗雷样本的顺序是 E3 → C→S D9/D2/DA/DB → S→C D5(我方) + D5(敌方)，
+	// 敌方 D5 全程只发一次，内容就是 0xDA 上报的场景怪 eid。
+	// Go 服原本在 E3 就先发刷怪表名单（如 2 只黄狗），0xDA 到达后再补一条 D5 覆盖；
+	// 客户端若把 D5 当增量，名册里会多出两只**永远没有位置帧**的黄狗，
+	// 画面表现为「多出来的怪卡在地图外/边角」。所以这里只发我方，敌方延后。
+	if cfg.PreferSceneEIDs && cfg.BattleEnabled && !isSpawnAuthorityMap(mapID) {
+		c.mu.Lock()
+		c.battleEnemyD5Pend = true
+		c.mu.Unlock()
+		c.log.Printf("[#%d] 参战名单：我方 1 / 敌方延后（非权威图 map=%d，等 0xDA 定稿后只发一次；预置刷怪表 %d 只 eid=%s）",
+			c.id, mapID, len(units), formatEIDs(eids))
+		return
+	}
+
+	if err := c.send(cmdBattleRosterD5, buildBattleRoster(units)); err != nil {
+		c.log.Printf("[#%d] 回 0xD5 敌方名单失败: %v", c.id, err)
+	}
+	c.mu.Lock()
+	c.battleEnemyD5Pend = false
+	c.mu.Unlock()
+
 	c.log.Printf("[#%d] 参战名单：我方 1 / 敌方 %d（mob=%d，eid=%s）",
 		c.id, len(units), units[0].MobID, formatEIDs(eids))
 }
@@ -421,28 +527,48 @@ func handleBattleActD4(c *Conn, args []byte) {
 
 	c.mu.Lock()
 	pool := append([][2]byte(nil), c.battleGridPool...)
+	c.mu.Unlock()
 	rect := battleGridRectFromPool(pool)
+
+	// 官服定案：ack = 请求值 XOR K，K = (userid + arandseed + 6) % 50。
+	// 文档 55 §20：官服真战斗 10/10 逐字节命中，与本机官方客户端算出的 K 完全一致；
+	// 三条独立实现（官服抓包、单机版反汇编、Go 服）互相印证，故为唯一模型。
+	// 仅在拿不到 arandseed（老包/截断/非战斗 0x30）时才退回「按 0xD9 矩形反推」。
+	var mask byte
+	var x, y byte
+	source := "公式"
+	c.mu.Lock()
 	mask, maskSet := c.battleGridMask, c.battleGridMaskSet
-	source := "auto"
-	if cfg.BattleGridMask >= 0 {
+	switch {
+	case cfg.BattleGridMask >= 0:
 		mask, maskSet, source = byte(cfg.BattleGridMask), true, "config"
-	} else if !maskSet {
+	case cfg.BattleGridMask == -1 && c.battleRandSeedSet:
+		// 公式模式（默认）：K = (userid + arandseed + 6) % 50。
+		mask = battleGridMask(int32(c.account), c.battleRandSeed)
+		maskSet, source = true, "公式"
+		c.battleGridMask, c.battleGridMaskSet = mask, true
+	case !maskSet:
+		// 兜底：没有 arandseed（老包/被截断）时，按合法矩形猜 —— 正常流程不会走到。
 		mask = battleGridAutoMask(args[4], args[5], rect)
+		source = "兜底(缺seed)"
 		c.battleGridMask, c.battleGridMaskSet = mask, true
 	}
 	c.mu.Unlock()
-
-	x, y, clamped := battleGridDecode(args[4], args[5], mask, rect)
-	if clamped {
-		c.log.Printf("[#%d] 0xD4 解扰格越出本场合法矩形 x%d..%d/y%d..%d，已收敛",
-			c.id, rect.loX, rect.hiX, rect.loY, rect.hiY)
+	x, y = battleGridDecodeOpen(args[4], args[5], mask)
+	// 默认不收敛：0xD9 只是初始站位包围盒，官服真值 ack 会越出它（x 到 19，矩形下限 21）。
+	// 强行夹进去会把正确坐标改错，怪就贴到地图边上。只有显式开 battle_grid_rect_clamp 才钳。
+	if cfg.BattleGridRectClamp {
+		if cx, cy := rect.clamp(x, true), rect.clamp(y, false); cx != x || cy != y {
+			c.log.Printf("[#%d] 0xD4 ack 格越出 0xD9 矩形 x%d..%d/y%d..%d，按配置钳位 (%d,%d)→(%d,%d)",
+				c.id, rect.loX, rect.hiX, rect.loY, rect.hiY, x, y, cx, cy)
+			x, y = cx, cy
+		}
 	}
 	if err := c.send(cmdBattleActD4, buildBattleActAck(eid, x, y)); err != nil {
 		c.log.Printf("[#%d] 回 0xD4 ack 失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) XOR 掩码 %d(%s) → ack 格(%d,%d) 合法区=x%d..%d/y%d..%d",
-		c.id, eid, args[4], args[5], mask, source, x, y,
-		rect.loX, rect.hiX, rect.loY, rect.hiY)
+	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) XOR 掩码 %d(%s) → ack 格(%d,%d)",
+		c.id, eid, args[4], args[5], mask, source, x, y)
 	c.broadcastBattleMotion(x, y, eid)
 }
 
@@ -480,8 +606,11 @@ func handleBattleLeaveE5(c *Conn, args []byte) {
 	c.mu.Lock()
 	surrendered := c.battleSurrendered
 	c.battleActive = false
+	c.battleEnemyD5Pend = false
 	c.battleRoster = nil
 	c.battleMob = nil
+	c.battleHP = nil // §28：本场气血随名册一起作废
+	c.battleMaxHP = nil
 	c.battleGridPool = nil
 	c.battleGridMask = 0
 	c.battleGridMaskSet = false

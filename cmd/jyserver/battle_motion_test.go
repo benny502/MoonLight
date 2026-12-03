@@ -17,6 +17,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 )
 
@@ -205,10 +206,122 @@ func TestMultiMonsterBroadcastDisabledByDefault(t *testing.T) {
 		t.Error("battle_motion_enabled 默认应为 0（真服单/双怪场严格 1:1）")
 	}
 	if defaultServerConfig().BattleGridMask != -1 {
-		t.Error("battle_grid_mask 默认应为 -1（auto）")
+		t.Error("battle_grid_mask 默认应为 -1（公式：K=(userid+arandseed+6)%50）")
 	}
 	x, y, _ := battleGridDecode(0x26, 0x23, 44, battleGridDefaultRect)
 	if x != 10 || y != 15 {
 		t.Errorf("关闭额外广播不应改变格坐标解扰：得到 (%d,%d)", x, y)
+	}
+}
+
+// 官服 2026-12-02 20:51 不良少年明雷场（badboy_snapshot.pcapng）10 条 0xD4 真值：
+// 两轴零例外 ack = 请求 XOR 46。
+//
+//	(54,54)→(24,24) (55,50)→(25,28) (52,53)→(26,27) (57,54)→(23,24) (55,57)→(25,23)
+//	(61,57)→(19,23) (61,61)→(19,19) (56,61)→(22,19) (55,59)→(25,21) (55,58)→(25,20)
+//
+// 0xD9 池给出的矩形是 x21..27/y17..31，中心正好 (24,24)，所以 auto 掩码用首条请求
+// 就能反推出 K=46 —— 官服链路不需要手配 battle_grid_mask。
+func TestBattleGridOfficialBadboyXorAuto(t *testing.T) {
+	pool := [][2]byte{
+		{0x15, 0x11}, {0x16, 0x11}, {0x17, 0x11}, {0x18, 0x11},
+		{0x19, 0x11}, {0x1A, 0x11}, {0x1B, 0x11},
+		{0x15, 0x1F}, {0x16, 0x1F}, {0x17, 0x1F}, {0x18, 0x1F},
+		{0x19, 0x1F}, {0x1A, 0x1F}, {0x1B, 0x1F},
+	}
+	rect := battleGridRectFromPool(pool)
+	if rect.loX != 0x15 || rect.hiX != 0x1B || rect.loY != 0x11 || rect.hiY != 0x1F {
+		t.Fatalf("矩形应为 x21..27/y17..31，实际 x%d..%d/y%d..%d", rect.loX, rect.hiX, rect.loY, rect.hiY)
+	}
+
+	pairs := [][4]byte{
+		{0x36, 0x36, 0x18, 0x18}, {0x37, 0x32, 0x19, 0x1C}, {0x34, 0x35, 0x1A, 0x1B},
+		{0x39, 0x36, 0x17, 0x18}, {0x37, 0x39, 0x19, 0x17}, {0x3D, 0x39, 0x13, 0x17},
+		{0x3D, 0x3D, 0x13, 0x13}, {0x38, 0x3D, 0x16, 0x13}, {0x37, 0x3B, 0x19, 0x15},
+		{0x37, 0x3A, 0x19, 0x14},
+	}
+
+	k := battleGridAutoMask(pairs[0][0], pairs[0][1], rect)
+	if k != 46 {
+		t.Fatalf("auto 掩码应为 46（官服真值），实际 %d —— 若矩形或算法变了需重新核对", k)
+	}
+	for _, p := range pairs {
+		x, y := battleGridDecodeOpen(p[0], p[1], k)
+		if x != p[2] || y != p[3] {
+			t.Errorf("请求(%d,%d) XOR %d = (%d,%d)，官服真值 (%d,%d)", p[0], p[1], k, x, y, p[2], p[3])
+		}
+	}
+}
+
+// 默认不按 0xD9 矩形收敛：官服真值 ack x=19 低于矩形下限 21，夹进去就错一格。
+func TestBattleGridOpenDecodeKeepsOutOfRect(t *testing.T) {
+	rect := battleGridRect{loX: 0x15, hiX: 0x1B, loY: 0x11, hiY: 0x1F}
+	const k = 46
+
+	// (61,57) → (19,23)：x=19 < 21，打开收敛才能拿到真值。
+	if x, y := battleGridDecodeOpen(0x3D, 0x39, k); x != 19 || y != 23 {
+		t.Errorf("open 解码应为 (19,23)，实际 (%d,%d)", x, y)
+	}
+	// 老函数会把它夹到 21 —— 这就是「怪贴地图边」的来源，默认不该走这条。
+	if x, y, clamped := battleGridDecode(0x3D, 0x39, k, rect); !clamped || x != 21 || y != 23 {
+		t.Errorf("clamp 版应钳到 (21,23) 且标 clamped，实际 (%d,%d) clamped=%v", x, y, clamped)
+	}
+}
+
+// 文档 55 §20：K = (userid + 0x30 arandseed + 6) % 50 的官服回归。
+//
+// 数据源 kmulti_snapshot.log（2026-12-03 12:24–12:27，官服 49.234.105.15:6732，
+// userid 101750）。只取「真战斗 0x30」（args 27B 且首 dword=0）的 10 场，
+// 每场的 K 是用 C→S 0xD4 与 S→C 0xD4 逐字节反推、双轴一致的实测值。
+func TestBattleGridMaskFormulaOfficial(t *testing.T) {
+	const uid = int32(101750)
+	cases := []struct {
+		seed int32
+		k    byte
+	}{
+		{0x06589E1F, 0x31}, {0x05058CDD, 0x1B}, {0x042EC6DC, 0x22},
+		{0x00DBFB21, 0x1D}, {0x01803307, 0x2B}, {0x02CE8016, 0x2C},
+		{0x0536945F, 0x0D}, {0x04CCDB8A, 0x10}, {0x03CF0802, 0x06},
+		{0x059EA156, 0x1A},
+	}
+	for i, c := range cases {
+		if got := battleGridMask(uid, c.seed); got != c.k {
+			t.Errorf("#%d seed=0x%08X 公式 K=0x%02X，官服实测 0x%02X", i+1, uint32(c.seed), got, c.k)
+		}
+	}
+}
+
+// 反证：私服不适用这条公式 —— 它分发的是**自己改造过的客户端**，协议编码与官方不同，
+// 所以私服抓包既不能当公式真值，也不该为它加任何分支（2026-12-03 用户确认）。
+//
+// 2026-12-03 17:36 私服六怪场：0x30 arandseed=0x02AEFA22，12 组 0xD4 实测 K=0x20，
+// 而公式给 0x2F。历史私服 6 场（lantern_20261129.jsonl）同样场场对不上
+// （实测 0x2C/0x12/0x30/0x1B，公式 17/12/23/12）。⇒ 私服 K 由它自己的 RNG 出，
+// 公式只对官服/官方客户端成立 —— 那正是我们要复刻的目标。
+func TestBattleGridMaskFormulaNotForPrivateServer(t *testing.T) {
+	const uid = int32(332211)
+	const seed = int32(0x02AEFA22)
+	if got := battleGridMask(uid, seed); got != 0x2F {
+		t.Fatalf("公式应给 0x2F，实际 0x%02X", got)
+	}
+	if battleGridMask(uid, seed) == 0x20 {
+		t.Errorf("公式竟等于私服实测 0x20，说明样本串了")
+	}
+}
+
+// 0x30 取种子的形态守卫：真战斗 27B 取 args[14:18]；100B+ 的非战斗 0x30 必须拒绝。
+//
+// 官服 12:24–12:27 抓包里混着 3 条 100B+ 的 0x30（含 CHINAJOY 名串），
+// 其 args[14:18] 不是 arandseed。若照取，整场 K 全错、敌人位置整体偏。
+func TestBattleSeedFrom30Shape(t *testing.T) {
+	real := make([]byte, 27)
+	binary.LittleEndian.PutUint32(real[14:18], 0x02AEFA22)
+	if s, ok := battleSeedFrom30(real); !ok || s != int32(0x02AEFA22) {
+		t.Errorf("27B 真战斗应取到 0x02AEFA22，实际 %d ok=%v", s, ok)
+	}
+	for _, n := range []int{0, 17, 33, 104} {
+		if s, ok := battleSeedFrom30(make([]byte, n)); ok {
+			t.Errorf("%dB 不应取种子，实际取到 %d", n, s)
+		}
 	}
 }

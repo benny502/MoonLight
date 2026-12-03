@@ -1,0 +1,229 @@
+package main
+
+import (
+	"encoding/binary"
+	"math/rand"
+
+	"jyserver/internal/jydata"
+)
+
+// 伤害 / 扣血 / 死亡判定 —— 文档 55 §28 的反汇编结论 + 文档 70 §3 的官服真帧。
+//
+// 【为什么需要这一层】
+// §23 把 0xDF 从「击杀上报」纠正为「攻击结算请求」后，Go 服就没有任何触发
+// 死亡的路径了：怪永远打不死。§28 读通了单机版 0x457FD0 → 0x456FB0 的整条链：
+//
+//	0xDF  →  解密目标  →  ProcessAttack
+//	      →  damage = CalculateDamage(...)  →  目标 HP(+0x144) -= damage
+//	      →  HP ≤ 0 置 0  →  广播 0xD8(01|eid|hp)  →  清怪 + 结算
+//
+// 官方样本（kill_window_full.log 22:00:10–22:01:50，83 条 C→S 14B 攻击帧 / 62 条 S→C 0xD8）
+// 证明这条链的服务端侧确实是「算伤害 + 维护气血 + 广播 0xD8」。
+//
+// 【⚠️ 2026-12-03 19:20 第三次修正：§30 的「累计伤害」是误读】
+//
+// §30 曾把 `args[9:13]` 单调递增（158→175→…→579）当作「客户端算好的累计伤害」，
+// 由此推出「服务端不必复现公式」。把整场 83 帧连起来看就露馅了：
+//
+//	· 0xD8 与 0xDF 的 args[9:13] 落在**同一条序列**上（144→…→592，82/82 单调）；
+//	· 它与时间强线性：斜率 4.79 tick/s，R²=0.9943；
+//	· 我方打怪、怪打我，用的是**同一个计数器** —— 累计伤害不可能跨阵营共用。
+//
+// 所以 args[9:13] 是**客户端本地时钟**（约 4.5 tick/s），随攻击一起上报，供服务端做时序校验，
+// 不是伤害值。客户端只报「我在什么时刻、对谁、放了哪一手」（type），**不报伤害**。
+//
+// 这与另外两个独立来源一致：
+//   · 单机版反汇编：0x4561B0 CalculateDamage 在**服务端**算；
+//   · MOB 表自带 攻/防/回避/命中/聚气速度 —— 原版服务端就是拿它算的。
+//
+// 故本节按「服务端算伤害 + 判命中」实现，参数见 serverConfig 的 DamageModel 一段。
+
+const (
+	// 0xDF 的两个解密常量（单机版 0x457FD0 / 0x45806A 反汇编）。
+	//
+	//	攻击者/被击中者 eid：cipher ^ ((userid + arandseed + 0xA0DEF) % 1000000)
+	//	命中数量：          cipher ^ ((userid + arandseed + 0x30)    % 50)
+	dfEIDKeyAdd uint32 = 0xA0DEF
+	dfEIDKeyMod uint32 = 1000000
+	dfHitKeyAdd uint32 = 0x30
+	dfHitKeyMod uint32 = 50
+
+	// 命中数上限：真服群攻最多同时打 6~8 只，超过即认为解密失败。
+	dfMaxHits = 16
+)
+
+// battleDecodeEID 解出 0xDF 载荷里的一个 eid。
+//
+// 原版是 `lea eax,[eax+edx+0xA0DEF] / xor edx,edx / div 0xF4240`（**无符号除**），
+// 故这里按 uint32 相加取模，溢出回绕与原版一致。
+func battleDecodeEID(cipher uint32, userID, aRandSeed int32) uint32 {
+	sum := uint32(userID) + uint32(aRandSeed) + dfEIDKeyAdd
+	return cipher ^ (sum % dfEIDKeyMod)
+}
+
+// battleDecodeHits 解出「命中数量」。原版 `lea eax,[eax+ecx+0x30] / div 0x32`。
+func battleDecodeHits(cipher byte, userID, aRandSeed int32) int {
+	sum := uint32(userID) + uint32(aRandSeed) + dfHitKeyAdd
+	return int(cipher ^ byte(sum%dfHitKeyMod))
+}
+
+// attackDF 是 0xDF 解析后的结果。
+type attackDF struct {
+	Target uint32 // 被攻击目标 eid（由 args[0:4] 解密得到）
+	Type   byte   // 明文的攻击类型（实测 0x45）
+	Tail   uint32 // 尾部计数（明文，单调递增）
+}
+
+// parseAttackDF 解析 C→S 0xDF。
+//
+// 【实测定案，2026-12-03 18:50】官方客户端 14B 真帧
+// `3C 8C FA 05 | 45 | A5 74 0D 00 | 09 00 00 00 | CF`（userid 101750 / seed 0x00B8796E）：
+//
+//	args[0:4]  目标 eid 的**密文** → ^0x000CF9D3 = 0x05F675EF（正是名册里那只黄狗）
+//	args[4]    **明文** type = 0x45
+//	args[5:9]  特效 eid（明文 0x000D74A5）
+//	args[9:13] 计数（明文 9，单调递增）
+//	args[13]   校验字节 0xCF
+//
+// ⚠️ 原先按单机版反汇编推测「args[0:4] 是攻击者、args[4] 是命中数密文」是错的：
+// 用真帧一算，前者解出的是目标怪、后者解出 77（不可能）。**实测优先于反汇编推断。**
+func parseAttackDF(args []byte, userID, aRandSeed int32) (attackDF, bool) {
+	var a attackDF
+	if len(args) < 10 {
+		return a, false
+	}
+	a.Target = battleDecodeEID(binary.LittleEndian.Uint32(args[0:4]), userID, aRandSeed)
+	a.Type = args[4]
+	a.Tail = binary.LittleEndian.Uint32(args[len(args)-5:])
+	return a, true
+}
+
+// mobMaxHP 取怪物最大气血；MOB 表缺失或填 0 时给一个能跑通的兜底值。
+func mobMaxHP(t *jydata.Tables, mobID uint32) int32 {
+	const fallback = 100
+	if t == nil {
+		return fallback
+	}
+	m := t.Mobs[mobID]
+	if m == nil || m.HP == 0 {
+		return fallback
+	}
+	return int32(m.HP)
+}
+
+// damageModelDiff 是默认伤害模型：差值型 + 下限 1（文档 72 §3）。
+const damageModelDiff = "diff"
+
+// battleDamageDiff 差值型伤害：`max(攻 − 防, 1)`，再叠 0 ~ +jitter% 的**正向**浮动。
+//
+// 【为什么是差值型而不是比率型】官服 kill_window_full.log 里我方每击只掉 **1 点**，
+// 而 MOB 表「不良少年」攻=2 —— 比率型（攻/防×基准）在防御远大于攻击时会掉到 0，
+// 差值型则会稳定钳在下限 1，与观测一致。
+//
+// 【为什么浮动只加不减】实测两组数据必须同时成立：
+//
+//	玩家打怪（攻14 防2）：基准 12，实际取值 12/14/15/10 —— 有高于 12 的，没有低于 12 的主流值；
+//	怪打玩家（攻 2 防1）：基准 1，32 次**全部恰好 1**，一次都没到 2。
+//
+// 若做 ±10% 双向浮动，第一组会算出 10..13（永远到不了 15），第二组会算出 1..2（不可能恒 1）。
+// 改成「基准 + [0, 基准×25%] 的正向浮动」后两组同时命中：
+// 12 + 0..3 = 12..15；1 + 0..0 = 1。
+// （10 和 2/3/4 那几个离群值是格挡减伤档，属另一条判定，不在本函数里。）
+func battleDamageDiff(atk, def int32, jitterPct int) int32 {
+	base := atk - def
+	if base < 1 {
+		base = 1 // 下限 1：命中就至少扣 1，否则「打不死」
+	}
+	if jitterPct > 0 {
+		if jitterPct > 100 {
+			jitterPct = 100
+		}
+		span := int(base) * jitterPct / 100 // 正向上限，基准 1 时为 0 ⇒ 恒定 1
+		base += int32(rand.Intn(span + 1))
+	}
+	return base
+}
+
+// battleHitRoll 命中判定。ratePct 为命中率百分比；<=0 或 >=100 视为必中。
+//
+// 实测：一场战斗 45 次「我→敌」攻击上报，只有 28 次紧跟敌方掉血 ⇒ 62.2%，
+// 与玩家资料里「闪避是伤害之前的独立 roll，命中即免伤」吻合。
+func battleHitRoll(ratePct int) bool {
+	if ratePct <= 0 || ratePct >= 100 {
+		return true
+	}
+	return rand.Intn(100) < ratePct
+}
+
+// mobAttack / mobDefense 取 MOB 表的攻防；缺表时给实测兜底（不良少年 2/2）。
+func mobAttack(t *jydata.Tables, mobID uint32) int32 {
+	if t != nil {
+		if m := t.Mobs[mobID]; m != nil && m.Attack > 0 {
+			return int32(m.Attack)
+		}
+	}
+	return 2
+}
+
+func mobDefense(t *jydata.Tables, mobID uint32) int32 {
+	if t != nil {
+		if m := t.Mobs[mobID]; m != nil {
+			return int32(m.Defense)
+		}
+	}
+	return 2
+}
+
+// battleDamage 计算一次攻击的伤害。
+//
+// divide 模型（旧，A/B 对照用）：以目标最大气血为基准，按 enemy_hits_to_kill 均分。
+//
+// 取整方式很关键：必须**向上取整**且**只做正向浮动**，否则会出现「打不死」。
+// 反例（曾经的 bug）：base = maxHP/2 向下取整 + ±15% 浮动时，
+// maxHP=100 的第一下扣 43、第二下扣 43，剩 14 —— 永远差一点。
+//
+// 现在 ceil(100/2)=50，两下正好归零；正向浮动只会更快，不会更慢。
+// 默认已改用 battleDamageDiff（差值型，实测锚定）；此函数保留供 A/B。
+func battleDamage(maxHP int32, hitsToKill int) int32 {
+	if maxHP <= 0 {
+		maxHP = 100
+	}
+	if hitsToKill < 1 {
+		hitsToKill = 1
+	}
+	h := int32(hitsToKill)
+	base := (maxHP + h - 1) / h // ceil，保证 h 次累计 ≥ maxHP
+	if base < 1 {
+		base = 1
+	}
+	// 0~10% 正向浮动：让每下数字不完全一样，同时不会拖慢击杀节奏。
+	if r := int32(rand.Intn(11)); r > 0 {
+		base += base * r / 100
+	}
+	return base
+}
+
+// buildBattleHpAck 构造血条广播载荷 —— **官服是 0xD8，不是 0xEF**。
+//
+// 【2026-12-03 18:45 官服真帧定案（kill_window_full.log，22:00:10–22:01:50）】
+// 整场 62 条 `S→C 0xD8`，布局恒为 9 字节：
+//
+//	01 | eid(u32) | hp(u32)
+//
+//	22:01:47.021 `01 EF 75 F6 05 10 00 00 00` → 敌方 0x05F675EF 剩 16 血
+//	22:01:50.800 `01 EF 75 F6 05 00 00 00 00` → 归零
+//	22:01:47.146 `01 76 8D 01 00 A2 01 00 00` → 我方 0x00018D76 剩 418 血
+//
+// 敌方 288→278→…→2→0，我方 449→417，逐击递减，**这就是官方血条的唯一来源**。
+//
+// ⚠️ §28 曾按单机版 `0x4573C8`（AppendDword eid + AppendDword hp）推断「0xEF 是
+// 血量广播」，并实现成 8 字节。官服实测推翻：
+//
+//	· 0xEF 全场 22 条，恒为 5 字节 `<eid:u32><1B 值>`，值只有 10(我方)/16(敌方)，
+//	  全程不随血量变化 → 不是气血，暂定「受击/内伤状态」，不实现；
+//	· 真正的气血走 0xD8，而 0xD8 的 9B ack 本仓库早已实现（buildCombatAck）。
+//
+// 故本函数只是 buildCombatAck 的语义别名，保留是为了让 0xDF 分支读起来自洽。
+func buildBattleHpAck(eid uint32, hp int32) []byte {
+	return buildCombatAck(eid, uint32(hp))
+}

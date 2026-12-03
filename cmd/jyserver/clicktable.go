@@ -73,21 +73,21 @@ func shouldExecuteEvent(mapID uint16, eventID uint32, offset16 int16) bool {
 type clickKind string
 
 const (
-	clickUnknown clickKind = ""         // 认不出：主流程只回菜单，不触发
-	clickMaster  clickKind = "master"   // 师傅（学武/消点，Kind=1/2）
-	clickMedical clickKind = "medical"  // 医疗（Kind=3，事件表里有扣钱）
-	clickCleanse clickKind = "cleanse"  // 消杀气（Kind=4，事件表里有扣杀气）
-	clickEvent   clickKind = "event"    // 纯事件（事件.csv 有指令，非师傅）
+	clickUnknown clickKind = ""        // 认不出：主流程只回菜单，不触发
+	clickMaster  clickKind = "master"  // 师傅（学武/消点，Kind=1/2）
+	clickMedical clickKind = "medical" // 医疗（Kind=3，事件表里有扣钱）
+	clickCleanse clickKind = "cleanse" // 消杀气（Kind=4，事件表里有扣杀气）
+	clickEvent   clickKind = "event"   // 纯事件（事件.csv 有指令，非师傅）
 )
 
 // clickTarget 是 (地图, 末级@6) 的权威解析结果。
 type clickTarget struct {
 	Kind     clickKind
-	Master   *master            // Kind=master/medical/cleanse 时非空
-	Event    *jyevents.Event    // 命中事件表时非空
-	TargetID uint32             // 师傅 ItemID 或事件 ID
-	Label    string             // 师傅名 / 事件名（仅日志用）
-	Source   string             // "saved" / "master" / "event"，排查用
+	Master   *master         // Kind=master/medical/cleanse 时非空
+	Event    *jyevents.Event // 命中事件表时非空
+	TargetID uint32          // 师傅 ItemID 或事件 ID
+	Label    string          // 师傅名 / 事件名（仅日志用）
+	Source   string          // "saved" / "master" / "event"，排查用
 }
 
 // resolveClickTarget 按权威表解析一次末级点击的身份。纯查询，无副作用。

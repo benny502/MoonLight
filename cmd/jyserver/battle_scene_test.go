@@ -1,7 +1,8 @@
 package main
 
-// 主动进战斗链路单测（文档 55）：全部用 2026-11-29 三份真服抓包的逐字节真值，
-// 改坏任何一处帧格式都会红。真值来源见 _re/_cap-archive/pk_20261129_report*.txt。
+// 主动进战斗链路单测：私服样本来自 2026-11-29 三份抓包（文档 55），
+// 官服样本来自 2026-12-02 20:09 darkthunder_snapshot.pcapng。
+// 改坏任何一处帧格式都会红。私服真值来源见 _re/_cap-archive/pk_20261129_report*.txt。
 
 import (
 	"bytes"
@@ -15,7 +16,7 @@ const playerJYID = 332211 // 0x000511B3，三场抓包的玩家 eid / jyid
 func TestBuildBattleStartAckD1(t *testing.T) {
 	// 样本① L671 的 0x30[4:22]：18B 参数块。
 	params := testHex(t, "01 01 02 01 00 00 27 46 04 00 18 A8 19 02 65 00 01 00")
-	got := buildBattleStartAckD1(0, params)
+	got := buildBattleStartAckD1(1, 0, params)
 	if len(got) != 24 {
 		t.Fatalf("0xD1 应为 24B，实际 %d", len(got))
 	}
@@ -35,12 +36,29 @@ func TestBuildBattleStartAckD1(t *testing.T) {
 	}
 
 	// 样本② L925：0x30 头 4B 是目标怪 eid，原样进 0xD1 的 [2:6]。
-	got2 := buildBattleStartAckD1(0x05F67784, params)
+	got2 := buildBattleStartAckD1(1, 0x05F67784, params)
 	if !bytes.Equal(got2[:6], testHex(t, "01 00 84 77 F6 05")) {
 		t.Errorf("样本② 0xD1 头（真服 L926）= %X，应为 01 00 84 77 F6 05", got2[:6])
 	}
 	if len(got2) != 24 {
 		t.Errorf("样本② 0xD1 应为 24B，实际 %d", len(got2))
+	}
+}
+
+// TestBuildBattleOfficial20261202 官服 20:09 走路暗雷抓包的逐字节真值。
+// 来源：darkthunder_snapshot.pcapng / darkthunder_keyframes.log。
+func TestBuildBattleOfficial20261202(t *testing.T) {
+	// 0x30[4:22] 参数块（tgt=0，pt=61）。
+	params := testHex(t, "01 01 00 04 00 00 FA 2A 00 00 F9 95 22 06 3D 00 00 00")
+	// 官服 D1：句柄 0x0017 + target=0 + 参数块。
+	truthD1 := testHex(t, "17 00 00 00 00 00 01 01 00 04 00 00 FA 2A 00 00 F9 95 22 06 3D 00 00 00")
+	if got := buildBattleStartAckD1(0x17, 0, params); !bytes.Equal(got, truthD1) {
+		t.Errorf("官服 0xD1 = %X，应为 %X", got, truthD1)
+	}
+	// 官服 0xDD 14B：01 01 | eid 0x00018D76 | hp 210 | 00×4。
+	truthDD := testHex(t, "01 01 76 8D 01 00 D2 00 00 00 00 00 00 00")
+	if got := buildBattleOpenDD(0x00018D76, 210); !bytes.Equal(got, truthDD) {
+		t.Errorf("官服 0xDD = %X，应为 %X", got, truthDD)
 	}
 }
 
@@ -179,6 +197,39 @@ func TestTakeBattleBatch(t *testing.T) {
 	}
 }
 
+// TestSettleIgnoresDFAfterRosterDone 回归（文档 67 §4.2）。
+//
+// 官服剧情战里一只怪从 22:00:15 到 22:01:47 连发 13 条 C→S 0xDF，全是过程上报，
+// 载荷里的 u32 是常量 0x000D582A（不是名册 eid）。旧代码在名册结算完后回落到这个脏 eid，
+// 会用同一只怪重复结算 12 次：多 12 批掉落、杀气 +120。名册结算完必须直接忽略。
+func TestSettleIgnoresDFAfterRosterDone(t *testing.T) {
+	sock := &captureSock{}
+	c := &Conn{
+		battleActive:  true,
+		battleRoster:  []battleUnit{{EID: 100038127, Tag: battleTagEnemy, MobID: 38127}},
+		battleSettled: 1, // 唯一的怪已结算
+		sock:          sock,
+		log:           &Logger{},
+	}
+	c.settleBattleBatch(1, []uint32{0x000D582A})
+	if len(sock.frames) != 0 {
+		t.Fatalf("名册已结算完，不应再发任何帧，实际 %d 帧", len(sock.frames))
+	}
+}
+
+// TestParseDFMeta 用官服那 13 条里的首帧钉住 0xDF 的结构：// <u32 0x05FAA0B3><u8 type=0x0C><1×u32><u32 计数=158><u8 校验>。
+// 同一只怪最后一条计数是 579，单调递增 ⇒ 它是过程量，不是击杀事件。
+func TestParseDFMeta(t *testing.T) {
+	first := []byte{0xB3, 0xA0, 0xFA, 0x05, 0x0C, 0x2A, 0x58, 0x0D, 0x00, 0x9E, 0x00, 0x00, 0x00, 0x62}
+	last := []byte{0xB3, 0xA0, 0xFA, 0x05, 0x0C, 0x2A, 0x58, 0x0D, 0x00, 0x43, 0x02, 0x00, 0x00, 0x7D}
+	if typ, cnt := parseDFMeta(first); typ != 0x0C || cnt != 158 {
+		t.Errorf("首帧 type/count = 0x%02X/%d，应为 0x0C/158", typ, cnt)
+	}
+	if typ, cnt := parseDFMeta(last); typ != 0x0C || cnt != 579 {
+		t.Errorf("末帧 type/count = 0x%02X/%d，应为 0x0C/579", typ, cnt)
+	}
+}
+
 func TestMobForEIDUsesRosterNotDFTails(t *testing.T) {
 	savedCfg, savedSetup := cfg, setup
 	defer func() { cfg, setup = savedCfg, savedSetup }()
@@ -203,5 +254,54 @@ func TestMobForEIDUsesRosterNotDFTails(t *testing.T) {
 	}
 	if got := c.mobForEID(playerJYID); got != 40071 {
 		t.Errorf("玩家 eid 不应套怪公式，得到 %d", got)
+	}
+}
+
+// TestSettleOnHPZeroSwitch 覆盖 [battle] settle_on_hp_zero（文档 67 §4.2）。
+//
+// 官服剧情战：怪归零那一毫秒就发收益、全程没有「击杀那一刻的 0xDF」。
+// 开关打开后应在血量归零时先结算；之后迟到的 0xDF 因名册已消费而不再重复发奖。
+func TestSettleOnHPZeroSwitch(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	cfg = defaultServerConfig()
+	setup.tables = nil
+
+	newConn := func() (*Conn, *captureSock) {
+		s := &captureSock{}
+		return &Conn{
+			battleActive: true,
+			battleRoster: []battleUnit{{EID: 100038127, Tag: battleTagEnemy, MobID: 38127}},
+			sock:         s,
+			log:          &Logger{},
+		}, s
+	}
+
+	cfg.SettleOnHPZero = false
+	c, sock := newConn()
+	c.maybeSettleOnHPZero(0)
+	if len(sock.frames) != 0 {
+		t.Fatalf("开关关闭时不应结算，实际发了 %d 帧", len(sock.frames))
+	}
+
+	cfg.SettleOnHPZero = true
+	c, sock = newConn()
+	c.maybeSettleOnHPZero(100) // 只是受伤，血量非 0
+	if len(sock.frames) != 0 {
+		t.Fatalf("血量非 0 不应结算，实际发了 %d 帧", len(sock.frames))
+	}
+	c.maybeSettleOnHPZero(0)
+	if len(sock.frames) == 0 {
+		t.Fatal("血量归零应结算，但没有发任何帧")
+	}
+	if c.battleSettled != 1 {
+		t.Fatalf("应只结算 1 只，battleSettled=%d", c.battleSettled)
+	}
+
+	// 迟到的 C→S 0xDF（官服那套 14B，eid 槽是常量 0x000D582A）必须被忽略。
+	n := len(sock.frames)
+	c.settleBattleBatch(1, []uint32{0x000D582A})
+	if len(sock.frames) != n {
+		t.Fatalf("0xDF 迟到不应再结算，多发了 %d 帧", len(sock.frames)-n)
 	}
 }

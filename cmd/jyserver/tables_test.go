@@ -15,8 +15,8 @@ func TestLoadTablesCounts(t *testing.T) {
 		t.Fatalf("加载失败: %v", err)
 	}
 	want := map[string]int{
-		"装备数据": 17438, // 17443 行 - 表头 1 - 重复 id 4
-		"武学系数": 846,  // 849 - 1 - 2
+		"装备数据":  17438, // 17443 行 - 表头 1 - 重复 id 4
+		"武学系数":  846,   // 849 - 1 - 2
 		"MOB数据": 6439,  // 6746 - 表头 1 - 空行 7 - 重复 id 299
 		"NPC掉落": 6397,
 		"药品":    936,  // 938 - 1 - 1
@@ -24,7 +24,7 @@ func TestLoadTablesCounts(t *testing.T) {
 		"商城":    87,
 		"答题":    324,
 		"兑换":    7,
-		"防挂验证": 144, // 146 - 1 - 1
+		"防挂验证":  144, // 146 - 1 - 1
 	}
 	got := tbl.Counts()
 	for k, v := range want {

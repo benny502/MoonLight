@@ -247,6 +247,35 @@ func (c *Conn) spendVitals(cost vitalsDelta) (vitals, bool) {
 	return v, changed
 }
 
+// spendLearnVitals 是消点（0x5E）专用的扣精入口。
+//
+// 与 spendVitals 的区别：**精不额外推 0x7B**。
+// 官服 2026-12-02 21:03 消点样本只回一帧 0x68，末字段就是扣后的当前精（45）；
+// 紧随其后的 0x7B 是 4 秒后 0x61 灯笼确认触发的，不是消点发的。
+// 我们照此实现：精走 0x68 回执，避免多发一帧把官服时序打乱。
+//
+// 神不同——0x68 里没有神字段，一旦配置开启扣神就必须补一帧 0x7B，
+// 否则客户端面板的神会停在旧值（官服实测消点不扣神，默认 cost_learn_shen=0）。
+func (c *Conn) spendLearnVitals(jing, shen int) (vitals, bool) {
+	if jing <= 0 && shen <= 0 {
+		return c.vSnapshot(), false
+	}
+	d := vitalsDelta{}
+	if jing > 0 {
+		d.Jing = -jing
+	}
+	if shen > 0 {
+		d.Shen = -shen
+	}
+	v, changed := c.addVitals(d)
+	if changed && shen > 0 {
+		if err := c.sendVitals(v); err != nil {
+			c.log.Printf("[#%d] 消点扣神后下发 0x7B 失败: %v", c.id, err)
+		}
+	}
+	return v, changed
+}
+
 // setVitalsFull 把四项恢复到上限（客栈休息用）。
 func (c *Conn) setVitalsFull() (vitals, bool) {
 	c.mu.Lock()
