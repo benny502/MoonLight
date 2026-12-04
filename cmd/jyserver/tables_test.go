@@ -9,6 +9,30 @@ import (
 // S2 golden：10 张新表从 UTF-8 副本加载后的有效行数。
 // 与事件表口径一致：原表行数扣掉表头/空行，并按 id 去重（map 后写覆盖）。
 // 重复 id 明细见 d3_tables_audit_report.md。
+// TestMedicineWaterFoodColumns 饮水/饱食必须按表头列读（22/23）。
+// 2026-12-04 用户实测：清水 33001 原表把 50 记在饱食列，喝下去加了饱食而非饮水。
+// 已把两列对调；本测试防止数据表再次录反、或 loadMedicine 的列索引被改错。
+func TestMedicineWaterFoodColumns(t *testing.T) {
+	tbl, err := loadTables("data")
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	water, ok := tbl.Medicine[33001]
+	if !ok || water.Name != "清水" {
+		t.Fatalf("33001 应为清水，得到 %+v", water)
+	}
+	if water.Water != 50 || water.Food != 0 {
+		t.Fatalf("清水应饮水+50、饱食+0，实际 饮水=%d 饱食=%d", water.Water, water.Food)
+	}
+	beef, ok := tbl.Medicine[31001]
+	if !ok || beef.Name != "熟牛肉" {
+		t.Fatalf("31001 应为熟牛肉，得到 %+v", beef)
+	}
+	if beef.Food != 20 || beef.Water != 0 {
+		t.Fatalf("熟牛肉应饱食+20、饮水+0，实际 饮水=%d 饱食=%d", beef.Water, beef.Food)
+	}
+}
+
 func TestLoadTablesCounts(t *testing.T) {
 	tbl, err := loadTables("data")
 	if err != nil {

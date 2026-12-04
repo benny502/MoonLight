@@ -1037,6 +1037,10 @@ func handleReady(c *Conn, args []byte) {
 	if err := c.send(cmdSceneOK, nil); err != nil {
 		c.log.Printf("[#%d] 发 0x31 失败: %v", c.id, err)
 	}
+	// 官服 17:49 登录抓包定案：S→C 0x31（场景就绪）后 32ms 连发两帧 48B 八项全量
+	// + 一帧 24B 当前值（#86/#87/#88），客户端 C→S 0x31 回包还要晚 424ms。
+	// 补发锚点必须是这里的服务端 0x31，不能是客户端回包（详见 vitals.go sendLoginVitalsBurst）。
+	c.sendLoginVitalsBurst()
 	// 登录探针（实验开关，默认空）：登录末尾按序下发额外帧，用于 A/B 定位
 	// 「官服客户端不发暗雷」到底是登录期哪个配置帧造成的。见 parseLoginProbe。
 	c.sendLoginProbe()
@@ -1130,6 +1134,8 @@ func handleClientInit(c *Conn, args []byte) {
 	// 客户端真的能显示了，此刻用 0x6E 逐槽补发存档里的装备，重登才保持勾选。
 	// 真服是把 16 槽塞在 0x1E 里，但那是 1965 字节布局，Go 服 1413 模板不能套。
 	c.sendEquipSlotsOnLogin()
+	// 精气神补发不在这里：官服 17:49 抓包证明锚点是服务端 S→C 0x31（#55），
+	// 客户端 C→S 0x31 回包（#219）还要晚 424ms。补发已移到 handleReady 的 0x31 之后。
 }
 
 // buildCharPayload 用当前客户端的 1413 字节新布局构造 0x1E 载荷。

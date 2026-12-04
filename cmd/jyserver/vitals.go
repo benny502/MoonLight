@@ -311,6 +311,52 @@ func (c *Conn) sendVitals(v vitals) error {
 	return nil
 }
 
+// sendLoginVitalsBurst 登录 0x31（服务端场景就绪）之后补发精气神全量。
+//
+// 官服 2026-12-04 17:49 登录抓包（login_full.log）两段式定案：
+//   - #18（0x19 后 87ms）：0x7B len=24，只有上限三项 15/17/19 + FB，**无当前值**；
+//   - #55 S→C 0x31（t+212ms）= 分界点；
+//   - #86/#87（t+244ms，即 0x31 后 32ms）：两帧**完全相同**的 48B 八项全量
+//     15 16 17 18 19 1A 1B 1C（上限/当前成对），连发两遍是对客户端初始化早期
+//     吞帧的容错；
+//   - #88（同刻）：一帧 24B 纯当前四项（16/18/1A/1B）；
+//   - #219 C→S 0x31（t+668ms）：客户端回"初始化完成"，比补发晚 424ms。
+//
+// ⇒ 补发锚点是**服务端下发的 0x31**，不是客户端回包。Go 服此前只在
+// handleClientInit（C→S 0x31）补一帧六项 + 4 帧上限，时序晚 424ms 且帧格式不符，
+// 用户 20:49 真帧里登录 0x7B 精=25 面板却显示 0，tick 重发才显示。
+//
+// 上限值必须取账本：0x1E 模板精上限 260，账本被消点抬到 1060，用模板值面板会归零。
+func (c *Conn) sendLoginVitalsBurst() {
+	v := c.vSnapshot()
+	full := buildAttrAck7B(
+		AttrEntry{ID: AttrIDJingMax, Value: int64(v.JingMax)},
+		AttrEntry{ID: AttrIDJing, Value: int64(v.Jing)},
+		AttrEntry{ID: AttrIDQiMax, Value: int64(v.QiMax)},
+		AttrEntry{ID: AttrIDQi, Value: int64(v.Qi)},
+		AttrEntry{ID: AttrIDShenMax, Value: int64(v.ShenMax)},
+		AttrEntry{ID: AttrIDShen, Value: int64(v.Shen)},
+		AttrEntry{ID: AttrIDNei, Value: int64(v.Nei)},       // 0x1B = 当前内力（文档 48 §1.3）
+		AttrEntry{ID: AttrIDNeiMax, Value: int64(v.NeiMax)}, // 0x1C = 内力上限
+	)
+	cur := buildAttrAck7B(
+		AttrEntry{ID: AttrIDJing, Value: int64(v.Jing)},
+		AttrEntry{ID: AttrIDQi, Value: int64(v.Qi)},
+		AttrEntry{ID: AttrIDShen, Value: int64(v.Shen)},
+		AttrEntry{ID: AttrIDNei, Value: int64(v.Nei)},
+	)
+	// 官服 #86 = #87 逐字节相同：连发两遍，让客户端初始化早期吞掉第一遍。
+	for i := 0; i < 2; i++ {
+		if err := c.send(cmdAttr7B, full); err != nil {
+			c.log.Printf("[#%d] 登录补发八项全量 0x7B 第 %d 帧失败: %v", c.id, i+1, err)
+		}
+	}
+	if err := c.send(cmdAttr7B, cur); err != nil {
+		c.log.Printf("[#%d] 登录补发当前四项 0x7B 失败: %v", c.id, err)
+	}
+	c.log.Printf("[#%d] 登录 0x31 后补发精气神：%s（2×48B 全量 + 1×24B 当前）", c.id, describeVitals(v))
+}
+
 // sendVitalsCaps 按真服格式下发四项上限：**每帧 0x7B 只带一个 attr（6 字节）**，共 4 帧。
 // 真服 17:44 消点样本即此形态：15 01 62 02 00 00 / 17 01 60 09 00 00 /
 // 19 01 62 02 00 00 / 1c 01 06 00 00 00。
