@@ -373,8 +373,22 @@ func handleLearn5E(c *Conn, args []byte) {
 	c.log.Printf("[#%d] 消点 %s（%d，上限 %d，%s）：投 %d 点 × 悟性 %d / 2 = 熟练度 +%d（系数 %.2f，%d 级需 %d）→ %d → %d 级，熟练度 %d，剩学习点数 %d",
 		c.id, tgt.SkillName, skill, tgt.Limit, capSrc, pts, wis, gain, coef,
 		cur, skillNeedExpFor(skill, cur, coef), cur, next, expLeft, left)
-	c.log.Printf("[#%d] 消点耗精 %s：精 %d → %d（-%d，%s模型，投 %d 点）神 %d → %d（-%d）",
-		c.id, tgt.SkillName, jb.Jing, ja.Jing, jCost, costSrc, pts, jb.Shen, ja.Shen, sCost)
+	if jCost == 0 && sCost == 0 {
+		// 2026-12-04 用户指定：按私服魔改方案，消点不扣精/神。日志说清是配置意图，
+		// 免得再看日志时误以为「扣了 0」是记账失败。
+		//
+		// 客户端在点消点时会本地扣精且不上报（文档 48），所以只靠 0x68 的末字段
+		// 不足以让面板回到真实值 —— 用户实测 1000+ 精消 1 点面板就见底。
+		// 补一帧当前值 0x7B，用服务端账本覆盖客户端的本地估算。
+		if err := c.sendVitals(ja); err != nil {
+			c.log.Printf("[#%d] 消点后同步当前值 0x7B 失败: %v", c.id, err)
+		}
+		c.log.Printf("[#%d] 消点不扣精/神 %s（%s模型，投 %d 点）：精 %d 神 %d 不变",
+			c.id, tgt.SkillName, costSrc, pts, ja.Jing, ja.Shen)
+	} else {
+		c.log.Printf("[#%d] 消点耗精 %s：精 %d → %d（-%d，%s模型，投 %d 点）神 %d → %d（-%d）",
+			c.id, tgt.SkillName, jb.Jing, ja.Jing, jCost, costSrc, pts, jb.Shen, ja.Shen, sCost)
+	}
 
 	// 私服改动（文档 48 §1.3，2026-11-29 17:44 真服抓包）：消「基本內功 8006」时
 	// 直接抬高精/气/神/内力上限，0x68 之后按真服格式回 4 帧单 attr 0x7B。

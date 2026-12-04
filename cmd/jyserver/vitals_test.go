@@ -116,7 +116,8 @@ func TestVitalsRegenTick(t *testing.T) {
 	}
 }
 
-// TestVitalsStarve 饱食为 0 时不再恢复，反而掉精。
+// TestVitalsStarve 饱食为 0 时停止恢复，但精保持不变。
+// 官服没有「饿肚子掉精」规则，Go 服不自造（用户一手事实，2026-12-04）。
 func TestVitalsStarve(t *testing.T) {
 	old := cfg
 	defer func() { cfg = old }()
@@ -131,11 +132,11 @@ func TestVitalsStarve(t *testing.T) {
 	if after.Food != 0 {
 		t.Fatalf("饱食应停在 0，得到 %d", after.Food)
 	}
-	if after.Jing != before.Jing-cfg.StarveJingLoss {
-		t.Fatalf("饿肚子应掉 %d 精：%d → %d", cfg.StarveJingLoss, before.Jing, after.Jing)
+	if after.Jing != before.Jing {
+		t.Fatalf("饱食为 0 时精不应变化（不自造掉精规则）：%d → %d", before.Jing, after.Jing)
 	}
 	if after.Qi != before.Qi {
-		t.Fatalf("饿肚子不该回气：%d → %d", before.Qi, after.Qi)
+		t.Fatalf("饱食为 0 不该回气：%d → %d", before.Qi, after.Qi)
 	}
 }
 

@@ -216,3 +216,31 @@ func TestKillReportTypeFilter(t *testing.T) {
 		t.Fatalf("显式配置 0x13 后应结算：发了 %d 帧、settled=%d", len(sock3.frames), c3.battleSettled)
 	}
 }
+
+// TestSettleKillsDoesNotSpendJing 击杀结算不得扣精（2026-12-04 用户一手资料）。
+//
+// 官服 / 正统怀旧服规则：单纯打怪、杀死怪物本身不扣精。
+// 精用于消点（找师父学武）、读书识字、部分生活技能；
+// 出招消耗内力，挨打受伤消耗气血，自修/读宝典消耗精神。
+// 原 JingPerKill=5 是 Go 服自造规则，已删除；本测试防止它复活。
+func TestSettleKillsDoesNotSpendJing(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+	cfg = defaultServerConfig()
+
+	c := newVitalsConn()
+	c.sock = &captureSock{}
+	c.initVitals()
+	before := c.vSnapshot()
+	c.settleKills(3) // 连杀 3 只
+	after := c.vSnapshot()
+	if after.Jing != before.Jing {
+		t.Fatalf("击杀 3 只怪不应扣精：%d → %d", before.Jing, after.Jing)
+	}
+	if after.Nei != before.Nei {
+		t.Fatalf("击杀结算不应扣内力：%d → %d", before.Nei, after.Nei)
+	}
+	if after.Shen != before.Shen {
+		t.Fatalf("击杀结算不应扣精神：%d → %d", before.Shen, after.Shen)
+	}
+}

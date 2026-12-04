@@ -696,18 +696,9 @@ func (c *Conn) settleKills(kills int) {
 		c.log.Printf("[#%d] 结算下发 0x7B 失败: %v", c.id, err)
 	}
 
-	// 战斗消耗「精」：每杀一只 -JingPerKill。
-	// 客户端打斗时也会本地扣，但两边不通信；这里统一以服务端账为准，
-	// 每次用 0x7B 把绝对值推回去（文档 48 §3）。
-	if cfg.JingPerKill > 0 {
-		if v, ch := c.addVitals(vitalsDelta{Jing: -cfg.JingPerKill * kills}); ch {
-			if err := c.sendVitals(v); err != nil {
-				c.log.Printf("[#%d] 战斗耗精下发 0x7B 失败: %v", c.id, err)
-			}
-			c.log.Printf("[#%d] 战斗耗精 -%d → 精 %d/%d（饱食 %d/%d）",
-				c.id, cfg.JingPerKill*kills, v.Jing, v.JingMax, v.Food, v.FoodMax)
-		}
-	}
+	// 杀怪不扣「精」：官服/正统怀旧服中，打怪本身不消耗精力。
+	// 精只用于消点、读书识字、部分生活技能；出招消耗的是内力（见文档 72 §18）。
+	// 此前 JingPerKill=5 是 Go 服自造规则，2026-12-04 按用户要求删除。
 	c.log.Printf("[#%d] 结算 %d 只：实战+%d 学点+%d 金钱+%d 杀气+%d（当前 实战%d 学点%d 杀气%d 金钱%d）",
 		c.id, kills, combat, study, money, killVal,
 		cur["实战经验"], cur["学点"], cur["杀气"], cur["金钱"])

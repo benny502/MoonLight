@@ -50,7 +50,6 @@ type serverConfig struct {
 	Source        string          // 实际读到的配置文件；空串表示全部走默认值
 
 	// 战斗消耗与状态恢复（文档 48）
-	JingPerKill    int  // 每杀一只扣多少「精」
 	TickSeconds    int  // 状态定时器间隔（秒），0 = 关闭
 	JingRegen      int  // 每拍回多少精（饱食 > 0 时）
 	QiRegen        int  // 每拍回多少气
@@ -58,7 +57,6 @@ type serverConfig struct {
 	NeiRegen       int  // 每拍回多少内力
 	FoodDrain      int  // 每拍扣多少饱食
 	WaterDrain     int  // 每拍扣多少饮水
-	StarveJingLoss int  // 饱食为 0 时每拍掉多少精
 	FoodAttrID     byte // 饱食的 0x7B attr id（文档 49 实测 0x34；0 = 不下发）
 	WaterAttrID    byte // 饮水的 0x7B attr id（文档 49 实测 0x36；0 = 不下发）
 	RestEnabled    bool // 客栈休息是否开启
@@ -74,7 +72,8 @@ type serverConfig struct {
 	CostLearnJing                 int // 每投 1 点学点扣精（fixed 模型）
 	CostLearnShen                 int // 每投 1 点学点扣神（fixed 模型，官服实测 0）
 	// 消点扣精模型：
-	//   fixed   = 每点 cost_learn_jing（默认；官服 2026-12-02 21:03 样本：投 1 点 → 精 52→45，扣 7）
+	//   fixed   = 每点 cost_learn_jing（官服 2026-12-02 21:03 样本：投 1 点 → 精 52→45，扣 7；
+	//              但本服 config.ini 自 2026-12-04 起按用户要求魔改为 0 = 不扣精）
 	//   formula = 社区拟合式逐点版 floor(武学系数 / 悟性) + learn_jing_k
 	LearnJingModel string
 	LearnJingK     int // formula 模型的常数偏移 K（官服样本反推 7，社区给原版收费服 K≈10）
@@ -212,7 +211,6 @@ func defaultServerConfig() serverConfig {
 		PickupMode:    pickupAll,
 		PickupItems:   map[uint32]bool{},
 
-		JingPerKill:    5,
 		TickSeconds:    15,
 		JingRegen:      5,
 		QiRegen:        2,
@@ -220,7 +218,6 @@ func defaultServerConfig() serverConfig {
 		NeiRegen:       1,
 		FoodDrain:      1,
 		WaterDrain:     1,
-		StarveJingLoss: 2,
 		FoodAttrID:     0x34, // 抓包钉死：过夜回包 34 01 64 …= 饱食 100
 		WaterAttrID:    0x36, // 抓包钉死：过夜回包 36 01 64 …= 饮水 100
 		RestEnabled:    true,
@@ -387,10 +384,6 @@ func applyConfig(data []byte) {
 			}
 		case strings.EqualFold(string(key), "filter_items"):
 			cfg.PickupItems = parseItemSet(val)
-		case strings.EqualFold(string(key), "jing_per_kill"):
-			if n, ok := parseNonNeg(val); ok {
-				cfg.JingPerKill = n
-			}
 		case strings.EqualFold(string(key), "tick_seconds"):
 			if n, ok := parseNonNeg(val); ok {
 				cfg.TickSeconds = n
@@ -418,10 +411,6 @@ func applyConfig(data []byte) {
 		case strings.EqualFold(string(key), "water_drain"):
 			if n, ok := parseNonNeg(val); ok {
 				cfg.WaterDrain = n
-			}
-		case strings.EqualFold(string(key), "starve_jing_loss"):
-			if n, ok := parseNonNeg(val); ok {
-				cfg.StarveJingLoss = n
 			}
 		case strings.EqualFold(string(key), "food_attr_id"):
 			if n, ok := parseNonNeg(val); ok {
@@ -797,13 +786,13 @@ func describeConfig() string {
 		items = append(items, strconv.FormatUint(uint64(id), 10))
 	}
 	return fmt.Sprintf("打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
-		" / 精耗 %d每杀 / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
+		" / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d，阈值 %d%% 实测表 %v）"+
 		" / 修炼内功 %s（每次 +%d 熟练度，-%d 内力）"+
 		" / 主动进战斗 %v（刷怪表 %v，场景eid优先 %v，暗雷屏蔽 %v 明雷白名单 [%s]，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s，敌人受击 hp %d/%d击） / 来源 %s", cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
-		cfg.JingPerKill, cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
+		cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
 		cfg.StartJing, cfg.StartQi, cfg.StartShen,
 		cfg.CostMoveJing, cfg.CostLearnJing, cfg.CostLearnShen, learnJingText(),
