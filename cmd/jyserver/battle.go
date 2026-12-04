@@ -204,13 +204,27 @@ func (c *Conn) sendEnemyHitAck(targetHandle uint32) {
 	eid, hits := st.eid, st.hits
 	c.mu.Unlock()
 
-	hp := enemyAckHPForHits(hits)
-	if err := c.send(cmdCombatAckD8, buildCombatAck(eid, uint32(hp))); err != nil {
+	// 2026-12-04 统一口径：C→S 0xD8 与 0xDF 是**两条并列的攻击上报**（官服
+	// kill_window_full.log：72 条 D8 / 13 条 DF，62 条 S→C 血条里 49 条紧跟 D8、
+	// 12 条紧跟 DF），每条都该走同一套「命中 → 扣血 → 0xD8 广播」。
+	// 旧实现这里用 enemyAckHPForHits（固定 100/0 按击数），而 0xDF 路径用差值型，
+	// 同一场战斗两套血量口径，客户端血条自然对不上。
+	hp, maxHP, dead, hit := c.applyBattleHit(eid)
+	if !hit {
+		c.log.Printf("[#%d] 0xD8 我方攻击：句柄 0x%08X → 敌人 eid=0x%08X 第 %d 击未命中，不回包",
+			c.id, targetHandle, eid, hits)
+		return
+	}
+	if err := c.send(cmdCombatAckD8, buildBattleHpAck(eid, hp)); err != nil {
 		c.log.Printf("[#%d] 回 0xD8 敌人血条失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 0xD8 我方攻击：句柄 0x%08X → 敌人 eid=0x%08X 第 %d 击 → 血量 %d",
-		c.id, targetHandle, eid, hits, hp)
-	c.maybeSettleOnHPZero(hp)
+	c.log.Printf("[#%d] 0xD8 我方攻击：句柄 0x%08X → 敌人 eid=0x%08X 第 %d 击 → 血量 %d/%d",
+		c.id, targetHandle, eid, hits, hp, maxHP)
+	if dead {
+		c.settleBattleBatch(1, nil)
+		return
+	}
+	c.maybeSettleOnHPZero(int(hp))
 }
 
 // maybeSettleOnHPZero 在「这一击把敌人打到 0 血」时按开关补一次结算。

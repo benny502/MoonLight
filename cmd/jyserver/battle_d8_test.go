@@ -43,9 +43,12 @@ func TestCombatAckSideTruths(t *testing.T) {
 // 每只敌人独立计数，修复旧实现把所有伤害都记到 roster[0] 的缺陷。
 func TestEnemyHitAckMultipleEnemies(t *testing.T) {
 	old := cfg
-	cfg.EnemyAckHP = 100
-	cfg.EnemyHitsToKill = 2
 	defer func() { cfg = old }()
+	cfg = defaultServerConfig()
+	cfg.PlayerHitRate = 100 // 排除闪避随机性
+	cfg.DamageJitterPct = 0 // 固定伤害
+	cfg.PlayerAtk = 14      // 打防 2 的怪 = 12
+	cfg.SettleOnHPZero = false
 
 	e1, e2 := uint32(0x05F67D4B), uint32(0x05F803EB)
 	h1, h2 := uint32(0x05F1469E), uint32(0x05FF383E)
@@ -68,12 +71,13 @@ func TestEnemyHitAckMultipleEnemies(t *testing.T) {
 	if !ok2 || st2.eid != e2 || st2.hits != 1 {
 		t.Errorf("句柄2 状态 = %+v (ok=%v)，期望 eid=0x%08X hits=1", st2, ok2, e2)
 	}
-	// 同一句柄第二次应回 0（第 2 击致死），不同句柄仍各计各的。
-	if hp1 := enemyAckHPForHits(st1.hits); hp1 != 0 {
-		t.Errorf("句柄1 第2击血量 = %d，期望 0", hp1)
+	// 0xD8 与 0xDF 现在共用同一本气血账：按击数回固定 100/0 的旧行为已废。
+	// 14 攻 − 2 防 = 12，无浮动；e1 挨两下 100→88→76，e2 只挨一下 88。
+	if hp := c.battleHP[e1]; hp != 76 {
+		t.Errorf("句柄1 连击两次后气血 = %d，期望 76（差值型 12/击）", hp)
 	}
-	if hp2 := enemyAckHPForHits(st2.hits); hp2 != 100 {
-		t.Errorf("句柄2 第1击血量 = %d，期望 100", hp2)
+	if hp := c.battleHP[e2]; hp != 88 {
+		t.Errorf("句柄2 一次后气血 = %d，期望 88；不能把伤害都算到 e1 头上", hp)
 	}
 }
 
