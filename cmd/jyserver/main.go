@@ -30,6 +30,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -202,8 +203,8 @@ type Conn struct {
 	battleGridMaskSet  bool                     // 本场掩码是否已求出
 	battleRandSeed     int32                    // 本场 arandseed（0x30 args[14:18]），算 K 用
 	battleRandSeedSet  bool                     // arandseed 是否已拿到（拿到才能套公式）
-	battleHP           map[uint32]int32          // 本场各单位**当前**气血（键 = eid；文档 55 §28）
-	battleMaxHP        map[uint32]int32          // 本场各单位**最大**气血（扣血不能覆盖它，否则越打越难死）
+	battleHP           map[uint32]int32         // 本场各单位**当前**气血（键 = eid；文档 55 §28）
+	battleMaxHP        map[uint32]int32         // 本场各单位**最大**气血（扣血不能覆盖它，否则越打越难死）
 	battleMotionSeq    uint32                   // 0xD4 位置广播的轮换序号
 	battleEnemyHits    map[uint32]enemyHitState // 0xD8 受击者句柄 → 敌人 eid/受击次数（每只独立计数）
 	battleHitCursor    int                      // 新句柄按名册顺序轮转分配 eid 的游标
@@ -455,6 +456,40 @@ func loadData(dir string) error {
 
 // ---------- 启动 ----------
 
+// logBuildStamp 把构建对应的 git 提交写进启动日志。
+//
+// 2026-12-04：曾因为跑了几分钟前的旧 exe，把「0xDA 后不补发 D5 → 敌人不动」
+// 当成新问题查了半天，而当前源码早已修好。启动日志带上 revision 后，
+// 以后看到异常日志第一件事就能先对版本，不用再靠日志文案猜代码版本。
+func logBuildStamp(log *Logger) {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return
+	}
+	rev, dirty, when := "", false, ""
+	for _, s := range bi.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		case "vcs.time":
+			when = s.Value
+		}
+	}
+	if rev == "" {
+		log.Printf("  构建 %s（无 VCS 信息）", bi.Main.Version)
+		return
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if dirty {
+		rev += "+dirty"
+	}
+	log.Printf("  构建 %s  %s", rev, when)
+}
+
 func main() {
 	port := flag.Int("port", 6732, "监听端口")
 	bind := flag.String("bind", "0.0.0.0", "绑定地址")
@@ -554,6 +589,7 @@ func main() {
 	players, _ := st.Count()
 
 	log.Printf("=== JY 服务端启动 ===")
+	logBuildStamp(log)
 	log.Printf("  监听 %s:%d  初始密钥 0x%02X  记账金钱 %d 两", *bind, *port, serverKey, moneyDefault)
 	log.Printf("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
 		dir, len(setup.shops), len(setup.masters), len(setup.masterSkills), setup.events.Len())

@@ -296,6 +296,8 @@ cmdXxx: handleXxx,
 
 ## 已知坑
 
+- **先对版本**：启动日志会打印 `构建 <revision>`。排查异常前先确认它和 `git rev-parse --short HEAD` 一致——
+  2026-12-04 曾因为跑了几分钟前的旧 exe，把已修好的「0xDA 后不补发 D5 → 敌人不动」当成新问题查。
 - **C 盘空间**：Go 链接器报 `not enough space` 是因为 `TMP` 在 C 盘，设 `GOTMPDIR` 到 D 盘即可，别去删缓存。
 - **exe 写不进去**：先 `tasklist | findstr jyserver`，进程没退干净会导致覆盖失败。
 - **测试报 `Access is denied`**：受控环境下 `TempDir` 清理失败，是环境问题不是断言失败。
