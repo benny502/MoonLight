@@ -1,0 +1,78 @@
+package main
+
+// 回归：消点成功后必须重发已学武功整表（文档 72 §13）。
+//
+// 真帧来源：2026-12-04 16:57–17:00 用户会话日志。
+//
+//	16:57:31 C->S 0x5E 师傅39023/武功3921/投1 → S->C 0x68（只见 0x68，无 0xAA/0x70）
+//	16:57:34 C->S 0x5E 师傅39023/武功8006/投1 → S->C 0x68 + 4×0x7B（仍无 0xAA/0x70）
+//	16:57:45 C->S 0x61 05 51 0F → S->C 0x6E 05 51 0F（灯笼勾蒋家心法 3921）
+//	17:00   战斗仍出「易筋经」飘字
+//
+// 根因：handleLearn5E 成功后只回 0x68，从不调用 sendSkillList；
+// 拜师（handleLearnMaster）与登录（handleReady）路径都有，唯独消点遗漏。
+// 同一会话内不重登时，客户端 0xAA/0x70 两张表始终停留在登录时的空表。
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+// TestLearn3921GoesToAA 锁定用户真帧里那两门武功的通道归属：
+// 蒋家心法 3921 是进阶武学 → 0xAA；基本内功 8006 → 0x70。
+func TestLearn3921GoesToAA(t *testing.T) {
+	skills := map[int]int{3921: 1, 8006: 1}
+	expOf := func(id int) int {
+		if id == 3921 {
+			return 5
+		}
+		return 12
+	}
+	basics, advanced, _ := splitSkillRows(skills, expOf, func(id int) bool { return true })
+
+	if len(basics) != 1 || basics[0].ID != 8006 {
+		t.Fatalf("基本槽应为 [8006]，实际 %+v", basics)
+	}
+	if len(advanced) != 1 || advanced[0].ID != 3921 {
+		t.Fatalf("进阶槽应为 [3921 蒋家心法]，实际 %+v", advanced)
+	}
+
+	// 0xAA 载荷真字节：{u16 id, u16 level, u32 exp} 小端。
+	got := buildSkillListAA(advanced)
+	want := []byte{0x51, 0x0F, 0x01, 0x00, 0x05, 0x00, 0x00, 0x00}
+	if len(got) != len(want) {
+		t.Fatalf("0xAA 载荷长度 %d，应为 %d：% X", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("0xAA 载荷第 %d 字节 = 0x%02X，应为 0x%02X：% X", i, got[i], want[i], got)
+		}
+	}
+}
+
+// TestLearn5ECallsSendSkillList 源码级守护：消点成功路径必须重发整表。
+// 不用反射/打桩是因为 Conn 依赖真实 socket 与 setup 全局；这里只守住
+// "函数体内有调用" 这一不变量，防止后续重构再次把这一行删掉。
+func TestLearn5ECallsSendSkillList(t *testing.T) {
+	src, err := os.ReadFile("handlers.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	start := strings.Index(s, "func handleLearn5E(")
+	if start < 0 {
+		t.Fatal("找不到 handleLearn5E")
+	}
+	// 取到下一个顶层 func 为止
+	rest := s[start:]
+	end := strings.Index(rest[1:], "\nfunc ")
+	if end < 0 {
+		t.Fatal("找不到 handleLearn5E 函数末尾")
+	}
+	body := rest[:end+1]
+	if !strings.Contains(body, "c.sendSkillList()") {
+		t.Fatal("handleLearn5E 成功路径未调用 c.sendSkillList()：" +
+			"同一会话内消点学到的武功不会进客户端 0xAA/0x70 表（文档 72 §13）")
+	}
+}
