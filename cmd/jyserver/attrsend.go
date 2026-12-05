@@ -284,6 +284,29 @@ func describeAttrs(attrs map[string]int) string {
 	return strings.Join(parts, " ")
 }
 
+// sendPossessionChange 是「玩家持有物变更」的统一发送口：0x14 sub + 文本，
+// 自动做简→繁规范化。标记、物品、金钱都属持有物，共用这一条通道。
+//
+// sub 由调用方指定，不能合并掉：
+//   - DialogSubItemChange(0x08)：客户端据此改写本地状态。标记真帧用此值
+//     （「得到標記﹕…」）；金钱「金錢改變﹗」也是 0x08。
+//   - DialogSubSystem(0x03)：纯系统讯息，客户端不据此改状态。物品反馈沿用
+//     历史值——目前没有 sub=0x08 的物品真帧，贸然改会引入未验证行为。
+func (c *Conn) sendPossessionChange(sub byte, text string) error {
+	safe := jyproto.SanitizeForBig5(text)
+	if safe == "" {
+		return nil
+	}
+	p, err := jyproto.BuildDialog14(sub, safe)
+	if err != nil {
+		return fmt.Errorf("构造 0x14 失败: %w", err)
+	}
+	if err := c.send(0x14, p); err != nil {
+		return fmt.Errorf("下发 0x14 失败: %w", err)
+	}
+	return nil
+}
+
 // sendItemChange 更新物品数量并给一条 0x14 反馈。
 //
 // 物品槽位布局未定案（文档 13：0x1E 里是 5 字节记录数组，条数可变、无长度前缀），
@@ -323,13 +346,8 @@ func (c *Conn) sendItemChange(items map[int]int, tables *jydata.Tables) error {
 		return nil
 	}
 	text := strings.Join(lines, "；")
-	safe := jyproto.SanitizeForBig5(text)
-	p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, safe)
-	if err != nil {
-		return fmt.Errorf("构造 0x14 失败: %w", err)
-	}
-	if err := c.send(0x14, p); err != nil {
-		return fmt.Errorf("下发 0x14 失败: %w", err)
+	if err := c.sendPossessionChange(jyproto.DialogSubSystem, text); err != nil {
+		return err
 	}
 	c.log.Printf("[#%d] 物品变更反馈: %s", c.id, text)
 	return nil

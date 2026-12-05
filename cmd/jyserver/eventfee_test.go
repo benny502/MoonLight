@@ -44,7 +44,8 @@ func TestPaidEventDoesNotChargeTwice(t *testing.T) {
 	setup.events, setup.money = sc, 1000
 	defer func() { setup.events, setup.money = oldEvents, oldMoney }()
 
-	c := &Conn{log: &Logger{}, sock: &captureSock{}}
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
 	c.evState = jyevents.NewState()
 	c.moneyNow, c.moneyInit = 1000, true
 
@@ -56,10 +57,16 @@ func TestPaidEventDoesNotChargeTwice(t *testing.T) {
 		t.Fatalf("第一次点击应写标记 50505=1，实际 %d", c.evState.Marks[50505])
 	}
 
+	// 真实流程里客户端有标记后走另一棵对话树，不会重发付款页；
+	// 这里模拟"状态没同步"的异常重发，账本必须挡住，且不能自造 0x1A 提示。
+	before := len(framesByCmd(sock, cmdSysText1A))
 	c.execClickEvent(2824, 3)
 	if c.moneyNow != 700 {
 		t.Fatalf("第二次点击不应再扣钱，期望 700，实际 %d（又扣了 %d）",
 			c.moneyNow, 700-c.moneyNow)
+	}
+	if after := len(framesByCmd(sock, cmdSysText1A)); after != before {
+		t.Fatalf("重复缴费分支不应发 0x1A 提示，提示帧 %d → %d", before, after)
 	}
 }
 

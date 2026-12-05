@@ -223,9 +223,7 @@ func (c *Conn) learnFromMaster(m *master) {
 		text += "一式"
 	}
 	text += "，已記入武學。"
-	if p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, jyproto.SanitizeForBig5(text)); err == nil {
-		_ = c.send(0x14, p)
-	}
+	_ = c.sendPossessionChange(jyproto.DialogSubSystem, text)
 
 	// 关键：整表重发一次「已学武学」（0xAA + 0x70），否则客户端面板与
 	// 消点窗口右栏都不会出现刚学到的武功（见 skillsync.go）。
@@ -539,13 +537,8 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 	c.log.Printf("[#%d] 执行事件 map=%d id=%d「%s」→ %s", c.id, e.Key.MapID, e.Key.EventID, e.Name, text)
 
 	// 反馈走 0x14 sub=3（系统讯息，已实测可显示）
-	safe := jyproto.SanitizeForBig5(text)
-	if p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, safe); err == nil {
-		if err := c.send(0x14, p); err != nil {
-			c.log.Printf("[#%d] 事件反馈发送失败: %v", c.id, err)
-		}
-	} else {
-		c.log.Printf("[#%d] 事件反馈构造失败: %v", c.id, err)
+	if err := c.sendPossessionChange(jyproto.DialogSubSystem, text); err != nil {
+		c.log.Printf("[#%d] 事件反馈发送失败: %v", c.id, err)
 	}
 }
 
@@ -789,6 +782,16 @@ func parseClick6B(args []byte) clickReq {
 	for off := 19; off+1 < len(args); off += 2 {
 		r.List = append(r.List, uint16(args[off])|uint16(args[off+1])<<8)
 	}
+	// 末位 u16 是协议尾巴，不是选项。
+	//
+	// 2026-12-05 官服 L1（clearpoint_reference.log #807/#849）：
+	//   @19 起 [4,6,0x049C] / [5,7,8,0x049C]，尾巴 0x049C 必须丢，
+	//   官服 0x7D 只回 [6] / [7,8]。
+	// 私服旧帧尾巴是 0（[2,3,6,0] 等），旧代码靠"trim trailing zero"碰巧 works；
+	// 官服尾巴非 0 时那个写法会把 0x049C 当成一个选项多发。
+	if len(r.List) > 0 {
+		r.List = r.List[:len(r.List)-1]
+	}
 	for len(r.List) > 0 && r.List[len(r.List)-1] == 0 {
 		r.List = r.List[:len(r.List)-1]
 	}
@@ -949,10 +952,14 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 
 	// 收费事件用「结果」里的标记记录已付费状态（原表条件列全空）。
 	// 标记已经存在就直接返回，不再扣第二遍钱。
+	//
+	// 2026-12-05 修正：官方/私服的真实流程是「客户端识别到标记后走另一棵对话树，
+	// 根本不会发原付款页的 0x6B」，所以这里**不发任何提示**。
+	// 旧版发的「已繳費，無需重複繳納。」是自造文本，官服没有，已删除。
+	// 本分支只作为账本侧的最后一道保险：即使客户端因状态不同步误发付款页，也只跳过扣款。
 	if markID, ok := paidMarkOf(e); ok && marks[markID] != 0 {
-		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：标记 %d 已存在，跳过重复收费",
+		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：标记 %d 已存在，跳过重复收费（不发提示）",
 			c.id, mapID, pageID, markID)
-		c.sendSysText("【" + e.Name + "】已繳費，無需重複繳納。")
 		return
 	}
 
@@ -973,11 +980,23 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 		c.moneyNow = v
 	}
 	money = c.moneyNow
+	// 找出本次「新获得」的标记（写入前为 0、写入后非 0）。已存在的标记
+	// 说明客户端本地也早有了，不必再同步——真机也只有新号首次付费才发。
+	newMarks := make([]uint32, 0, len(st.Marks))
+	for id, v := range st.Marks {
+		if v != 0 && marks[uint32(id)] == 0 {
+			newMarks = append(newMarks, uint32(id))
+		}
+	}
 	c.mu.Unlock()
 
 	c.log.Printf("[#%d] 执行事件 map=%d 页=%d → %s（余 %d 两）", c.id, mapID, pageID, text, money)
-	// 私服真机顺序：末级点击先来一条 0x7B（客户端靠它刷新金钱显示），再来文本。
+	// 私服真机顺序：末级点击先来一条 0x7B（客户端靠它刷新金钱显示），
+	// 再走 0x14 sub=08 的持有物变更（金钱/标记），最后是事件文本。
 	_ = c.sendAttrRefresh(map[string]int{"金钱": money})
+	for _, id := range newMarks {
+		c.sendMarkGain(id)
+	}
 	c.sendSysText(text)
 }
 
@@ -1370,12 +1389,30 @@ func (c *Conn) sendDialogID(id uint16, tag string) {
 
 // sendSysMsg 发一条系统讯息（0x14 副通道），自动做 Big5 规范化。
 func (c *Conn) sendSysMsg(text string) {
-	msg := jyproto.SanitizeForBig5(text)
-	if msg == "" {
+	_ = c.sendPossessionChange(jyproto.DialogSubSystem, text)
+}
+
+// sendMarkGain 把「得到標記﹕<标记名> 」写进 0x14 sub=08 通道（持有物变更）。
+//
+// 私服新号首次付费真帧（2026-12-05 14:21:32，map=0x051F 页6）：
+//   14 08 b1 6f a8 ec bc d0 b0 4f a1 52 a6 e8 ae 4c aa 5a c0 5d bc d0 b0 4f 20
+//   =「得到標記﹕西夏武館標記 」（标记表里名字自带尾空格）。
+// 客户端收到后把标记写进本地，对话树翻到已付费分支，之后不再发付款页 0x6B。
+//
+// 证据：L3 私服真帧；用户总结「0x14 是玩家物品改变，标记也是一种物品」。
+// 之前以为 0x14 不传标记，是因为抓的都是已付费账号——标记早就在客户端本地，
+// 服务端自然不会重发；只有新号首次写入时才看得到这条帧。
+func (c *Conn) sendMarkGain(markID uint32) {
+	if setup.tables == nil || setup.tables.Marks == nil {
 		return
 	}
-	if p, e := jyproto.BuildDialog14(jyproto.DialogSubSystem, msg); e == nil {
-		_ = c.send(0x14, p)
+	m := setup.tables.Marks[markID]
+	if m == nil || m.Name == "" {
+		c.log.Printf("[#%d] 标记 %d 在标记表里无名字，跳过 0x14 同步", c.id, markID)
+		return
+	}
+	if err := c.sendPossessionChange(jyproto.DialogSubItemChange, "得到標記﹕"+m.Name); err != nil {
+		c.log.Printf("[#%d] 标记 %d 同步失败: %v", c.id, markID, err)
 	}
 }
 

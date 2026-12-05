@@ -23,6 +23,13 @@ const (
 	DialogSubBinary = 0x04 // 4 个 u32，非文本
 	DialogSubSystem = 0x03 // 系统讯息（含时间、点数等）
 	DialogSubNotice = 0x06 // 公告 / 事件提示
+
+	// 0x08 = 玩家「持有物」变更：金钱、标记都走这条通道。
+	// 私服新号首次付费真帧（2026-12-05 14:21:32）：
+	//   08 aa f7 bf fa a7 ef c5 dc a1 54           =「金錢改變﹗」
+	//   08 b1 6f a8 ec bc d0 b0 4f a1 52 a6 e8 ... =「得到標記﹕西夏武館標記 」
+	// 客户端收到「得到標記」后把标记写进本地状态，对话树翻转到已付费分支。
+	DialogSubItemChange = 0x08
 )
 
 // 0xA9 的子命令（按 handler 布局；sub=2 未在抓包中出现）。
