@@ -327,8 +327,14 @@ func (c *Conn) sendVitals(v vitals) error {
 // 用户 20:49 真帧里登录 0x7B 精=25 面板却显示 0，tick 重发才显示。
 //
 // 上限值必须取账本：0x1E 模板精上限 260，账本被消点抬到 1060，用模板值面板会归零。
-func (c *Conn) sendLoginVitalsBurst() {
-	v := c.vSnapshot()
+// vitalsBurstFrames 构造官服 #86/#87/#88 那组帧的字节：
+//   - 两帧逐字节相同的 48B 八项全量（上限/当前成对交错 15..1C）
+//   - 一帧 24B 纯当前四项（16/18/1A/1B）
+//
+// 值一律取账本快照，不用 0x1E 模板值。登录补发与消点回填共用这组字节，
+// 两者面对的是同一个客户端 bug：上限帧与当前值帧分开发时，客户端会在
+// 处理上限变化后把当前值缓存清掉，必须让「上限+当前」在同一帧内原子到达。
+func vitalsBurstFrames(v vitals) [][]byte {
 	full := buildAttrAck7B(
 		AttrEntry{ID: AttrIDJingMax, Value: int64(v.JingMax)},
 		AttrEntry{ID: AttrIDJing, Value: int64(v.Jing)},
@@ -345,16 +351,41 @@ func (c *Conn) sendLoginVitalsBurst() {
 		AttrEntry{ID: AttrIDShen, Value: int64(v.Shen)},
 		AttrEntry{ID: AttrIDNei, Value: int64(v.Nei)},
 	)
-	// 官服 #86 = #87 逐字节相同：连发两遍，让客户端初始化早期吞掉第一遍。
-	for i := 0; i < 2; i++ {
-		if err := c.send(cmdAttr7B, full); err != nil {
-			c.log.Printf("[#%d] 登录补发八项全量 0x7B 第 %d 帧失败: %v", c.id, i+1, err)
+	// 官服 #86 = #87 逐字节相同：连发两遍，让客户端早期吞掉第一遍。
+	return [][]byte{full, full, cur}
+}
+
+// sendVitalsBurst 把 vitalsBurstFrames 的三帧发出去。
+func (c *Conn) sendVitalsBurst(v vitals) {
+	frames := vitalsBurstFrames(v)
+	for i, frame := range frames {
+		if err := c.send(cmdAttr7B, frame); err != nil {
+			c.log.Printf("[#%d] 补发精气神 0x7B 第 %d 帧失败: %v", c.id, i+1, err)
 		}
 	}
-	if err := c.send(cmdAttr7B, cur); err != nil {
-		c.log.Printf("[#%d] 登录补发当前四项 0x7B 失败: %v", c.id, err)
-	}
+}
+
+func (c *Conn) sendLoginVitalsBurst() {
+	v := c.vSnapshot()
+	c.sendVitalsBurst(v)
 	c.log.Printf("[#%d] 登录 0x31 后补发精气神：%s（2×48B 全量 + 1×24B 当前）", c.id, describeVitals(v))
+}
+
+// sendLearnVitalsBurst 消点成功后回填当前值（文档 72 §21）。
+//
+// 用户 2026-12-04 21:22 真帧：0x68(精65) → 0x7B 当前值(精65) → 4×0x7B 上限，
+// 客户端面板精被清空成 0，直到 15s 后 tick 再发一帧当前值(精70)才回填。
+// 当前值帧与 tick 帧格式完全相同（36B 六项），唯一差别是消点后面跟了 4 帧上限。
+// 官服/私服不暴露此问题，是因为它们的精在消点时恰好等于客户端本地值
+// （官服 52→45 扣 7、私服恒 210 满值），本服按用户要求魔改成「消点不扣精」后
+// 账本精 65 与客户端本地估算不一致，才触发。
+//
+// 修复照搬官服登录 #86/#87/#88 的形态：把「上限+当前」打包进同一帧原子下发，
+// 连发两遍做吞帧容错；调用点必须在 applyLearnCaps 的 4 帧上限**之后**。
+func (c *Conn) sendLearnVitalsBurst() {
+	v := c.vSnapshot()
+	c.sendVitalsBurst(v)
+	c.log.Printf("[#%d] 消点上限帧后回填精气神：%s（2×48B 全量 + 1×24B 当前）", c.id, describeVitals(v))
 }
 
 // sendVitalsCaps 按真服格式下发四项上限：**每帧 0x7B 只带一个 attr（6 字节）**，共 4 帧。

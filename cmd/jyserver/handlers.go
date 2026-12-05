@@ -379,10 +379,11 @@ func handleLearn5E(c *Conn, args []byte) {
 		//
 		// 客户端在点消点时会本地扣精且不上报（文档 48），所以只靠 0x68 的末字段
 		// 不足以让面板回到真实值 —— 用户实测 1000+ 精消 1 点面板就见底。
-		// 补一帧当前值 0x7B，用服务端账本覆盖客户端的本地估算。
-		if err := c.sendVitals(ja); err != nil {
-			c.log.Printf("[#%d] 消点后同步当前值 0x7B 失败: %v", c.id, err)
-		}
+		//
+		// 回填帧必须在 applyLearnCaps 的 4 帧上限**之后**发（文档 72 §21）：
+		// 21:22 真帧里当前值帧在上限帧之前发，客户端处理上限变化后把当前值清成 0，
+		// 直到 15s tick 重发才恢复。改为官服登录 #86/#87/#88 同款 2×48B 全量 + 24B 当前，
+		// 让「上限+当前」在同一帧原子到达，连发两遍做吞帧容错。
 		c.log.Printf("[#%d] 消点不扣精/神 %s（%s模型，投 %d 点）：精 %d 神 %d 不变",
 			c.id, tgt.SkillName, costSrc, pts, ja.Jing, ja.Shen)
 	} else {
@@ -394,6 +395,13 @@ func handleLearn5E(c *Conn, args []byte) {
 	// 直接抬高精/气/神/内力上限，0x68 之后按真服格式回 4 帧单 attr 0x7B。
 	// 只抬上限、不补当前值。必须在 saveNow 之前，让新上限随这次消点一起落库。
 	c.applyLearnCaps(skill, cur, next)
+
+	// 免费魔改路径的权威回填：必须放在 applyLearnCaps 的 4 帧上限之后，
+	// 否则客户端处理上限变化时会把先到的当前值清成 0（文档 72 §21）。
+	// 扣精路径（jCost>0）照官服 21:03 样本只回 0x68，不额外推 0x7B。
+	if jCost == 0 && sCost == 0 {
+		c.sendLearnVitalsBurst()
+	}
 
 	// 消点结果立刻落库（等级 + 熟练度 + 剩余学点 + 新上限都在 evState 里）。
 	c.saveNow("消点")
@@ -878,6 +886,28 @@ func moneyCost(e *jyevents.Event) int {
 	return need
 }
 
+// paidMarkOf 返回收费事件里表示「已付费」的标记 id。
+// 私服事件表把 属:金钱:-N 与 标记:xxxx:1 写在同一条结果里，
+// 而「需要条件/排斥条件」两列全空（1311/6、2824/3、3311/24 都是这样），
+// 所以必须由代码识别这个组合：否则每点一次末级都会被扣一遍钱。
+// 用户 21:35 实测 2824/3 连点四次、300 两被扣四次。
+func paidMarkOf(e *jyevents.Event) (uint32, bool) {
+	if moneyCost(e) <= 0 {
+		return 0, false
+	}
+	for _, a := range e.Actions {
+		if a.Kind != "标记" || len(a.Args) < 1 {
+			continue
+		}
+		id, err := strconv.ParseUint(strings.TrimSpace(a.Args[0]), 10, 32)
+		if err != nil {
+			continue
+		}
+		return uint32(id), true
+	}
+	return 0, false
+}
+
 // execClickEvent 在末级点击（@16==0）时执行 (地图, 页id) 对应的事件表条目。
 //
 // 私服真机对照（西夏 1311 @6=6 → 0x7B + 文本 + 0x7D）：末级点击的副作用
@@ -914,6 +944,15 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	if ok, why := e.Check(jyevents.CondCtx{Money: int64(money), Marks: marks}); !ok {
 		c.log.Printf("[#%d] 末级点击 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
 		c.sendSysText("【" + e.Name + "】" + why)
+		return
+	}
+
+	// 收费事件用「结果」里的标记记录已付费状态（原表条件列全空）。
+	// 标记已经存在就直接返回，不再扣第二遍钱。
+	if markID, ok := paidMarkOf(e); ok && marks[markID] != 0 {
+		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：标记 %d 已存在，跳过重复收费",
+			c.id, mapID, pageID, markID)
+		c.sendSysText("【" + e.Name + "】已繳費，無需重複繳納。")
 		return
 	}
 

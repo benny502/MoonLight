@@ -76,9 +76,18 @@ func TestLearn5ECallsSendSkillList(t *testing.T) {
 			"同一会话内消点学到的武功不会进客户端 0xAA/0x70 表（文档 72 §13）")
 	}
 	// 2026-12-04：私服魔改为「消点不扣精」后，客户端本地扣的精不会上报，
-	// 服务端必须在成功路径上回一帧权威当前值，否则面板会被客户端自己扣到 0。
-	if !strings.Contains(body, "c.sendVitals(ja)") {
-		t.Fatal("handleLearn5E 免费消点路径未调用 c.sendVitals(ja)：" +
+	// 服务端必须在成功路径上回权威当前值，否则面板会被客户端自己扣到 0。
+	// §21 修正：回填帧必须走 sendLearnVitalsBurst（官服 2×48B 全量 + 24B 当前），
+	// 且调用点在 applyLearnCaps 的 4 帧上限之后 —— 单帧 sendVitals 会在上限帧前发，
+	// 客户端处理上限变化后把当前值清成 0（用户实测 21:22）。
+	if !strings.Contains(body, "c.sendLearnVitalsBurst()") {
+		t.Fatal("handleLearn5E 免费消点路径未调用 c.sendLearnVitalsBurst()：" +
 			"客户端面板精会停留在本地扣减后的值（用户实测 1000+ 精消 1 点见底）")
+	}
+	applyIdx := strings.Index(body, "c.applyLearnCaps(")
+	refillIdx := strings.Index(body, "c.sendLearnVitalsBurst()")
+	if applyIdx < 0 || refillIdx < 0 || refillIdx < applyIdx {
+		t.Fatal("sendLearnVitalsBurst 必须在 applyLearnCaps 之后：" +
+			"上限帧后到的当前值帧会被客户端用来刷新面板（文档 72 §21）")
 	}
 }

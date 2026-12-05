@@ -242,7 +242,9 @@ func itemDurability(itemID uint16) byte {
 
 // sendSysText 发 S→C 0x1A：系统栏文本（前缀 0x64 + Big5）。
 func (c *Conn) sendSysText(s string) {
-	b, err := jyproto.ToBig5(s)
+	// 事件表/师傅表的文本是简体（「金钱」），Big5 表只有繁体（「金錢」）。
+	// 这里必须先简→繁，否则整条 0x1A 系统提示会被丢弃（21:23 实测报错）。
+	b, err := jyproto.ToBig5(jyproto.SanitizeForBig5(s))
 	if err != nil {
 		c.log.Printf("[#%d] 0x1A 文本转 Big5 失败：%v", c.id, err)
 		return

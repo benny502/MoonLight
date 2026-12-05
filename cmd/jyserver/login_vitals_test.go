@@ -95,6 +95,46 @@ func TestLoginVitalsBurstUsesLedger(t *testing.T) {
 	}
 }
 
+// TestLearnVitalsBurstFrames 消点回填必须复用官服登录 #86/#87/#88 的帧形态：
+// 2 帧逐字节相同的 48B 八项全量 + 1 帧 24B 当前，且值取账本（文档 72 §21）。
+func TestLearnVitalsBurstFrames(t *testing.T) {
+	c, sock, done := withBurstConn(t)
+	defer done()
+
+	c.sendLearnVitalsBurst()
+
+	frames := framesByCmd(sock, cmdAttr7B)
+	if len(frames) != 3 || len(frames[0]) != 48 || len(frames[1]) != 48 || len(frames[2]) != 24 {
+		t.Fatalf("消点回填应为 48/48/24 三帧，实际 %d 帧 %v", len(frames), frameLens(frames))
+	}
+	if !bytes.Equal(frames[0], frames[1]) {
+		t.Fatalf("两帧全量应逐字节相同（吞帧容错），实际\n#1 % X\n#2 % X", frames[0], frames[1])
+	}
+	u32 := func(b []byte) int {
+		return int(b[0]) | int(b[1])<<8 | int(b[2])<<16 | int(b[3])<<24
+	}
+	// 账本精 25、精上限 1060（withBurstConn 设定），全量帧第 0/1 项即上限/当前。
+	if got := u32(frames[0][2:6]); got != 1060 {
+		t.Fatalf("消点回填精上限应取账本 1060，实际 %d", got)
+	}
+	if got := u32(frames[0][8:12]); got != 25 {
+		t.Fatalf("消点回填当前精应取账本 25，实际 %d", got)
+	}
+	// 当前帧首项 0x16 也必须是账本当前精。
+	if got := u32(frames[2][2:6]); got != 25 {
+		t.Fatalf("消点回填当前帧精应为 25，实际 %d", got)
+	}
+}
+
+// frameLens 仅用于测试失败信息。
+func frameLens(frames [][]byte) []int {
+	out := make([]int, len(frames))
+	for i, f := range frames {
+		out[i] = len(f)
+	}
+	return out
+}
+
 // TestLoginVitalsBurstByteExact 用官服 #86 的字节形态钉死：15 01 2F 01 00 00 = 精上限 303。
 func TestLoginVitalsBurstByteExact(t *testing.T) {
 	c, sock, done := withBurstConn(t)
