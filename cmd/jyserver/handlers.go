@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1099,6 +1100,9 @@ func handleReady(c *Conn, args []byte) {
 	// + 一帧 24B 当前值（#86/#87/#88），客户端 C→S 0x31 回包还要晚 424ms。
 	// 补发锚点必须是这里的服务端 0x31，不能是客户端回包（详见 vitals.go sendLoginVitalsBurst）。
 	c.sendLoginVitalsBurst()
+	// 存档已有标记要同步给客户端：客户端本地标记重登即空，不发就会走付款分支
+	// （paidMarkOf 只在账本侧拦扣钱，改不了客户端对话树）。见 sendLoginMarks。
+	c.sendLoginMarks()
 	// 登录探针（实验开关，默认空）：登录末尾按序下发额外帧，用于 A/B 定位
 	// 「官服客户端不发暗雷」到底是登录期哪个配置帧造成的。见 parseLoginProbe。
 	c.sendLoginProbe()
@@ -1413,6 +1417,38 @@ func (c *Conn) sendMarkGain(markID uint32) {
 	}
 	if err := c.sendPossessionChange(jyproto.DialogSubItemChange, "得到標記﹕"+m.Name); err != nil {
 		c.log.Printf("[#%d] 标记 %d 同步失败: %v", c.id, markID, err)
+	}
+}
+
+// sendLoginMarks 登录时把服务端存档里**已有**的标记同步给客户端。
+//
+// 为什么需要：客户端的本地标记只在会话内有效，重登即空；而我们的服务端存档
+// 保留了标记。登录流程原本不发标记，于是「存档已付费、客户端却没标记」的账号
+// 会继续走付款对话树——即使 paidMarkOf 已在账本侧拦住重复扣钱（2026-12-05
+// 15:46 实测：日志显示跳过收费，界面仍弹出 300 两付款页）。
+//
+// 帧格式复用 sendMarkGain 的 0x14 sub=08「得到標記﹕<名> 」——私服付费真帧已
+// 证明客户端认这条通道并翻转分支。登录期重发属工程补齐：官服已付费账号登录
+// 的 L1 抓包里没有这类帧（客户端本地已有），但我们的客户端本地是空的，必须补。
+// 按证据分级不宣称官服逐字节同构，只保证「接得住客户端」。
+//
+// 排序只为日志/测试确定性，协议不要求顺序。
+func (c *Conn) sendLoginMarks() {
+	if c.evState == nil {
+		return
+	}
+	ids := make([]uint32, 0, len(c.evState.Marks))
+	for id, v := range c.evState.Marks {
+		if v != 0 {
+			ids = append(ids, uint32(id))
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		c.sendMarkGain(id)
+	}
+	if len(ids) > 0 {
+		c.log.Printf("[#%d] 登录标记同步：遍历 %d 个已有标记（0x14 sub=08；无名字的表项会跳过）", c.id, len(ids))
 	}
 }
 

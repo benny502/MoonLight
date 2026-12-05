@@ -69,6 +69,69 @@ func TestSendPossessionChangeKeepsSub(t *testing.T) {
 	}
 }
 
+// 存档已有标记（本账号重登）必须在登录期同步：客户端本地标记为空时，
+// 不发这帧就会继续弹 300 两付款页。用真帧字节钉死 50505 的同步载荷。
+func TestSendLoginMarksSyncsSavedMarks(t *testing.T) {
+	oldTables := setup.tables
+	setup.tables = &jydata.Tables{Marks: map[uint32]*jydata.Mark{
+		50058: {ID: 50058, Name: "西夏武馆标记 "},
+		50505: {ID: 50505, Name: "京城武馆标记 "},
+	}}
+	defer func() { setup.tables = oldTables }()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Marks[50058] = 1
+	c.evState.Marks[50505] = 1
+	c.evState.Marks[60000] = 0 // 零值不算持有，跳过
+	c.sendLoginMarks()
+
+	frames := framesByCmd(sock, 0x14)
+	if len(frames) != 2 {
+		t.Fatalf("两个非零标记应发 2 帧，实际 %d", len(frames))
+	}
+	// ids 排序：50058 在前，50505 在后。
+	want50058 := []byte{
+		0x08, 0xb1, 0x6f, 0xa8, 0xec, 0xbc, 0xd0, 0xb0, 0x4f, 0xa1, 0x52,
+		0xa6, 0xe8, 0xae, 0x4c, 0xaa, 0x5a, 0xc0, 0x5d, 0xbc, 0xd0, 0xb0, 0x4f, 0x20,
+	}
+	if !bytes.Equal(frames[0], want50058) {
+		t.Fatalf("50058 同步帧与真帧不符：got=% X，want=% X", frames[0], want50058)
+	}
+	// 京城武館標記 的 Big5 载荷（ParseDialog14 返回原始 Big5 字节，不是 UTF-8）。
+	want50505 := []byte{
+		0x08, 0xb1, 0x6f, 0xa8, 0xec, 0xbc, 0xd0, 0xb0, 0x4f, 0xa1, 0x52,
+		0xa8, 0xca, 0xab, 0xb0, 0xaa, 0x5a, 0xc0, 0x5d, 0xbc, 0xd0, 0xb0, 0x4f, 0x20,
+	}
+	if !bytes.Equal(frames[1], want50505) {
+		t.Fatalf("50505 同步帧不符：got=% X，want=% X", frames[1], want50505)
+	}
+	sub, _, err := jyproto.ParseDialog14(frames[1])
+	if err != nil || sub != jyproto.DialogSubItemChange {
+		t.Fatalf("50505 sub 应为 0x08，实际 sub=%02X err=%v", sub, err)
+	}
+}
+
+// 空状态/无表要安全跳过，不产生任何 0x14。
+func TestSendLoginMarksNoop(t *testing.T) {
+	oldTables := setup.tables
+	setup.tables = nil
+	defer func() { setup.tables = oldTables }()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.sendLoginMarks() // evState 为 nil
+	c.evState = jyevents.NewState()
+	c.sendLoginMarks() // 空 Marks
+	c.evState.Marks[50505] = 1
+	c.sendLoginMarks() // 表为 nil
+
+	if n := len(framesByCmd(sock, 0x14)); n != 0 {
+		t.Fatalf("不应发任何 0x14，实际 %d 帧", n)
+	}
+}
+
 // 标记表里查不到名字时不自造文本，也不发帧。
 func TestSendMarkGainUnknownMark(t *testing.T) {
 	oldTables := setup.tables
