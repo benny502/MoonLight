@@ -10,8 +10,10 @@ import (
 )
 
 // 私服新号首次付费真帧（2026-12-05 14:21:32，map=0x051F 页6）：
-//   14 08 b1 6f a8 ec bc d0 b0 4f a1 52 a6 e8 ae 4c aa 5a c0 5d bc d0 b0 4f 20
-//   =「得到標記﹕西夏武館標記 」
+//
+//	14 08 b1 6f a8 ec bc d0 b0 4f a1 52 a6 e8 ae 4c aa 5a c0 5d bc d0 b0 4f 20
+//	=「得到標記﹕西夏武館標記 」
+//
 // 标记表的名字自带尾空格（50058:西夏武馆标记 ），简→繁后正好对上真帧。
 func TestSendMarkGainRealWire(t *testing.T) {
 	oldTables := setup.tables
@@ -69,8 +71,9 @@ func TestSendPossessionChangeKeepsSub(t *testing.T) {
 	}
 }
 
-// 存档已有标记（本账号重登）必须在登录期同步：客户端本地标记为空时，
-// 不发这帧就会继续弹 300 两付款页。用真帧字节钉死 50505 的同步载荷。
+// 登录标记同步只对**非物品载体**的标记发 0x14 文本（如西夏武馆 50058）。
+// 50505 已改由 0x1E 物品区承载（文档72 §35），不再发 0x14——真机证明
+// 0x14 sub=08 只是提示文本，两轮补发都翻不了对话树。
 func TestSendLoginMarksSyncsSavedMarks(t *testing.T) {
 	oldTables := setup.tables
 	setup.tables = &jydata.Tables{Marks: map[uint32]*jydata.Mark{
@@ -88,10 +91,10 @@ func TestSendLoginMarksSyncsSavedMarks(t *testing.T) {
 	c.sendLoginMarks()
 
 	frames := framesByCmd(sock, 0x14)
-	if len(frames) != 2 {
-		t.Fatalf("两个非零标记应发 2 帧，实际 %d", len(frames))
+	// 只有 50058 走 0x14；50505 由 0x1E 物品区承载，不应再发文本。
+	if len(frames) != 1 {
+		t.Fatalf("应只发 1 帧 0x14（50058），实际 %d", len(frames))
 	}
-	// ids 排序：50058 在前，50505 在后。
 	want50058 := []byte{
 		0x08, 0xb1, 0x6f, 0xa8, 0xec, 0xbc, 0xd0, 0xb0, 0x4f, 0xa1, 0x52,
 		0xa6, 0xe8, 0xae, 0x4c, 0xaa, 0x5a, 0xc0, 0x5d, 0xbc, 0xd0, 0xb0, 0x4f, 0x20,
@@ -99,17 +102,28 @@ func TestSendLoginMarksSyncsSavedMarks(t *testing.T) {
 	if !bytes.Equal(frames[0], want50058) {
 		t.Fatalf("50058 同步帧与真帧不符：got=% X，want=% X", frames[0], want50058)
 	}
-	// 京城武館標記 的 Big5 载荷（ParseDialog14 返回原始 Big5 字节，不是 UTF-8）。
-	want50505 := []byte{
-		0x08, 0xb1, 0x6f, 0xa8, 0xec, 0xbc, 0xd0, 0xb0, 0x4f, 0xa1, 0x52,
-		0xa8, 0xca, 0xab, 0xb0, 0xaa, 0x5a, 0xc0, 0x5d, 0xbc, 0xd0, 0xb0, 0x4f, 0x20,
-	}
-	if !bytes.Equal(frames[1], want50505) {
-		t.Fatalf("50505 同步帧不符：got=% X，want=% X", frames[1], want50505)
-	}
-	sub, _, err := jyproto.ParseDialog14(frames[1])
-	if err != nil || sub != jyproto.DialogSubItemChange {
-		t.Fatalf("50505 sub 应为 0x08，实际 sub=%02X err=%v", sub, err)
+}
+
+// C→S 0x31 后不再补发 50505 的 0x14 文本：它由登录 0x1E 物品区承载。
+// 这里断言 handleClientInit 不产生任何 0x14（无其它标记时）。
+func TestClientInitResendsSavedMarks(t *testing.T) {
+	oldTables := setup.tables
+	setup.tables = &jydata.Tables{Marks: map[uint32]*jydata.Mark{
+		50505: {ID: 50505, Name: "京城武馆标记 "},
+	}}
+	defer func() { setup.tables = oldTables }()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Marks[50505] = 1
+	c.lastMap = 2824
+	c.lastX, c.lastY = 670, 470
+
+	handleClientInit(c, []byte{0x00})
+
+	if n := len(framesByCmd(sock, 0x14)); n != 0 {
+		t.Fatalf("50505 不应再走 0x14 文本补发，实际 %d 帧", n)
 	}
 }
 
@@ -168,17 +182,25 @@ func TestPaidEventSyncsMarkOnce(t *testing.T) {
 	c.moneyNow, c.moneyInit = 1000, true
 
 	c.execClickEvent(2824, 3)
-	frames := framesByCmd(sock, 0x14)
+	// 官服首次付费真帧：0x7B 金钱 → 0x77 [50505][C8][01]，无 0x14 文本。
+	frames := framesByCmd(sock, 0x77)
 	if len(frames) != 1 {
-		t.Fatalf("首次付费应发 1 帧标记同步 0x14，实际 %d", len(frames))
+		t.Fatalf("首次付费应发 1 帧 0x77 入包，实际 %d", len(frames))
+	}
+	want := []byte{0x49, 0xC5, 0x00, 0x00, 0xC8, 0x01}
+	if !bytes.Equal(frames[0], want) {
+		t.Fatalf("0x77 载荷与官服真帧不符：got=% X，want=% X", frames[0], want)
+	}
+	if n := len(framesByCmd(sock, 0x14)); n != 0 {
+		t.Fatalf("50505 不应发 0x14 文本，实际 %d 帧", n)
 	}
 	if c.evState.Marks[50505] != 1 {
 		t.Fatalf("标记 50505 应为 1，实际 %d", c.evState.Marks[50505])
 	}
 
-	// 客户端已有标记时走另一棵对话树；这里模拟异常重发，不能再同步一次。
+	// 客户端已有标记时走另一棵对话树；这里模拟异常重发，不能再发一次 0x77。
 	c.execClickEvent(2824, 3)
-	if after := len(framesByCmd(sock, 0x14)); after != 1 {
-		t.Fatalf("重复点击不应再发标记同步，0x14 帧数 1 → %d", after)
+	if after := len(framesByCmd(sock, 0x77)); after != 1 {
+		t.Fatalf("重复点击不应再发 0x77，帧数 1 → %d", after)
 	}
 }

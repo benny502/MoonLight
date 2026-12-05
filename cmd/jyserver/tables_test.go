@@ -58,6 +58,31 @@ func TestLoadTablesCounts(t *testing.T) {
 	}
 }
 
+// 标记名尾空格是协议语义：0x14 sub=08「得到標記﹕<名> 」末字节必须是 0x20，
+// 客户端按整串匹配本地标记表并翻转付费对话树（文档72 §25 真帧）。
+// 2026-12-05 重登仍付款的根因就是 loadMarks 的 cell() 把尾空格 TrimSpace 掉了。
+func TestLoadMarksKeepsTrailingSpace(t *testing.T) {
+	tbl, err := loadTables("data")
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	for _, tc := range []struct {
+		id   uint32
+		want string
+	}{
+		{50058, "西夏武馆标记 "}, // 真帧对照项
+		{50505, "京城武馆标记 "}, // 本账号拜师付费标记
+	} {
+		m := tbl.Marks[tc.id]
+		if m == nil {
+			t.Fatalf("标记 %d 未载入", tc.id)
+		}
+		if m.Name != tc.want {
+			t.Errorf("标记 %d 名称 %q，期望 %q（尾空格必须保留）", tc.id, m.Name, tc.want)
+		}
+	}
+}
+
 // S1 审计结论：私服标记与物品共用 ID 池。
 func TestItemExistsSharedIDPool(t *testing.T) {
 	var tbl *jydata.Tables // nil 安全

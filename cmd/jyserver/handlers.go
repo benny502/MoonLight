@@ -65,6 +65,10 @@ const (
 	cmdReply88    = 0x88 // 实测：点实体后服务端唯一的响应（6 字节，无文本）
 )
 
+// markJingchengWuguan 是京城武馆 300 两拜师费写入的标记（事件 2824/3）。
+// 与 main.go 里历史常量 markAdmitted(50564) 不同：50505 才是用户存档里实际持有的那个。
+const markJingchengWuguan uint32 = 50505
+
 // handleMove06 处理 cmd=0x06 —— 客户端移动报点。
 //
 // 官服抓包实测格式（12 字节）：
@@ -822,6 +826,55 @@ func buildPage7D(pageID uint16, opts []uint16) []byte {
 	return pkt
 }
 
+// paidBranchPage 把「未拜师树」的 0x6B 页改写成官服 L1 已拜师树。
+//
+// ⚠️ DEPRECATED（2026-12-05 18:20，文档72 §34/§35）：本函数已不再被 handleClick6B
+// 调用。官服真帧证明服务端只回显 0x6B 请求的页，对话树由客户端本地持有物列表决定：
+// 50505 通过 0x77 入包（付款当场）/ 0x1E 物品区（重登）写入。0x7D 改写只是表现层
+// workaround，页4 能显示但点「我想学武」客户端仍发页1，已推翻。保留仅供旧测试编译。
+//
+// 定案证据（clearpoint_reference.log 21:03，账号已带 50505）：
+//
+//	C→S 0x6B 页4 → S→C 0x7D 04 00 06 00
+//	C→S 0x6B 页5 → S→C 0x7D 05 00 07 00 08 00
+//
+// 本服存档号 101750 的客户端本地没有标记，重登后仍从 0x6B 页1→2→3 走付款树，
+// 即便两轮 0x14 sub=08 标记同步也不翻树。于是服务端在 0x6B→0x7D 处改写：
+// 页1「恳准拜师」→ 页4「我想跟师父学武」（只需选项6）；
+// 页2/页3（付款确认）→ 页5 学习入口（选项7/8）。
+//
+// 只在 map=2824 且标记 50505 非 0 时生效，cfg.PaidBranchByMark 可关掉回落旧行为。
+// 不执行 (2824,3) 收费事件——那一步本就不该发生；账本侧 paidMarkOf 仍保留兜底。
+//
+// 2026-12-05 17:12 修正（文档 72 §30）：页4 显示成功，但客户端点「我想学武」
+// 后**仍发 0x6B 页1**（seq 由 04 递增到 07，列表还是 [0 1 1]，从未出现页5）。
+// 也就是说 0x7D 只改显示文本，不改客户端本地树。stage 由服务端记录：
+// 发过页4 之后的下一次页1 请求直接推进成页5（官服 L1 的 05 00 07 00 08 00）。
+func paidBranchPage(mapID uint16, req clickReq, hasMark bool, stage uint8) (uint16, []uint16, bool) {
+	if !hasMark || !cfg.PaidBranchByMark || mapID != 2824 {
+		return req.PageID, req.pageOptions(), false
+	}
+	switch req.PageID {
+	case 1:
+		// 客户端本地树永远停在页1；靠服务端推进状态区分「刚进对话」与「点了学武」。
+		if stage >= 1 {
+			return 5, []uint16{7, 8}, true
+		}
+		return 4, []uint16{6}, true
+	case 2, 3:
+		return 5, []uint16{7, 8}, true
+	case 4, 5:
+		// 客户端已经翻到已付费树：原样回显，但必须压住 (2824,5) 的拜师收费事件。
+		// 否则玩家点「我想跟师父学武」那一下会被事件表当成第一次拜师再扣 300。
+		return req.PageID, req.pageOptions(), true
+	default:
+		return req.PageID, req.pageOptions(), false
+	}
+}
+
+// paidTreeStageTTL 超过这个时间没再推进，视为玩家重新点 NPC，从页4重新走。
+const paidTreeStageTTL = 60 * time.Second
+
 // handleClick6B 处理 cmd=0x6B —— 点 NPC，或选中某一项对话选项。
 //
 // 2026-11-28 定案（旧实现最大的错就在这里）：
@@ -850,28 +903,36 @@ func handleClick6B(c *Conn, args []byte) {
 		return
 	}
 
+	// 0x6B 永远原样回显客户端请求的页/选项（文档72 §34/§35）。
+	// 旧版 paidBranchPage/stage 改写 0x7D 是 workaround：官服服务端只回显，
+	// 对话树由客户端本地持有物列表决定——50505 已通过 0x77 入包 / 0x1E 物品区
+	// 在付款当场与重登时写入，客户端自己会发已付费树的页4/页5 请求。
+	replyPage := req.PageID
 	opts := req.pageOptions()
-	if len(opts) == 0 {
-		opts = []uint16{1, 1}
-	}
-	c.log.Printf("[#%d] 0x6B 选页：map=%d 页=%d 层级=%d 已走=%d 列表=%v → 选项 %v",
+	// ⚠️ 绝不能给空选项兜底 [1,1]（2026-12-05 18:30 官服 L1 定案，文档72 §36）。
+	// 官服在「不需要」这类末级点击（层级0、列表空）回的 0x7D 只有页ID：
+	//   C→S 0x6B 页31(49) 层级0 列表=[] → S→C 0x7D len=2 payload=31 00
+	// 客户端收到零选项就**关闭对话框**。旧代码兜底成 [1,1]，客户端把这两个
+	// 假选项渲染成菜单，跳回拜师页（用户 18:24 实测截图）。选项数必须如实回显。
+	c.log.Printf("[#%d] 0x6B 选页：map=%d 页=%d 层级=%d 已走=%d 列表=%v → 选项 %v（原样回显，文档72 §34/§36）",
 		c.id, req.MapID, req.PageID, req.Depth, req.PathN, req.List, opts)
 
 	// 官服在 0x6B 之后、0x7D 之前先发一条 0x82 状态=9。
 	c.sendAck82(0x09)
 
-	// 末级：先执行事件表（扣钱 / 给物品 / 打标记 + 0x7B 刷新），页面最后发。
+	// 末级：先执行事件表（扣钱 / 给物品 / 打标记 + 0x7B / 0x77 刷新），页面最后发。
+	// execClickEvent 内部的 paidMarkOf 检查会在标记已存在时跳过重复扣钱。
 	if isFinalClick(req.Depth) {
 		c.execClickEvent(req.MapID, req.PageID)
 	}
 
-	if err := c.send(cmdMenuAck7D, buildPage7D(req.PageID, opts)); err != nil {
+	if err := c.send(cmdMenuAck7D, buildPage7D(replyPage, opts)); err != nil {
 		c.log.Printf("[#%d] 回 0x7D 失败: %v", c.id, err)
 		return
 	}
 	c.mu.Lock()
 	c.menuSentAt = time.Now()
-	c.lastDlgID = req.PageID
+	c.lastDlgID = replyPage
 	c.mu.Unlock()
 }
 
@@ -995,7 +1056,14 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 私服真机顺序：末级点击先来一条 0x7B（客户端靠它刷新金钱显示），
 	// 再走 0x14 sub=08 的持有物变更（金钱/标记），最后是事件文本。
 	_ = c.sendAttrRefresh(map[string]int{"金钱": money})
+	// 官服真帧顺序（pay_snapshot.log 18:06:02）：
+	//   0x7B 金钱 → 0x77 标记入包 → 0x7D 对话页。
+	// 50505 这类有 L1 证据的标记走 0x77 物品入包，客户端据此当场翻对话树；
+	// 其它标记没有入包真帧，沿用 0x14 sub=08 文本提示。
 	for _, id := range newMarks {
+		if c.sendMarkItemIn(id) {
+			continue
+		}
 		c.sendMarkGain(id)
 	}
 	c.sendSysText(text)
@@ -1196,6 +1264,13 @@ func handleClientInit(c *Conn, args []byte) {
 	// 客户端真的能显示了，此刻用 0x6E 逐槽补发存档里的装备，重登才保持勾选。
 	// 真服是把 16 槽塞在 0x1E 里，但那是 1965 字节布局，Go 服 1413 模板不能套。
 	c.sendEquipSlotsOnLogin()
+
+	// 标记：50505 已由登录 0x1E 物品区承载（sendCharData 内 patchCharDataMarks），
+	// 官服 18:10 重登真帧只有那一次 0x1E，没有额外补发。0x14 sub=08 文本补发
+	// 实测两轮都翻不了对话树，已废弃（文档72 §34/§35）。
+	// 其它非物品载体标记（如西夏武馆 50058）仍沿用 0x14 文本，在此补发一次。
+	c.sendLoginMarks()
+
 	// 精气神补发不在这里：官服 17:49 抓包证明锚点是服务端 S→C 0x31（#55），
 	// 客户端 C→S 0x31 回包（#219）还要晚 424ms。补发已移到 handleReady 的 0x31 之后。
 }
@@ -1236,6 +1311,17 @@ func (c *Conn) sendCharData() {
 	if err != nil {
 		c.log.Printf("[#%d] 构造角色数据失败: %v", c.id, err)
 		return
+	}
+	// 重登时把存档里已有的标记写进 0x1E 物品区（文档72 §35）。
+	// 官服 18:10 重登真帧：50505 在 1493 字节包的 0x214 槽；Go 1413 模板物品区起点
+	// 同为 0x7，用按槽扫描找空槽写入，兼容两种长度。
+	c.mu.Lock()
+	st := c.evState
+	c.mu.Unlock()
+	if n, err := patchCharDataMarks(payload, st); err != nil {
+		c.log.Printf("[#%d] 0x1E 写入标记失败: %v", c.id, err)
+	} else if n > 0 {
+		c.log.Printf("[#%d] 0x1E 物品区写入 %d 个存档标记（重登后客户端据此翻对话树，文档72 §35）", c.id, n)
 	}
 	if err := c.send(cmdCharData, payload); err != nil {
 		c.log.Printf("[#%d] 发角色数据失败: %v", c.id, err)
@@ -1399,14 +1485,21 @@ func (c *Conn) sendSysMsg(text string) {
 // sendMarkGain 把「得到標記﹕<标记名> 」写进 0x14 sub=08 通道（持有物变更）。
 //
 // 私服新号首次付费真帧（2026-12-05 14:21:32，map=0x051F 页6）：
-//   14 08 b1 6f a8 ec bc d0 b0 4f a1 52 a6 e8 ae 4c aa 5a c0 5d bc d0 b0 4f 20
-//   =「得到標記﹕西夏武館標記 」（标记表里名字自带尾空格）。
+//
+//	14 08 b1 6f a8 ec bc d0 b0 4f a1 52 a6 e8 ae 4c aa 5a c0 5d bc d0 b0 4f 20
+//	=「得到標記﹕西夏武館標記 」（标记表里名字自带尾空格）。
+//
 // 客户端收到后把标记写进本地，对话树翻到已付费分支，之后不再发付款页 0x6B。
 //
 // 证据：L3 私服真帧；用户总结「0x14 是玩家物品改变，标记也是一种物品」。
 // 之前以为 0x14 不传标记，是因为抓的都是已付费账号——标记早就在客户端本地，
 // 服务端自然不会重发；只有新号首次写入时才看得到这条帧。
 func (c *Conn) sendMarkGain(markID uint32) {
+	// 50505 已由 0x77 物品入包承载（文档72 §34）。官服付款真帧只有 0x77，
+	// 没有配套的「得到標記」文本；再发 0x14 反而与官服不符。
+	if markAsItemID(markID) != 0 {
+		return
+	}
 	if setup.tables == nil || setup.tables.Marks == nil {
 		return
 	}

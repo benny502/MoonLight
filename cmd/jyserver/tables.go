@@ -250,11 +250,15 @@ func loadMarks(t *jydata.Tables, path string) error {
 		if len(row) < 2 || isHeader(row) {
 			continue
 		}
-		part := strings.SplitN(cell(row, 1), ":", 2)
-		if len(part) < 2 || u32(part[0]) == 0 {
+		// ⚠️ 名称的尾空格是协议语义的一部分，不能 TrimSpace。
+		// 真帧「得到標記﹕西夏武館標記 」末字节是 0x20（文档72 §25，私服新号首次付费 L3），
+		// 客户端按整串匹配本地标记表并翻转对话树；丢了尾空格就认不出，重登仍走付款页。
+		// cell() 会 TrimSpace 整格，所以这里直接取 row[1]，只对 id 部分做 trim。
+		part := strings.SplitN(row[1], ":", 2)
+		if len(part) < 2 || u32(strings.TrimSpace(part[0])) == 0 {
 			continue
 		}
-		m := &jydata.Mark{RowID: u32(cell(row, 0)), ID: u32(part[0]), Name: part[1]}
+		m := &jydata.Mark{RowID: u32(cell(row, 0)), ID: u32(strings.TrimSpace(part[0])), Name: part[1]}
 		if len(row) >= 3 {
 			m.Type = u32(cell(row, 2))
 		}

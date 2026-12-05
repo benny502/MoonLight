@@ -50,18 +50,18 @@ type serverConfig struct {
 	Source        string          // 实际读到的配置文件；空串表示全部走默认值
 
 	// 战斗消耗与状态恢复（文档 48）
-	TickSeconds    int  // 状态定时器间隔（秒），0 = 关闭
-	JingRegen      int  // 每拍回多少精（饱食 > 0 时）
-	QiRegen        int  // 每拍回多少气
-	ShenRegen      int  // 每拍回多少神
-	NeiRegen       int  // 每拍回多少内力
-	FoodDrain      int  // 每拍扣多少饱食
-	WaterDrain     int  // 每拍扣多少饮水
-	FoodAttrID     byte // 饱食的 0x7B attr id（文档 49 实测 0x34；0 = 不下发）
-	WaterAttrID    byte // 饮水的 0x7B attr id（文档 49 实测 0x36；0 = 不下发）
-	RestEnabled    bool // 客栈休息是否开启
-	RestFee        int  // 住店费用（两）
-	ItemUseCheck   bool // 吃药是否校验背包数量
+	TickSeconds  int  // 状态定时器间隔（秒），0 = 关闭
+	JingRegen    int  // 每拍回多少精（饱食 > 0 时）
+	QiRegen      int  // 每拍回多少气
+	ShenRegen    int  // 每拍回多少神
+	NeiRegen     int  // 每拍回多少内力
+	FoodDrain    int  // 每拍扣多少饱食
+	WaterDrain   int  // 每拍扣多少饮水
+	FoodAttrID   byte // 饱食的 0x7B attr id（文档 49 实测 0x34；0 = 不下发）
+	WaterAttrID  byte // 饮水的 0x7B attr id（文档 49 实测 0x36；0 = 不下发）
+	RestEnabled  bool // 客栈休息是否开启
+	RestFee      int  // 住店费用（两）
+	ItemUseCheck bool // 吃药是否校验背包数量
 
 	// 客户端操作扣精（文档 48/49）：客户端本地扣精不上报，服务端必须自己记账，
 	// 否则精永远是满的，任何恢复药都看不出效果。
@@ -96,6 +96,10 @@ type serverConfig struct {
 	// 登录时用 0x6E 逐槽补发存档里的灯笼装备表（文档 51 §1.6）。
 	// 真服靠 0x1E 回填，但 Go 服 1413 模板与真服 1965 布局不通用，故走 0x6E。
 	EquipLoginResend bool
+	// DEPRECATED（文档72 §34/§35）：0x7D 对话页改写开关，已证实是 workaround。
+	// 真实机制是 50505 作为物品经 0x77（付款当场）/ 0x1E 物品区（重登）写入客户端。
+	// 保留字段只为兼容旧 config.ini，当前 handleClick6B 不再读取它。
+	PaidBranchByMark bool
 
 	// 消点提升精/气/神/内力上限：私服自己加的改动，2026-11-29 17:44 真服抓包定案
 	// （文档 48 §1.3）。真服在消「基本內功 8006」后连发 4 帧单 attr 0x7B：
@@ -211,21 +215,22 @@ func defaultServerConfig() serverConfig {
 		PickupMode:    pickupAll,
 		PickupItems:   map[uint32]bool{},
 
-		TickSeconds:    15,
-		JingRegen:      5,
-		QiRegen:        2,
-		ShenRegen:      1,
-		NeiRegen:       1,
-		FoodDrain:      1,
-		WaterDrain:     1,
-		FoodAttrID:     0x34, // 抓包钉死：过夜回包 34 01 64 …= 饱食 100
-		WaterAttrID:    0x36, // 抓包钉死：过夜回包 36 01 64 …= 饮水 100
-		RestEnabled:    true,
-		RestFee:        10,
-		ItemUseCheck:   false,
+		TickSeconds:  15,
+		JingRegen:    5,
+		QiRegen:      2,
+		ShenRegen:    1,
+		NeiRegen:     1,
+		FoodDrain:    1,
+		WaterDrain:   1,
+		FoodAttrID:   0x34, // 抓包钉死：过夜回包 34 01 64 …= 饱食 100
+		WaterAttrID:  0x36, // 抓包钉死：过夜回包 36 01 64 …= 饮水 100
+		RestEnabled:  true,
+		RestFee:      10,
+		ItemUseCheck: false,
 		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
 		EquipReplyMode:   "6e", // 真服实测：0x61 后回 0x6E + 上行 3 字节回声
 		EquipLoginResend: true, // 登录逐槽补发装备表（真服靠 0x1E，Go 服走 0x6E）
+		PaidBranchByMark: true, // 文档72 §29：按 50505 标记直接回官服已付费页 4/5
 
 		// 消点提升上限：数值全部来自 17:44 真服抓包，不臆测。
 		LearnCapSync:    "relative",
@@ -271,7 +276,7 @@ func defaultServerConfig() serverConfig {
 		PlayerAtk:           14,     // 打防 2 的怪掉 12~15，反推总攻 14
 		PlayerDef:           1,      // 怪攻 2 → 掉 1，反推防御 ≥1 且被下限吃住
 		PlayerHitRate:       62,     // 45 次上报 / 28 次掉血 = 62.2%
-		DamageJitterPct:     25, // 正向上限：12→12..15，1→恒 1
+		DamageJitterPct:     25,     // 正向上限：12→12..15，1→恒 1
 		BattleHpBroadcast:   true,
 		KillReportTypes:     nil, // 默认空：0xDF 已确认是「攻击光影开始」，不结算
 		SettleOnHPZero:      false,
@@ -511,6 +516,13 @@ func applyConfig(data []byte) {
 				cfg.EquipLoginResend = false
 			default:
 				cfg.EquipLoginResend = true
+			}
+		case strings.EqualFold(string(key), "paid_branch_by_mark"):
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "0", "off", "false", "no":
+				cfg.PaidBranchByMark = false
+			default:
+				cfg.PaidBranchByMark = true
 			}
 		case strings.EqualFold(string(key), "learn_cap_sync"):
 			switch strings.ToLower(strings.TrimSpace(val)) {

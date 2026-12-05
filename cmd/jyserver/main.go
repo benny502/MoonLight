@@ -172,10 +172,15 @@ type Conn struct {
 	last6B      []byte    // 上一条 0x6B 的原始载荷（同载荷重发去重用）
 	last6BAt    time.Time // 上一条 0x6B 的时间
 	quickMenuAt time.Time // 上次「关框后快速点击」放行的时间（抑制连续补发用）
-	dlgStage    int       // 拜师流程：0=无 1=已发菜单 2=已发付款页 3=已完成
-	dlgStageAt  time.Time // 进入当前阶段的时间（超时自动复位）
-	dlgDoneAt   time.Time // 拜师流程完成的时间（3 秒内屏蔽点击，防自动补发顶掉成功页）
-	admitAskAt  time.Time // 上次发「缴付300两」确认对话的时间
+	// 文档 72 §30：客户端本地对话树不会因 0x14/0x7D 翻到已付费分支，
+	// 点「我想学武」时仍发 0x6B 页1（17:12:24.183 真帧）。服务端自己记住
+	// 刚发过页4，把紧接着的页1请求推进成页5；超时视为新一次对话，重回页4。
+	paidTreeStage uint8     // 0=未发页4 1=已发页4 2=已发页5
+	paidTreeAt    time.Time // 最近一次推进页4/页5的时间
+	dlgStage      int       // 拜师流程：0=无 1=已发菜单 2=已发付款页 3=已完成
+	dlgStageAt    time.Time // 进入当前阶段的时间（超时自动复位）
+	dlgDoneAt     time.Time // 拜师流程完成的时间（3 秒内屏蔽点击，防自动补发顶掉成功页）
+	admitAskAt    time.Time // 上次发「缴付300两」确认对话的时间
 
 	// 战斗与掉落（C1 接入，见 battle.go / drop.go / battle_scene.go）
 	battleEids []uint32          // 旧名册上报路径：C→S 0xDA 上报的敌人 eid 列表
@@ -609,6 +614,10 @@ func main() {
 		cfg.SuppressAmbush, "suppress_ambush")
 	log.Printf("              开战帧 %s；D1 句柄基数 %d（官服 20:09 样本句柄 0x17，0xDD 14B）",
 		map[bool]string{true: "0xDD 14B（官服）", false: "0xDC 23B（旧私服）"}[cfg.BattleOpenDD], cfg.BattleHandleBase)
+	log.Printf("              拜师标记载体：0x77 物品入包（付款当场）+ 0x1E 物品区（重登恢复）；itemID=50505，文档72 §34/§35")
+	if cfg.PaidBranchByMark {
+		log.Printf("              ⚠ paid_branch_by_mark=on 为已废弃的 0x7D 改写开关（文档72 §29/§31 已推翻），当前无效果")
+	}
 	if strings.TrimSpace(cfg.LoginProbe) != "" {
 		log.Printf("              ⚠ 登录探针 %d 帧：%s（实验开关，定位完请留空）",
 			len(parseLoginProbe(cfg.LoginProbe)), cfg.LoginProbe)

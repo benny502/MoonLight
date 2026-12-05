@@ -62,7 +62,7 @@ func TestBuildCharDataModified(t *testing.T) {
 	}
 
 	// 改几个字段，构造后再解析回来验证
-	c.Name = "TestHero12"     // 10 字节，正好不溢出 16
+	c.Name = "TestHero12" // 10 字节，正好不溢出 16
 	c.Title = "Tester"
 	c.Map = 1234
 	c.X = 567
