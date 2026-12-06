@@ -153,6 +153,15 @@ func (c *Conn) loadPlayerState() {
 		c.charName = sv.nameBytes()
 		c.charTitle = sv.titleBytes()
 		c.mu.Unlock()
+		// JSON 只作旧档兜底：一旦数据库可用就一次性搬进去，
+		// 之后的变更全部走 SQLite 的增量入口，不再回写 JSON。
+		if setup.store != nil {
+			if err := setup.store.Save(stateToPlayer(c)); err != nil {
+				c.log.Printf("[#%d] JSON 存档迁移到 SQLite 失败: %v", c.id, err)
+			} else {
+				c.log.Printf("[#%d] 旧 JSON 存档已迁移到 SQLite（之后不再写 JSON）", c.id)
+			}
+		}
 	}
 }
 

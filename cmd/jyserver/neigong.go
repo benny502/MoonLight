@@ -257,6 +257,7 @@ func handleNeigong62(c *Conn, args []byte) {
 		neigong76First(v.NeiMax), v.Qi, v.Nei, v.NeiMax, v.Jing, v.Qi, v.Shen)
 
 	if changed {
-		c.saveNow("修炼内功")
+		c.saveSkill(int(skill), next)
+		c.saveAttr(expKey, expLeft)
 	}
 }

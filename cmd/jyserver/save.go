@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"jyserver/internal/jyevents"
+	"jyserver/internal/jystore"
 )
 
 // Save 是一个账号的独立存档。
@@ -83,6 +85,221 @@ func writeSave(dir string, sv *Save) error {
 		return err
 	}
 	return os.Rename(tmp, path) // rename 是原子的，避免写一半崩溃留下坏档
+}
+
+// ─────────────────────────────────────────────────────────────
+// 增量存档入口
+//
+// 存档不再做「全量快照覆盖」：每个变更域只写自己的 kind/key。
+// 调用方必须在 c.mu 外调用这些函数，传进来的 map 已经是锁内取好的副本。
+// 这样既不会把别的域覆盖掉，也不会在持锁时做 SQLite IO 造成死锁。
+// ─────────────────────────────────────────────────────────────
+
+func (c *Conn) saveAccountID() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.account
+}
+
+func (c *Conn) saveError(domain string, err error) {
+	if err == nil || c.log == nil {
+		return
+	}
+	c.log.Printf("[#%d] 增量存档失败（%s）: %v", c.id, domain, err)
+}
+
+// intKVChanges 把 int 键的状态变更转成存储层变更；val<=0 视为删除。
+func intKVChanges(kind string, m map[int]int) []jystore.KVChange {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]jystore.KVChange, 0, len(m))
+	for k, v := range m {
+		out = append(out, jystore.KVChange{Kind: kind, Key: saveItoa(k), Val: v, Delete: v <= 0})
+	}
+	return out
+}
+
+// strKVChanges 把字符串键的状态变更转成存储层变更（属性 0 是合法值，不删除）。
+func strKVChanges(kind string, m map[string]int) []jystore.KVChange {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]jystore.KVChange, 0, len(m))
+	for k, v := range m {
+		out = append(out, jystore.KVChange{Kind: kind, Key: k, Val: v})
+	}
+	return out
+}
+
+func (c *Conn) writeKVChanges(domain string, changes []jystore.KVChange) {
+	store := setup.store
+	if store == nil || len(changes) == 0 {
+		return
+	}
+	acc := c.saveAccountID()
+	if acc == 0 {
+		return
+	}
+	c.saveError(domain, store.UpsertKVs(acc, changes))
+}
+
+func (c *Conn) saveMarks(m map[int]int) { c.writeKVChanges("mark", intKVChanges("mark", m)) }
+func (c *Conn) saveMark2s(m map[int]int) {
+	c.writeKVChanges("mark2", intKVChanges("mark2", m))
+}
+func (c *Conn) saveItems(m map[int]int) { c.writeKVChanges("item", intKVChanges("item", m)) }
+func (c *Conn) saveSkills(m map[int]int) {
+	c.writeKVChanges("skill", intKVChanges("skill", m))
+}
+func (c *Conn) saveAttrs(m map[string]int) { c.writeKVChanges("attr", strKVChanges("attr", m)) }
+
+func (c *Conn) saveMark(id, val int) { c.saveMarks(map[int]int{id: val}) }
+func (c *Conn) saveItem(id, val int) { c.saveItems(map[int]int{id: val}) }
+func (c *Conn) saveAttr(key string, val int) {
+	c.saveAttrs(map[string]int{key: val})
+}
+func (c *Conn) saveSkill(id, lv int) { c.saveSkills(map[int]int{id: lv}) }
+
+// saveVitals 把 12 个精气神/饱食/饮水字段按属性域写回。
+func (c *Conn) saveVitals(v vitals) {
+	c.saveAttrs(map[string]int{
+		kVitJing: v.Jing, kVitJingMax: v.JingMax,
+		kVitQi: v.Qi, kVitQiMax: v.QiMax,
+		kVitShen: v.Shen, kVitShenMax: v.ShenMax,
+		kVitNei: v.Nei, kVitNeiMax: v.NeiMax,
+		kVitFood: v.Food, kVitFoodMax: v.FoodMax,
+		kVitWater: v.Water, kVitWaterMax: v.WaterMax,
+	})
+}
+
+// saveEventChanges 把一次事件的结构化变更拆到各自域。
+//
+// 「同时改了物品/标记/属性」不会被塞进一次全量覆盖，而是分三次只写自己那格。
+func (c *Conn) saveEventChanges(changes []jyevents.Change) {
+	marks := map[int]int{}
+	marks2 := map[int]int{}
+	items := map[int]int{}
+	attrs := map[string]int{}
+	skills := map[int]int{}
+	for _, ch := range changes {
+		v := ch.Val
+		if ch.Delete {
+			v = 0
+		}
+		switch ch.Domain {
+		case "mark":
+			id, err := strconv.Atoi(ch.Key)
+			if err == nil {
+				marks[id] = v
+			}
+		case "mark2":
+			id, err := strconv.Atoi(ch.Key)
+			if err == nil {
+				marks2[id] = v
+			}
+		case "item":
+			id, err := strconv.Atoi(ch.Key)
+			if err == nil {
+				items[id] = v
+			}
+		case "skill":
+			id, err := strconv.Atoi(ch.Key)
+			if err == nil {
+				skills[id] = v
+			}
+		case "attr":
+			attrs[ch.Key] = v
+		}
+	}
+	c.saveMarks(marks)
+	c.saveMark2s(marks2)
+	c.saveItems(items)
+	c.saveSkills(skills)
+	c.saveAttrs(attrs)
+}
+
+// ensureAccountSave 是建号/首次进入游戏时的兜底。
+//
+// 数据库可用：只建 players 主记录（之后全走增量 KV/字段更新）。
+// 数据库不可用：写一次 JSON；下次登录读到 JSON 且库已恢复时会迁移到 SQLite，
+// 之后不再回写 JSON。
+func (c *Conn) ensureAccountSave() {
+	acc := c.saveAccountID()
+	if acc == 0 {
+		return
+	}
+	if setup.store != nil {
+		c.mu.Lock()
+		name := append([]byte(nil), c.charName...)
+		title := append([]byte(nil), c.charTitle...)
+		c.mu.Unlock()
+		c.saveError("account init", setup.store.SaveNameTitle(acc, name, title))
+		return
+	}
+	if setup.saveDir == "" {
+		return
+	}
+	if _, ok := loadSave(setup.saveDir, acc); ok {
+		return // 旧 JSON 已存在，等库恢复后迁移，不覆盖
+	}
+	c.mu.Lock()
+	sv := &Save{
+		Account: acc,
+		Map:     uint32(c.lastMap),
+		X:       uint32(c.lastX),
+		Y:       uint32(c.lastY),
+	}
+	if len(c.charName) > 0 {
+		sv.Name = hex.EncodeToString(c.charName)
+	}
+	if len(c.charTitle) > 0 {
+		sv.Title = hex.EncodeToString(c.charTitle)
+	}
+	sv.fromState(cloneStateLocked(c.evState))
+	c.mu.Unlock()
+	if err := writeSave(setup.saveDir, sv); err != nil {
+		c.saveError("account init JSON", err)
+	}
+}
+
+// saveNameTitle 只写建号时确定的名字/称号；之后不再由定时器回写。
+func (c *Conn) saveNameTitle(name, title []byte) {
+	store := setup.store
+	if store == nil {
+		return
+	}
+	acc := c.saveAccountID()
+	if acc == 0 {
+		return
+	}
+	c.saveError("name/title", store.SaveNameTitle(acc, name, title))
+}
+
+// savePosition 无节流地写一次坐标（换图落地用）。
+func (c *Conn) savePosition(mapID, x, y uint16) {
+	store := setup.store
+	if store == nil {
+		return
+	}
+	acc := c.saveAccountID()
+	if acc == 0 {
+		return
+	}
+	c.saveError("position", store.SavePos(acc, uint32(mapID), uint32(x), uint32(y)))
+}
+
+// saveMap 只写大世界地图（换图落地时），不碰 x/y 和事件状态。
+func (c *Conn) saveMap(mapID uint16) {
+	store := setup.store
+	if store == nil {
+		return
+	}
+	acc := c.saveAccountID()
+	if acc == 0 {
+		return
+	}
+	c.saveError("map", store.SaveMap(acc, uint32(mapID)))
 }
 
 // toState 还原成事件状态。
@@ -173,50 +390,11 @@ func atoiKey(s string) (int, bool) {
 
 func saveItoa(n int) string { return fmt.Sprintf("%d", n) }
 
-// persist 在连接结束时把本连接的状态写回存档。
-func (c *Conn) persist() { c.persistAs("断线") }
-
-// saveNow 立刻落库：学武 / 消点这类「一改就不可丢」的操作之后调用。
-//
-// 之前只有断线才写，玩家直接关窗口（或 Ctrl+C / 杀进程）时 Go 的 defer 不会执行，
-// 这一整局的武学、物品、标记全部丢失——表现就是「学到的武功下线再上线就没了」。
-func (c *Conn) saveNow(reason string) { c.persistAs(reason) }
-
-// autosaveInterval 是兜底自动存档间隔：即使进程被强杀，最多也只丢这么久。
-const autosaveInterval = 60 * time.Second
-
-// startAutosave 每 60 秒把状态落一次库（连接关闭/未进入游戏时自动退出）。
-func (c *Conn) startAutosave() {
-	c.mu.Lock()
-	if c.autoSaveOn {
-		c.mu.Unlock()
-		return
-	}
-	c.autoSaveOn = true
-	c.mu.Unlock()
-
-	go func() {
-		t := time.NewTicker(autosaveInterval)
-		defer t.Stop()
-		for range t.C {
-			if c.isClosed() {
-				return
-			}
-			c.persistAs("定时")
-		}
-	}()
-}
-
 // cloneStateLocked 深拷贝事件状态（调用方必须已持 c.mu）。
 //
-// 2026-11-29 真机崩溃：定时存档 goroutine 在 sv.fromState 里遍历 evState.Attrs，
-// 同时状态 tick goroutine 在 storeVitalsLocked 里写同一张 map，Go 直接抛
-// fatal error: concurrent map iteration and map write —— 不可 recover，整个进程退出。
-// evState 的 5 张 map 没有自己的锁，全靠 c.mu 保护；旧实现却把存档遍历放到了
-// 锁外，于是「60 秒一次」和「每 tick 一次」撞上就崩（概率性，日志里每 60 秒一次存档）。
-//
-// 修法：在锁内一次性复制成**私有快照**，之后 JSON / SQLite 的序列化全部在锁外
-// 针对这份副本进行，绝不与其他 goroutine 共享 map。
+// 现在存档只在变更点按域增量写，不再遍历 5 张 map 做全量快照；保留这个函数
+// 仅用于「旧 JSON 存档迁移到 SQLite」这类一次性全量搬运，仍坚持锁内复制、
+// 锁外序列化，避免与状态 tick 撞出 concurrent map iteration and map write。
 func cloneStateLocked(st *jyevents.State) *jyevents.State {
 	if st == nil {
 		return nil
@@ -238,75 +416,4 @@ func cloneStateLocked(st *jyevents.State) *jyevents.State {
 		out.Skills[k] = v
 	}
 	return out
-}
-
-// persistAs 把当前状态全量写入 SQLite（主）与 JSON（备）。
-//
-// reason 只用于日志，便于区分「断线 / 学武 / 消点 / 定时」哪一次真正落了库。
-// 定时 / 断线 / saveNow 三条路径可能同时进来，用 persistMu 把「取快照 → 落盘」
-// 整段串行化，避免一次慢写入用旧快照盖掉新存档。
-func (c *Conn) persistAs(reason string) {
-	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
-
-	store, saveDir := setup.store, setup.saveDir
-	if store == nil && saveDir == "" {
-		return
-	}
-
-	c.mu.Lock()
-	if c.account == 0 {
-		c.mu.Unlock()
-		return
-	}
-	if !c.entered {
-		c.mu.Unlock()
-		c.log.Printf("[#%d] 跳过存档（%s）：本连接没走到 0x19，状态不完整", c.id, reason)
-		return
-	}
-	snap := cloneStateLocked(c.evState)
-	sv := &Save{
-		Account: c.account,
-		Map:     uint32(c.lastMap),
-		X:       uint32(c.lastX),
-		Y:       uint32(c.lastY),
-	}
-	if len(c.charName) > 0 {
-		sv.Name = hex.EncodeToString(c.charName)
-	}
-	if len(c.charTitle) > 0 {
-		sv.Title = hex.EncodeToString(c.charTitle)
-	}
-	// SQLite 与 JSON 用**同一次快照**，避免两次加锁之间状态被改写造成两份存档不一致。
-	p := playerFromSnapshot(c.account, c.charName, c.charTitle,
-		c.lastMap, c.lastX, c.lastY, snap)
-	skillN := 0
-	if snap != nil {
-		skillN = len(snap.Skills)
-	}
-	c.mu.Unlock()
-
-	// 以下只碰 snap / sv / p 这些私有副本，不需要持锁。
-	sv.fromState(snap)
-
-	var where []string
-	if store != nil {
-		if err := store.Save(p); err != nil {
-			c.log.Printf("[#%d] 写 SQLite 失败（%s）: %v", c.id, reason, err)
-		} else {
-			where = append(where, "SQLite")
-		}
-	}
-	if saveDir != "" {
-		if err := writeSave(saveDir, sv); err != nil {
-			c.log.Printf("[#%d] 保存存档失败（%s）: %v", c.id, reason, err)
-		} else {
-			where = append(where, savePath(saveDir, sv.Account))
-		}
-	}
-	if len(where) > 0 {
-		c.log.Printf("[#%d] 已存档（%s）→ %s（地图 %d 坐标 %d,%d 标记 %d 物品 %d 武学 %d）",
-			c.id, reason, strings.Join(where, " + "), sv.Map, sv.X, sv.Y,
-			len(sv.Marks), len(sv.Items), skillN)
-	}
 }

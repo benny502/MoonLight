@@ -691,6 +691,7 @@ func (c *Conn) settleKills(kills int) {
 		"金钱":   c.moneyNow,
 	}
 	c.mu.Unlock()
+	c.saveAttrs(cur)
 
 	if err := c.sendAttrRefresh(cur); err != nil {
 		c.log.Printf("[#%d] 结算下发 0x7B 失败: %v", c.id, err)

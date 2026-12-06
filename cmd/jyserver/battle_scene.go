@@ -25,7 +25,6 @@ import (
 	"encoding/binary"
 	"math/rand"
 	"sync/atomic"
-	"time"
 
 	"jyserver/internal/jydata"
 )
@@ -365,17 +364,8 @@ func handleBattleStart30(c *Conn, args []byte) {
 	}
 	target := binary.LittleEndian.Uint32(args[0:4])
 
-	// 2026-12-02 20:09 官服抓包定案：服务端不屏蔽走路暗雷，0x6F + 0x30(tgt=0)
-	// 与点怪走同一条进战斗链路。屏蔽逻辑降级为显式 opt-in（cfg.SuppressAmbush=true）
-	// 仅作旧行为 A/B 对照；默认关闭时这里不拦，完整复刻官服。
-	c.mu.Lock()
-	ambush := cfg.SuppressAmbush && c.ambushSuppressed && time.Since(c.ambushSuppressedAt) < 2*time.Second
-	c.ambushSuppressed = false
-	c.mu.Unlock()
-	if ambush && target == 0 {
-		c.log.Printf("[#%d] 0x30 是已屏蔽暗雷事件的跟随包（tgt=0，SuppressAmbush=1）：不进战斗", c.id)
-		return
-	}
+	// 2026-12-02 20:09 官服抓包定案：服务端不屏蔽走路暗雷，
+	// 0x6F + 0x30(tgt=0) 与点怪走同一条进战斗链路。
 
 	v := c.vSnapshot()
 	handle := nextBattleHandle()

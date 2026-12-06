@@ -41,7 +41,8 @@ func (c *Conn) sendMarkItemIn(markID uint32) bool {
 		return false
 	}
 	// 京城武馆标记 durability=200（L1 真帧第 5 字节 C8）。
-	if err := c.send(cmdItemIn77, buildItemIn(itemID, 200, 1)); err != nil {
+	// 与地面拾取共用 0x77 入口；stateDelta=0，标记状态由事件引擎按 mark 域落盘。
+	if err := c.sendItemIn(itemID, 200, 1, 0); err != nil {
 		c.log.Printf("[#%d] 标记 %d 入包 0x77 下发失败: %v", c.id, markID, err)
 		return false
 	}

@@ -214,6 +214,105 @@ func (s *Store) Save(p *Player) error {
 	return tx.Commit()
 }
 
+// KVChange 是一条增量事件状态变更。
+//
+// 存档已经从「全量快照」改成「按变更域增量写」：一个事件同时改了标记、物品、
+// 属性时，调用方分别按域提交，每个 KVChange 只影响自己的 (kind,key)。
+type KVChange struct {
+	Kind   string // mark / mark2 / item / attr / skill
+	Key    string
+	Val    int
+	Delete bool // true 时删除这一项（数量归零的武器/物品、等级归零的武功）
+}
+
+// UpsertKVs 增量写事件状态。
+//
+// 与 Save 的关键区别：**不 DELETE 整张 player_kv**，所以一次标记写入不会
+// 把同账号的物品/属性/武学覆盖掉。全部变更在一个事务里完成。
+func (s *Store) UpsertKVs(account uint32, changes []KVChange) error {
+	if s == nil || s.db == nil || account == 0 || len(changes) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// 与 SavePos 一样：即使还没有 players 主记录，也要先插占位行，
+	// 否则只有 KV 变更时 Load 会读不到这个账号。
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO players(account) VALUES(?)`, account); err != nil {
+		return err
+	}
+
+	up, err := tx.Prepare(`INSERT INTO player_kv(account,kind,key,val) VALUES(?,?,?,?)
+		ON CONFLICT(account,kind,key) DO UPDATE SET val=excluded.val`)
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	del, err := tx.Prepare(`DELETE FROM player_kv WHERE account=? AND kind=? AND key=?`)
+	if err != nil {
+		return err
+	}
+	defer del.Close()
+
+	for _, ch := range changes {
+		if ch.Kind == "" || ch.Key == "" {
+			continue
+		}
+		if ch.Delete {
+			if _, err := del.Exec(account, ch.Kind, ch.Key); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := up.Exec(account, ch.Kind, ch.Key, ch.Val); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UpsertKV 写入单个 kind/key。
+func (s *Store) UpsertKV(account uint32, kind, key string, val int) error {
+	return s.UpsertKVs(account, []KVChange{{Kind: kind, Key: key, Val: val}})
+}
+
+// DeleteKV 删除单个 kind/key（归零项不留在表里）。
+func (s *Store) DeleteKV(account uint32, kind, key string) error {
+	return s.UpsertKVs(account, []KVChange{{Kind: kind, Key: key, Delete: true}})
+}
+
+// SaveNameTitle 只更新名字/称号，不碰位置与事件状态。
+func (s *Store) SaveNameTitle(account uint32, name, title []byte) error {
+	if s == nil || s.db == nil || account == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.Exec(
+		`INSERT INTO players(account,name,title,updated_at) VALUES(?,?,?,?)
+		 ON CONFLICT(account) DO UPDATE SET name=excluded.name,
+		   title=excluded.title, updated_at=excluded.updated_at`,
+		account, name, title, now)
+	return err
+}
+
+// SaveMap 只更新当前地图，不动 x/y 与事件状态。
+//
+// 换图落地时调用；战斗地图不要写这里，否则会把大世界的出生点改成战斗场景。
+func (s *Store) SaveMap(account uint32, mapID uint32) error {
+	if s == nil || s.db == nil || account == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.Exec(
+		`INSERT INTO players(account,map,updated_at) VALUES(?,?,?)
+		 ON CONFLICT(account) DO UPDATE SET map=excluded.map, updated_at=excluded.updated_at`,
+		account, mapID, now)
+	return err
+}
+
 // SavePos 只更新位置（实时调用，路径最短）。
 //
 // 若该账号还没有记录，会先插一条占位行（其它字段留空），

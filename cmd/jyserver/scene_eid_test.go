@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func daArgsWithEID(eid uint32) []byte {
@@ -123,83 +122,6 @@ func TestIsSpawnAuthorityMap(t *testing.T) {
 	}
 }
 
-// 2026-12-02：新版服务端屏蔽暗雷，只认真服明雷白名单。
-func TestSceneEventAllowlist(t *testing.T) {
-	old := cfg.SceneEventAllowlist
-	cfg.SceneEventAllowlist = "5000:321,13000:*"
-	defer func() { cfg.SceneEventAllowlist = old }()
-
-	// 事件号每次都变（真实四场 369/430/476/581），同一点号 321 必须都放行。
-	for _, ev := range []uint32{369, 430, 476, 581} {
-		if !isAllowedSceneEvent(5000, ev, 321) {
-			t.Fatalf("5000 点 321 事件 %d 应放行（事件号不稳定，不能做键）", ev)
-		}
-	}
-	if !isAllowedSceneEvent(13000, 387, 999) {
-		t.Fatal("通配符地图应放行任意点号")
-	}
-	// 暗雷点 69，哪怕事件号与白名单某条相同也不能放行。
-	if isAllowedSceneEvent(5000, 448, 69) || isAllowedSceneEvent(5001, 476, 321) || isAllowedSceneEvent(4000, 1, 1) {
-		t.Fatal("白名单外的点号（含暗雷 5000:69）应屏蔽")
-	}
-	// 兼容旧配置：第二字段写事件号仍有效。
-	cfg.SceneEventAllowlist = "5000:476"
-	if !isAllowedSceneEvent(5000, 476, 999) {
-		t.Fatal("旧配置的事件号写法应继续兼容")
-	}
-	cfg.SceneEventAllowlist = ""
-	if isAllowedSceneEvent(5000, 476, 321) {
-		t.Fatal("白名单为空时不应放行任何同图 0x6F")
-	}
-}
-
-// 暗雷 0x6F 被拦后，客户端补发的 0x30(tgt=0) 也必须忽略，否则仍会进战斗。
-func TestAmbush30FollowupIgnored(t *testing.T) {
-	oldCfg := cfg
-	cfg.BattleEnabled = true
-	cfg.SuppressAmbush = true
-	cfg.SceneEventAllowlist = "5000:476"
-	defer func() { cfg = oldCfg }()
-
-	pkt6F := make([]byte, 17)
-	binary.LittleEndian.PutUint32(pkt6F[0:4], 448) // 白名单外的暗雷事件
-	binary.LittleEndian.PutUint16(pkt6F[4:6], 5000)
-	binary.LittleEndian.PutUint16(pkt6F[6:8], 69)
-	binary.LittleEndian.PutUint16(pkt6F[8:10], 2)
-
-	c := &Conn{id: 1, log: &Logger{}, lastMap: 5000, battleFrom6F: true}
-	handleBoundary6F(c, pkt6F)
-	if !c.ambushSuppressed || c.battleFrom6F {
-		t.Fatalf("暗雷 0x6F 应置屏蔽标记、清掉战斗标记，实际 suppressed=%v from6F=%v",
-			c.ambushSuppressed, c.battleFrom6F)
-	}
-
-	// 0x30 头 4B 为 0（自选），其余字节随便填；被拦截时不应触发任何发包。
-	pkt30 := make([]byte, 27)
-	handleBattleStart30(c, pkt30)
-	if c.battleActive {
-		t.Fatal("已屏蔽暗雷的 0x30 跟随包不应进入战斗态")
-	}
-	if c.ambushSuppressed {
-		t.Fatal("屏蔽标记应在消费后清除，避免误拦下一次合法战斗")
-	}
-
-	// 白名单事件应正常进入「等 0x30」路径。
-	binary.LittleEndian.PutUint32(pkt6F[0:4], 476)
-	handleBoundary6F(c, pkt6F)
-	if !c.battleFrom6F || c.ambushSuppressed {
-		t.Fatalf("明雷 476 应放行，实际 from6F=%v suppressed=%v",
-			c.battleFrom6F, c.ambushSuppressed)
-	}
-
-	// 超过窗口后老标记不再拦 0x30。
-	c.ambushSuppressed = true
-	c.ambushSuppressedAt = time.Now().Add(-3 * time.Second)
-	if time.Since(c.ambushSuppressedAt) < 2*time.Second {
-		t.Fatal("测试时钟假设不成立")
-	}
-}
-
 func TestSceneEIDsIgnoreNonMob(t *testing.T) {
 	tbl, err := loadTables(filepath.Join("data"))
 	if err != nil {
@@ -220,32 +142,6 @@ func TestSceneEIDsIgnoreNonMob(t *testing.T) {
 		if len(c.battleRoster) != 1 || c.battleRoster[0].MobID != 40011 {
 			t.Fatalf("eid=%d 不应覆盖名册，实际 %+v", bad, c.battleRoster)
 		}
-	}
-}
-
-func TestParseLoginProbe(t *testing.T) {
-	// 官服 17:49 抓包的三个候选帧
-	frames := parseLoginProbe("a9:960000000000000000000100000000;c2:060100020003000400;b9:016C000100D0000100")
-	if len(frames) != 3 {
-		t.Fatalf("期望 3 帧，实际 %d", len(frames))
-	}
-	if frames[0].cmd != 0xA9 || len(frames[0].payload) != 15 || frames[0].payload[10] != 0x01 {
-		t.Fatalf("0xA9 sub=0x96 解析错：cmd=0x%02X payload=%X", frames[0].cmd, frames[0].payload)
-	}
-	if frames[1].cmd != 0xC2 || len(frames[1].payload) != 9 || frames[1].payload[8] != 0x00 {
-		t.Fatalf("0xC2 解析错：cmd=0x%02X payload=%X", frames[1].cmd, frames[1].payload)
-	}
-	if frames[2].cmd != 0xB9 || len(frames[2].payload) != 9 || frames[2].payload[8] != 0x00 {
-		t.Fatalf("0xB9 解析错：cmd=0x%02X payload=%X", frames[2].cmd, frames[2].payload)
-	}
-
-	// 非法段跳过、空串不产生帧、大小写不敏感
-	if got := parseLoginProbe(""); len(got) != 0 {
-		t.Fatalf("空串应 0 帧，实际 %d", len(got))
-	}
-	got := parseLoginProbe("zz:00;A9:9601;bad;c2:0")
-	if len(got) != 1 || got[0].cmd != 0xA9 || len(got[0].payload) != 2 {
-		t.Fatalf("非法段应跳过：%+v", got)
 	}
 }
 

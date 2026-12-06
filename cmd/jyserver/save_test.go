@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"jyserver/internal/jyevents"
+	"jyserver/internal/jystore"
 )
 
 // 存档往返：写入 → 读回 → 事件状态一致。
@@ -80,15 +81,19 @@ func TestSavePerAccountIsolation(t *testing.T) {
 	}
 }
 
-// 并发回归（2026-11-29 真机 fatal error）：定时存档遍历 evState 的 5 张 map 时，
-// 状态 tick / 吃药 / 事件执行正在写同一批 map。修复前是
-// `fatal error: concurrent map iteration and map write`，Go 会直接终止进程，
-// 连 defer recover 都拦不住；修复后存档只在锁内取私有快照，锁外只碰副本。
-func TestPersistConcurrentWithStateWrites(t *testing.T) {
+// 并发回归（2026-11-29 真机 fatal error）：旧定时全量存档会遍历 evState 的 5 张 map，
+// 与状态 tick 撞出 `fatal error: concurrent map iteration and map write`。
+// 现在增量存档入口完全不读 evState，只写调用方传进来的私有值；这条测试钉住这一点。
+func TestIncrementalSaveConcurrentWithStateWrites(t *testing.T) {
 	dir := t.TempDir()
-	oldStore, oldDir := setup.store, setup.saveDir
-	setup.store, setup.saveDir = nil, dir
-	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
+	st, err := jystore.Open(filepath.Join(dir, "jy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldStore := setup.store
+	setup.store = st
+	defer func() { setup.store = oldStore }()
 
 	lg, err := NewLogger("", false)
 	if err != nil {
@@ -113,17 +118,24 @@ func TestPersistConcurrentWithStateWrites(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 80; i++ {
-		c.persistAs("并发回归")
+		c.saveAttrs(map[string]int{"精": i})
+		c.saveItems(map[int]int{40834: i})
+		c.saveSkills(map[int]int{8006: i % 100})
 	}
 	wg.Wait()
 
-	sv, ok := loadSave(dir, 101750)
-	if !ok {
-		t.Fatal("并发下没有写出存档")
+	got, ok, err := st.Load(101750)
+	if err != nil || !ok {
+		t.Fatalf("读库失败 ok=%v err=%v", ok, err)
 	}
-	if len(sv.Attrs) == 0 || len(sv.Items) == 0 || len(sv.Skills) == 0 {
-		t.Fatalf("存档字段不完整: attrs=%d items=%d skills=%d",
-			len(sv.Attrs), len(sv.Items), len(sv.Skills))
+	if _, exists := got.Attrs["精"]; !exists {
+		t.Fatal("属性域没落库")
+	}
+	if _, exists := got.Items["40834"]; !exists {
+		t.Fatal("物品域没落库")
+	}
+	if _, exists := got.Skills["8006"]; !exists {
+		t.Fatal("武学域没落库")
 	}
 }
 

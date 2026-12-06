@@ -317,6 +317,7 @@ func (c *Conn) sendItemChange(items map[int]int, tables *jydata.Tables) error {
 		return nil
 	}
 	lines := make([]string, 0, len(items))
+	changedItems := map[int]int{}
 	for id, delta := range items {
 		if delta == 0 {
 			continue
@@ -327,9 +328,12 @@ func (c *Conn) sendItemChange(items map[int]int, tables *jydata.Tables) error {
 			c.evState = jyevents.NewState()
 		}
 		c.evState.Items[id] += delta
-		if c.evState.Items[id] <= 0 {
+		val := c.evState.Items[id]
+		if val <= 0 {
 			delete(c.evState.Items, id)
+			val = 0
 		}
+		changedItems[id] = val
 		c.mu.Unlock()
 
 		name := itemDisplayName(id, tables)
@@ -342,6 +346,7 @@ func (c *Conn) sendItemChange(items map[int]int, tables *jydata.Tables) error {
 			lines = append(lines, fmt.Sprintf("失去 %s ×%d", name, -delta))
 		}
 	}
+	c.saveItems(changedItems)
 	if len(lines) == 0 {
 		return nil
 	}

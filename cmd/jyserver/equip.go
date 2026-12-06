@@ -219,12 +219,14 @@ func handleEquip61(c *Conn, args []byte) {
 		c.evState.Attrs = map[string]int{}
 	}
 	level := c.evState.Skills[int(id)]
+	attrKey, attrVal := equipAttrKey(slot), int(id)
 	if id == 0 {
-		delete(c.evState.Attrs, equipAttrKey(slot))
+		delete(c.evState.Attrs, attrKey)
 	} else {
-		c.evState.Attrs[equipAttrKey(slot)] = int(id)
+		c.evState.Attrs[attrKey] = attrVal
 	}
 	c.mu.Unlock()
+	c.saveAttr(attrKey, attrVal)
 
 	c.log.Printf("[#%d] 0x61 指定使用武功：槽位=0x%02X 武功=%d(%s) 装备位置=%s 已学等级=%d%s 原始=%s",
 		c.id, slot, id, name, equipPos, level, extra, raw)
@@ -239,8 +241,7 @@ func handleEquip61(c *Conn, args []byte) {
 	}
 	c.log.Printf("[#%d] 当前灯笼装备表（16 槽）：%s", c.id, formatEquipSlots(equippedSlots(c)))
 
-	// 立刻落库：与学武/消点同一套 player_kv 事务（文档 50）。
-	c.saveNow("灯笼装备")
+	// 装备槽是属性域的一项，已在上面按 attr 增量落库（文档 50）。
 
 	// ⚠️ 静态边界（文档 51 §1.8）：客户端 s2c_6e 解析器 `if (0xe < slot) 抛异常`。
 	// 槽 >14（槽 15、以及 >=16 的越界值）下发任何确认帧都会触发客户端异常；

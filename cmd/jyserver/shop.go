@@ -105,7 +105,9 @@ func handleBuy0A(c *Conn, args []byte) {
 		c.evState = jyevents.NewState()
 	}
 	c.evState.Items[int(itemID)] += int(want)
+	got := c.evState.Items[int(itemID)]
 	c.mu.Unlock()
+	c.saveItem(int(itemID), got)
 
 	// 回执：03 物品id 00000000（03 = 成功；官服样本第三字段为 0）
 	ack := make([]byte, 9)

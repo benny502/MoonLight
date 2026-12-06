@@ -17,3 +17,8 @@
 saves/*.db-wal
 saves/*.db-shm
 saves/backup_*/
+saves/_backup_*/
+saves/*.pre_*
+
+# 本地技术文档：只作本地参考，不进版本库、不推远程
+docs/

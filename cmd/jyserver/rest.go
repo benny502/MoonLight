@@ -86,6 +86,7 @@ func (c *Conn) refillFoodWater() {
 	v.Food, v.Water = v.FoodMax, v.WaterMax
 	c.storeVitalsLocked(v)
 	c.mu.Unlock()
+	c.saveVitals(v)
 }
 
 // restSettle 第三步：扣房钱、补满精气神内力与饱食饮水，回 0x5F 02。
@@ -107,6 +108,7 @@ func (c *Conn) restSettle() {
 			return
 		}
 		left = c.spendMoney(cfg.RestFee)
+		c.saveAttr("金钱", left)
 		_ = c.sendAttrRefresh(map[string]int{"金钱": left})
 	}
 

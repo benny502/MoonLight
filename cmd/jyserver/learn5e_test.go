@@ -3,8 +3,6 @@ package main
 import (
 	"encoding/hex"
 	"testing"
-
-	"jyserver/internal/jyevents"
 )
 
 // 官服 learn6.pcapng 63.06s 那一帧 C→S 0x5E 的 11 字节载荷。
@@ -83,38 +81,6 @@ func TestD0Learn5EParse(t *testing.T) {
 					master, skill, pts, tc.master, tc.skill, tc.pts)
 			}
 		})
-	}
-}
-
-// TestRegisterMasterSkillsNotMaxLevel 钉死拜师注册语义：
-// 师傅.csv 的 Level 是**上限**，不是初始等级（旧代码把它当初始值，导致消点必满级）。
-func TestRegisterMasterSkillsNotMaxLevel(t *testing.T) {
-	skills := []masterSkill{
-		{MasterID: 10029, SkillCode: 1003, SkillName: "少林身法", Level: 100},
-		{MasterID: 10029, SkillCode: 1006, SkillName: "少林长拳", Level: 100},
-	}
-
-	// 全新角色：两门都从 0 起步，绝不能变成 100。
-	st := jyevents.NewState()
-	names := registerMasterSkills(st, skills)
-	if len(names) != 2 {
-		t.Fatalf("技能名数 = %d，应为 2", len(names))
-	}
-	for _, sk := range skills {
-		if got := st.Skills[int(sk.SkillCode)]; got != 0 {
-			t.Fatalf("新技能 %d 初始等级 = %d，应为 0（师傅上限 %d 不是初始值）",
-				sk.SkillCode, got, sk.Level)
-		}
-	}
-
-	// 已有存档等级必须保留（D0：少林身法 39 级、少林长拳 3 级）。
-	st2 := jyevents.NewState()
-	st2.Skills[1003] = 39
-	st2.Skills[1006] = 3
-	registerMasterSkills(st2, skills)
-	if st2.Skills[1003] != 39 || st2.Skills[1006] != 3 {
-		t.Fatalf("存档等级被覆盖：身法=%d(应39) 长拳=%d(应3)",
-			st2.Skills[1003], st2.Skills[1006])
 	}
 }
 

@@ -29,11 +29,23 @@ func NewState() *State {
 // ErrGuard 表示 验证: 指令未通过，事件中止。
 var ErrGuard = fmt.Errorf("条件不满足")
 
+// Change 记录一次**结构化状态变更**。
+//
+// 存档层据此把同一次事件里的标记/物品/属性分别送到各自的保存入口，
+// 每个入口只写自己那一格，避免全量快照互相覆盖。
+type Change struct {
+	Domain string // mark / mark2 / item / attr / skill
+	Key    string
+	Val    int
+	Delete bool
+}
+
 // Result 记录一次执行的过程与结果。
 type Result struct {
 	Applied []string // 已执行的指令
 	Guard   string   // 未通过的验证（若有）
 	Unknown []string // 不认识的指令
+	Changes []Change // 结构化变更（存档层消费）
 }
 
 // Cond 判断一条 验证: 指令是否通过。
@@ -95,13 +107,17 @@ func (s *State) Run(e *Event) (*Result, error) {
 
 		case "标记":
 			if len(a.Args) >= 2 {
-				s.Marks[atoi(a.Args[0])] = atoi(a.Args[1])
+				id, v := atoi(a.Args[0]), atoi(a.Args[1])
+				s.Marks[id] = v
+				r.Changes = append(r.Changes, Change{Domain: "mark", Key: a.Args[0], Val: v, Delete: v == 0})
 				r.Applied = append(r.Applied, "标记 "+a.Args[0]+"="+a.Args[1])
 			}
 
 		case "标记2":
 			if len(a.Args) >= 2 {
-				s.Marks2[atoi(a.Args[0])] = atoi(a.Args[1])
+				id, v := atoi(a.Args[0]), atoi(a.Args[1])
+				s.Marks2[id] = v
+				r.Changes = append(r.Changes, Change{Domain: "mark2", Key: a.Args[0], Val: v, Delete: v == 0})
 				r.Applied = append(r.Applied, "标记2 "+a.Args[0]+"="+a.Args[1])
 			}
 
@@ -109,27 +125,34 @@ func (s *State) Run(e *Event) (*Result, error) {
 			if len(a.Args) >= 2 {
 				id, n := atoi(a.Args[0]), atoi(a.Args[1])
 				s.Items[id] += n
+				ch := Change{Domain: "item", Key: a.Args[0], Val: s.Items[id]}
 				if s.Items[id] <= 0 {
 					delete(s.Items, id)
+					ch.Delete = true
 				}
+				r.Changes = append(r.Changes, ch)
 				r.Applied = append(r.Applied, "物品 "+a.Args[0]+" "+signed(n))
 			}
 
 		case "武功":
 			if len(a.Args) >= 2 {
 				id, lv := atoi(a.Args[0]), atoi(a.Args[1])
+				ch := Change{Domain: "skill", Key: a.Args[0], Val: lv, Delete: lv <= 0}
 				if lv <= 0 {
 					delete(s.Skills, id)
 				} else {
 					s.Skills[id] = lv
 				}
+				r.Changes = append(r.Changes, ch)
 				r.Applied = append(r.Applied, "武功 "+a.Args[0]+" 等级 "+a.Args[1])
 			}
 
 		case "武功熟练度":
 			if len(a.Args) >= 2 {
 				key := "熟练度:" + a.Args[0]
-				s.Attrs[key] += atoi(a.Args[1])
+				n := atoi(a.Args[1])
+				s.Attrs[key] += n
+				r.Changes = append(r.Changes, Change{Domain: "attr", Key: key, Val: s.Attrs[key]})
 				r.Applied = append(r.Applied, key+" "+a.Args[1])
 			}
 
@@ -138,6 +161,7 @@ func (s *State) Run(e *Event) (*Result, error) {
 				// 属:名声:20  → 属性名在 Args[0]，增量在 Args[1]
 				name, n := a.Args[0], atoi(a.Args[1])
 				s.Attrs[name] += n
+				r.Changes = append(r.Changes, Change{Domain: "attr", Key: name, Val: s.Attrs[name]})
 				r.Applied = append(r.Applied, name+" "+signed(n))
 			}
 
@@ -147,6 +171,7 @@ func (s *State) Run(e *Event) (*Result, error) {
 			// 事件表里 22 条全部是 `反向:0:0`，参数恒为 0:0；全表无 `验证:反向`，
 			// 该标记不参与事件守卫，服务端用 Attrs["反向"] 承载并可持久化。
 			s.Attrs["反向"] = 1
+			r.Changes = append(r.Changes, Change{Domain: "attr", Key: "反向", Val: 1})
 			r.Applied = append(r.Applied, "反向 标记置位")
 
 		case "输":
@@ -155,6 +180,7 @@ func (s *State) Run(e *Event) (*Result, error) {
 			if len(a.Args) >= 2 {
 				name, n := a.Args[0], atoi(a.Args[1])
 				s.Attrs[name] += n
+				r.Changes = append(r.Changes, Change{Domain: "attr", Key: name, Val: s.Attrs[name]})
 				r.Applied = append(r.Applied, name+" 输 "+signed(n))
 			}
 

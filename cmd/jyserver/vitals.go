@@ -222,6 +222,9 @@ func (c *Conn) addVitals(d vitalsDelta) (vitals, bool) {
 	v.clamp()
 	c.storeVitalsLocked(v)
 	c.mu.Unlock()
+	if v != before {
+		c.saveVitals(v)
+	}
 	return v, v != before
 }
 
@@ -284,6 +287,9 @@ func (c *Conn) setVitalsFull() (vitals, bool) {
 	v.Jing, v.Qi, v.Shen, v.Nei = v.JingMax, v.QiMax, v.ShenMax, v.NeiMax
 	c.storeVitalsLocked(v)
 	c.mu.Unlock()
+	if v != before {
+		c.saveVitals(v)
+	}
 	return v, v != before
 }
 
@@ -428,7 +434,8 @@ func (c *Conn) applyLearnCaps(skill uint32, lvFrom, lvTo int) {
 		n = 0
 	}
 	c.mu.Lock()
-	v := c.vitalsLocked()
+	before := c.vitalsLocked()
+	v := before
 	if cfg.LearnCapSync == "absolute" {
 		v.JingMax = cfg.CapBaseJing + lvTo*cfg.CapPerLevelJing
 		v.QiMax = cfg.CapBaseQi + lvTo*cfg.CapPerLevelQi
@@ -443,6 +450,9 @@ func (c *Conn) applyLearnCaps(skill uint32, lvFrom, lvTo int) {
 	v.clamp() // 只夹上界，不抬高当前值：与真服「只抬上限不补血」一致
 	c.storeVitalsLocked(v)
 	c.mu.Unlock()
+	if v != before {
+		c.saveVitals(v)
+	}
 
 	if err := c.sendVitalsCaps(v); err != nil {
 		c.log.Printf("[#%d] 消点提升上限后下发 0x7B 失败: %v", c.id, err)

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"jyserver/internal/jyevents"
 	"jyserver/internal/jystore"
 )
 
@@ -44,8 +45,7 @@ func TestRealtimePositionSurvivesRelogin(t *testing.T) {
 	c1.lastX, c1.lastY = 3313, 1043 // handleMove06 里就是这么更新的
 	c1.persistPos(2801, 3313, 1043) // 再走一步 → 实时落库
 
-	// 断线存全量（persist 用 lastX/lastY，把最后位置定下来）
-	c1.persist()
+	// 第二次 persistPos 已实时落库，断线不再做全量覆盖。
 
 	// —— 第二次连接（相当于服务端重启后再登录）——
 	c2 := &Conn{id: 2, account: acc, log: lg}
@@ -115,7 +115,13 @@ func TestFullStateThroughSQLite(t *testing.T) {
 		Attrs:  map[string]int{"善恶": 500},
 		Skills: map[string]int{"57501": 1},
 	})
-	c.persist()
+	// 按域分别落盘：每个入口只写自己的 kind/key。
+	c.saveNameTitle(c.charName, c.charTitle)
+	c.savePosition(c.lastMap, c.lastX, c.lastY)
+	c.saveMarks(map[int]int{50528: 1})
+	c.saveItems(map[int]int{40834: 2})
+	c.saveAttrs(map[string]int{"善恶": 500})
+	c.saveSkills(map[int]int{57501: 1})
 
 	c2 := &Conn{id: 4, account: 777, log: lg}
 	c2.loadPlayerState()
@@ -133,9 +139,81 @@ func TestFullStateThroughSQLite(t *testing.T) {
 	}
 }
 
-// TestPersistSkippedBeforeEntered 没走到 0x19 的连接（登录到一半就断）绝不能写存档，
-// 否则会把整份存档覆盖成空表 —— 2026-11-28 真机上「已学武学全消失」就可能是这条路径。
-func TestPersistSkippedBeforeEntered(t *testing.T) {
+// 数据库不可用时，首次进入游戏写一次 JSON 兜底；已有 JSON 不覆盖。
+func TestEnsureAccountSaveWritesJSONFallback(t *testing.T) {
+	dir := t.TempDir()
+	oldStore, oldDir := setup.store, setup.saveDir
+	setup.store, setup.saveDir = nil, dir
+	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
+
+	lg, err := NewLogger(filepath.Join(dir, "t.log"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lg.Close()
+
+	c := &Conn{id: 6, account: 666, log: lg, entered: true, evState: jyevents.NewState()}
+	c.ensureAccountSave()
+	if _, ok := loadSave(dir, 666); !ok {
+		t.Fatal("数据库不可用时应该写一次 JSON 兜底")
+	}
+
+	// 再进一次不能把已有 JSON 覆盖成空状态。
+	c.mu.Lock()
+	c.evState.Marks[50505] = 1
+	c.mu.Unlock()
+	c.ensureAccountSave()
+	sv, ok := loadSave(dir, 666)
+	if !ok {
+		t.Fatal("JSON 兜底丢失")
+	}
+	if _, exists := sv.Marks["50505"]; exists {
+		t.Fatalf("已有 JSON 不应被覆盖: %+v", sv)
+	}
+}
+
+// 旧 JSON 在数据库恢复后一次性迁移，之后以 SQLite 为准。
+func TestJSONMigratesToSQLite(t *testing.T) {
+	dir := t.TempDir()
+	oldStore, oldDir := setup.store, setup.saveDir
+	setup.store, setup.saveDir = nil, dir
+	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
+
+	if err := writeSave(dir, &Save{
+		Account: 5555, Map: 2801, X: 3306, Y: 976,
+		Marks: map[string]int{"50505": 1},
+		Items: map[string]int{"40834": 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := jystore.Open(filepath.Join(dir, "jy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	setup.store = st
+
+	lg, err := NewLogger(filepath.Join(dir, "t.log"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lg.Close()
+
+	c := &Conn{id: 7, account: 5555, log: lg}
+	c.loadPlayerState()
+	pl, ok, err := st.Load(5555)
+	if err != nil || !ok {
+		t.Fatalf("JSON 未迁移到 SQLite: ok=%v err=%v", ok, err)
+	}
+	if pl.Marks["50505"] != 1 || pl.Items["40834"] != 2 || pl.Map != 2801 {
+		t.Fatalf("迁移内容不符: %+v", pl)
+	}
+}
+
+// 没走到 0x19 且没有任何变更入口被调用时，不该产生存档。
+// 旧实现靠断线全量写会把空状态盖到已有存档上（2026-11-28 真机「已学武学全消失」）。
+func TestNoSaveBeforeEntered(t *testing.T) {
 	dir := t.TempDir()
 	st, err := jystore.Open(filepath.Join(dir, "jy.db"))
 	if err != nil {
@@ -155,11 +233,11 @@ func TestPersistSkippedBeforeEntered(t *testing.T) {
 	c := &Conn{id: 5, account: 888, log: lg} // entered 未置位
 	c.lastMap = 2801
 	c.evState = kvToState(&jystore.Player{Skills: map[string]int{"8006": 5}})
-	c.persist()
+	// 没有任何变更入口被调用，就不该产生存档；断线也不再兜底全量写。
 
-	if pl, ok, err := st.Load(888); err != nil {
+	if _, ok, err := st.Load(888); err != nil {
 		t.Fatalf("读库失败: %v", err)
-	} else if ok && (len(pl.Skills) > 0 || pl.Map != 0) {
-		t.Fatalf("未进入游戏的连接不该落库，实际 map=%d skills=%v", pl.Map, pl.Skills)
+	} else if ok {
+		t.Fatal("未进入游戏的连接不该落库")
 	}
 }

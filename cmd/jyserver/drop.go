@@ -22,6 +22,7 @@ package main
 import (
 	"math/rand"
 
+	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
 )
 
@@ -184,6 +185,36 @@ func buildItemIn(itemID uint16, durability, count byte) []byte {
 	return []byte{byte(itemID), byte(itemID >> 8), 0, 0, durability, count}
 }
 
+// sendItemIn 是所有 0x77 入包的统一入口：地面拾取和拜师标记入包共用这一条命令。
+//
+// stateDelta != 0 表示这是真实物品，发帧成功后把它写进 Items 并按物品域存档；
+// 标记入包传 0——标记的权威状态在事件引擎的 Marks 里，已由 saveEventChanges
+// 按标记域落盘，不能重复塞进 Items。
+//
+// 注意：send 本身会拿 c.mu；这里严格先发帧、再锁状态、最后在锁外存档。
+func (c *Conn) sendItemIn(itemID uint16, durability, count byte, stateDelta int) error {
+	if err := c.send(cmdItemIn77, buildItemIn(itemID, durability, count)); err != nil {
+		return err
+	}
+	if stateDelta == 0 {
+		return nil
+	}
+	key := int(itemID)
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	c.evState.Items[key] += stateDelta
+	val := c.evState.Items[key]
+	if val <= 0 {
+		delete(c.evState.Items, key)
+		val = 0
+	}
+	c.mu.Unlock()
+	c.saveItem(key, val)
+	return nil
+}
+
 // buildDropGone 构造 6 字节地面消失包：<jyid:u32><x><y>。
 func buildDropGone(jyid uint32, x, y byte) []byte {
 	return []byte{
@@ -207,7 +238,7 @@ func (c *Conn) pickUp(itemID uint16, x, y byte, auto bool) {
 	c.mu.Unlock()
 
 	dura := itemDurability(itemID)
-	if err := c.send(cmdItemIn77, buildItemIn(itemID, dura, 1)); err != nil {
+	if err := c.sendItemIn(itemID, dura, 1, 1); err != nil {
 		c.log.Printf("[#%d] 发 0x77 失败: %v", c.id, err)
 	}
 	if err := c.send(cmdDropGoneE8, buildDropGone(jyid, x, y)); err != nil {

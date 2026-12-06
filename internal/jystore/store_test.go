@@ -110,3 +110,68 @@ func TestSavePosCreatesRow(t *testing.T) {
 		t.Fatalf("位置不符: %+v", got)
 	}
 }
+
+// 增量写：只改自己那一格，其它域不能被覆盖。
+func TestUpsertKVsKeepsOtherDomains(t *testing.T) {
+	st := openTemp(t)
+	p := &Player{Account: 42, Map: 2801, X: 10, Y: 20,
+		Marks: map[string]int{"50058": 1}, Items: map[string]int{"40834": 3},
+		Attrs: map[string]int{"善恶": 500}, Skills: map[string]int{"57501": 1},
+		Marks2: map[string]int{}}
+	if err := st.Save(p); err != nil {
+		t.Fatal(err)
+	}
+
+	changes := []KVChange{
+		{Kind: "mark", Key: "50505", Val: 1},
+		{Kind: "attr", Key: "金钱", Val: 12345},
+		{Kind: "item", Key: "40834", Delete: true},
+	}
+	if err := st.UpsertKVs(42, changes); err != nil {
+		t.Fatalf("增量写失败: %v", err)
+	}
+
+	got, ok, err := st.Load(42)
+	if err != nil || !ok {
+		t.Fatalf("读取失败: ok=%v err=%v", ok, err)
+	}
+	if got.Marks["50058"] != 1 || got.Marks["50505"] != 1 {
+		t.Fatalf("标记被覆盖: %+v", got.Marks)
+	}
+	if got.Attrs["善恶"] != 500 || got.Attrs["金钱"] != 12345 {
+		t.Fatalf("属性被覆盖: %+v", got.Attrs)
+	}
+	if _, exists := got.Items["40834"]; exists {
+		t.Fatalf("归零物品应删除: %+v", got.Items)
+	}
+	if got.Skills["57501"] != 1 {
+		t.Fatalf("武学被覆盖: %+v", got.Skills)
+	}
+	if got.Map != 2801 || got.X != 10 || got.Y != 20 {
+		t.Fatalf("位置被覆盖: map=%d (%d,%d)", got.Map, got.X, got.Y)
+	}
+}
+
+// 名字/地图增量写互不覆盖。
+func TestSaveNameTitleAndMapAreIndependent(t *testing.T) {
+	st := openTemp(t)
+	if err := st.SavePos(77, 2801, 3306, 976); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveNameTitle(77, []byte{0xA2, 0xB3}, []byte{0xA4, 0xB4}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMap(77, 2824); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := st.Load(77)
+	if err != nil || !ok {
+		t.Fatalf("读取失败: ok=%v err=%v", ok, err)
+	}
+	if string(got.Name) != string([]byte{0xA2, 0xB3}) || string(got.Title) != string([]byte{0xA4, 0xB4}) {
+		t.Fatalf("名字/称号不符: %x / %x", got.Name, got.Title)
+	}
+	if got.Map != 2824 || got.X != 3306 || got.Y != 976 {
+		t.Fatalf("SaveMap 应只改地图: map=%d (%d,%d)", got.Map, got.X, got.Y)
+	}
+}

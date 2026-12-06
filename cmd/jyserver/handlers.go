@@ -66,7 +66,10 @@ const (
 )
 
 // markJingchengWuguan 是京城武馆 300 两拜师费写入的标记（事件 2824/3）。
-// 与 main.go 里历史常量 markAdmitted(50564) 不同：50505 才是用户存档里实际持有的那个。
+//
+// 2026-12-06 定案：**50505 才是「已拜师」标记**。早期 main.go 里的
+// markAdmitted = 50564 是错的 —— 50564 在 data/标记.csv 里叫「山居学武标记」，
+// 归属 1501 山居，与京城武馆无关，那个常量已删除。
 const markJingchengWuguan uint32 = 50505
 
 // handleMove06 处理 cmd=0x06 —— 客户端移动报点。
@@ -103,6 +106,12 @@ func handleMove06(c *Conn, args []byte) {
 // 事件脚本（data/事件.csv）只有「标记/物品/属性/武功/验证」这类**效果**，
 // 没有台词。所以这里返回的是"发生了什么"，不是对白。
 func applyEvent(st *jyevents.State, e *jyevents.Event) string {
+	text, _ := applyEventResult(st, e)
+	return text
+}
+
+// applyEventResult 除反馈文本外，还返回结构化变更，供存档层按域增量落盘。
+func applyEventResult(st *jyevents.State, e *jyevents.Event) (string, []jyevents.Change) {
 	name := e.Name
 	if name == "" {
 		name = fmt.Sprintf("事件%d", e.Key.EventID)
@@ -116,7 +125,7 @@ func applyEvent(st *jyevents.State, e *jyevents.Event) string {
 		} else {
 			b.WriteString("执行失败：" + err.Error())
 		}
-		return b.String()
+		return b.String(), nil
 	}
 	if res == nil || len(res.Applied) == 0 {
 		b.WriteString("无事发生")
@@ -126,7 +135,10 @@ func applyEvent(st *jyevents.State, e *jyevents.Event) string {
 	if len(res.Unknown) > 0 {
 		b.WriteString("（未识别：" + strings.Join(res.Unknown, "、") + "）")
 	}
-	return b.String()
+	if res == nil {
+		return b.String(), nil
+	}
+	return b.String(), res.Changes
 }
 
 // runEvent 查 (地图, 事件id) 对应的事件并**执行**它，再把结果回给客户端。
@@ -155,87 +167,6 @@ func buildSkill70(skillID uint16, level uint16, exp uint32) []byte {
 	p[10] = byte(exp >> 16)
 	p[11] = byte(exp >> 24)
 	return p
-}
-
-// registerMasterSkills 把师傅教的武功「注册」进角色技能表，返回技能名列表。
-//
-// D0 实测（2026-11-26）：Skills 存的是角色实际等级（少林长拳 3 级、少林身法 39 级），
-// 师傅.csv 的 Level 是该师傅能教的**上限**，不是初始等级。
-// 旧代码直接 `Skills[skill] = sk.Level` 会把新武功设成 100 级，
-// 于是 handleLearn5E 立刻判「已达上限」，永远消不了点。
-// 因此：已有存档等级必须保留，新武功从 0 起步；上限由 handleLearn5E
-// 从 setup.masterSkills 的 Level 独立校验。
-func registerMasterSkills(st *jyevents.State, skills []masterSkill) []string {
-	names := make([]string, 0, len(skills))
-	if st == nil {
-		return names
-	}
-	if st.Skills == nil {
-		st.Skills = make(map[int]int)
-	}
-	for _, sk := range skills {
-		if _, exists := st.Skills[int(sk.SkillCode)]; !exists {
-			st.Skills[int(sk.SkillCode)] = 0
-		}
-		names = append(names, sk.SkillName)
-	}
-	return names
-}
-
-// learnFromMaster 处理「向师傅学武」：把该师傅在 师傅.csv 里的武功记进事件状态
-// （存档会持久化），发一条系统讯息，并用 0x70 把武学面板写进客户端。
-func (c *Conn) learnFromMaster(m *master) {
-	if m == nil {
-		return
-	}
-	skills := setup.masterSkills[m.ItemID]
-	c.mu.Lock()
-	if c.evState == nil {
-		c.evState = jyevents.NewState()
-	}
-	// 金钱必须以「下发给客户端的 0x1E 里那个值」为准，否则两边不一致：
-	// 事件引擎从 0 开始被扣成负数，而客户端面板显示 100000。
-	if setup.money >= 0 {
-		c.evState.Attrs["金钱"] = int(setup.money)
-	}
-	names := registerMasterSkills(c.evState, skills)
-	if len(skills) == 0 {
-		key := int(m.ItemID)
-		if key == 0 {
-			key = int(m.EventID)
-		}
-		c.evState.Skills[key] = 1
-	}
-	c.mu.Unlock()
-
-	if len(skills) > 0 {
-		c.log.Printf("[#%d] 学武：%s（师傅 ID %d）教了 %d 门：%s",
-			c.id, m.Name, m.ItemID, len(skills), strings.Join(names, "、"))
-	} else {
-		c.log.Printf("[#%d] 学武：%s（师傅 ID %d）在 师傅.csv 里没有记录", c.id, m.Name, m.ItemID)
-	}
-
-	// 客户端是 Big5，发出去的文本必须是繁体，否则会整条发不出去。
-	// 名字优先用 师傅.csv 里的（= 客户端显示的名字）。
-	displayName := m.Name
-	if len(skills) > 0 && skills[0].MasterName != "" {
-		displayName = skills[0].MasterName
-	}
-	text := "【師傅】" + displayName + "　傳你"
-	if len(names) > 0 {
-		text += strings.Join(names, "、")
-	} else {
-		text += "一式"
-	}
-	text += "，已記入武學。"
-	_ = c.sendPossessionChange(jyproto.DialogSubSystem, text)
-
-	// 关键：整表重发一次「已学武学」（0xAA + 0x70），否则客户端面板与
-	// 消点窗口右栏都不会出现刚学到的武功（见 skillsync.go）。
-	c.sendSkillList()
-
-	// 立刻落库：只靠断线存档的话，玩家直接关窗口就白学了。
-	c.saveNow("学武")
 }
 
 // handleLearn5E 处理 C→S 0x5E —— 消点（向师傅学武 / 投入学习点数）。
@@ -399,22 +330,31 @@ func handleLearn5E(c *Conn, args []byte) {
 	// 只抬上限、不补当前值。必须在 saveNow 之前，让新上限随这次消点一起落库。
 	c.applyLearnCaps(skill, cur, next)
 
-	// 免费魔改路径的权威回填：必须放在 applyLearnCaps 的 4 帧上限之后，
-	// 否则客户端处理上限变化时会把先到的当前值清成 0（文档 72 §21）。
+	// 消点结果按域落盘：武学等级、熟练度/学习点数各走自己的入口；
+	// 上限变化已由 applyLearnCaps 在属性域写入。
+	// 必须先落盘，下面的 sendSkillList 才能读到新等级/新熟练度。
+	c.saveSkill(int(skill), next)
+	c.saveAttrs(map[string]int{expKey: expLeft, "学习点数": left})
+
+	// 消点后**不重发**已学武功整表（0xAA/0x70）。
+	//
+	// 2026-12-04 曾在这里加过 sendSkillList()，动机是「同一会话内刚学的武功在
+	// 客户端表里缺席」。但那属于「拜师新增一门武功」的场景，拜师路径已单独处理；
+	// 消点只是改一门已有武功的等级/熟练度，0x68 那一帧
+	// （武功 / 新等级 / 熟练度 / 剩学点 / 当前精）已经带全，客户端自己会回显。
+	//
+	// 2026-12-06 实测（临时跳过这一帧）：新学的搏击格斗在武学面板
+	// 正常出现、基本内功的等级与熟练度即时更新、精稳定在 450 —— 三项全对。
+	// 而且这一帧若排在 sendLearnVitalsBurst 之后，客户端处理武功表时会重建
+	// 武功对象、连带重算精气神，把刚回填的精冲成 0（本日「消点扣光精」的根因）。
+	// 官服 clearpoint 抓包里消点后也确实没有 0x70/0xAA。
+	//
+	// 免费魔改路径的权威回填：必须放在最后，覆盖前面所有帧（4 帧上限等）
+	// 对精气神的影响，否则客户端重算后会把当前值清成 0。
 	// 扣精路径（jCost>0）照官服 21:03 样本只回 0x68，不额外推 0x7B。
 	if jCost == 0 && sCost == 0 {
 		c.sendLearnVitalsBurst()
 	}
-
-	// 消点结果立刻落库（等级 + 熟练度 + 剩余学点 + 新上限都在 evState 里）。
-	c.saveNow("消点")
-
-	// 真 bug 修复（2026-12-04，文档 72 §13）：消点成功后此前只回 0x68，
-	// 从不重发已学武功整表。拜师（handleLearnMaster）与登录路径都已调用
-	// sendSkillList，唯独这里遗漏 —— 同一会话内刚学到的武功在客户端
-	// 0xAA（进阶 50 槽）/ 0x70（基本 15 槽）两张表里始终缺席。
-	// 蒋家心法 3921 属进阶槽，必须走 0xAA；基本内功 8006 走 0x70。
-	c.sendSkillList()
 }
 
 // 消点请求的三种拒绝原因（对应私服 FUN_006ef0f0 里的三句提示）。
@@ -537,8 +477,9 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
 	}
-	text := applyEvent(c.evState, e)
+	text, changes := applyEventResult(c.evState, e)
 	c.mu.Unlock()
+	c.saveEventChanges(changes)
 	c.log.Printf("[#%d] 执行事件 map=%d id=%d「%s」→ %s", c.id, e.Key.MapID, e.Key.EventID, e.Name, text)
 
 	// 反馈走 0x14 sub=3（系统讯息，已实测可显示）
@@ -585,7 +526,13 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	c.lastSceneAt = time.Now()
 	c.lastMap = mapID
 	c.lastX, c.lastY = x, y
+	worldMap := !c.battleActive
 	c.mu.Unlock()
+	if worldMap {
+		// 换图是离散事件：地图和落点各写各的字段，不等 2 秒位置节流。
+		c.saveMap(mapID)
+		c.savePosition(mapID, x, y)
+	}
 	c.log.Printf("[#%d] 已下发落地序列：地图 %d (%d,%d) flag=0x%02X",
 		c.id, mapID, x, y, flag)
 }
@@ -703,24 +650,12 @@ func handleBoundary6F(c *Conn, args []byte) {
 	c.mu.Unlock()
 	if cfg.BattleEnabled && sameMap {
 		ev := uint32(args[0]) | uint32(args[1])<<8 | uint32(args[2])<<16 | uint32(args[3])<<24
-		// 新版服务端只保留明雷：客户端旧逻辑仍会为暗雷发同图 0x6F，服务端直接不认。
-		// 不在白名单里的事件只记日志，不置 battleFrom6F、不回包；
-		// handleBattleStart30 会连带忽略紧随其后的 0x30(tgt=0)，避免「走着走着进战斗」。
-		if cfg.SuppressAmbush && !isAllowedSceneEvent(mp, ev, x) {
-			c.mu.Lock()
-			c.battleFrom6F = false
-			c.ambushSuppressed = true
-			c.ambushSuppressedAt = time.Now()
-			c.mu.Unlock()
-			c.log.Printf("[#%d] 同图 0x6F 事件 %d（地图 %d 点 %d）不在明雷白名单：按新版服务端屏蔽暗雷，不回包、忽略后续 0x30",
-				c.id, ev, mp, x)
-			return
-		}
+		// 2026-12-02 20:09 官服抓包：服务端对走路暗雷也完整响应，
+		// 同图 0x6F 一律只置等待标记、不回 0x08，让紧随其后的 0x30 进战斗。
 		c.mu.Lock()
 		c.battleFrom6F = true
-		c.ambushSuppressed = false
 		c.mu.Unlock()
-		c.log.Printf("[#%d] 同图 0x6F：明雷点触发（事件 %d，地图 %d 点 %d），不回 0x08，等 0x30 进战斗",
+		c.log.Printf("[#%d] 同图 0x6F（事件 %d，地图 %d 点 %d）：不回 0x08，等 0x30 进战斗",
 			c.id, ev, mp, x)
 		return
 	}
@@ -825,55 +760,6 @@ func buildPage7D(pageID uint16, opts []uint16) []byte {
 	}
 	return pkt
 }
-
-// paidBranchPage 把「未拜师树」的 0x6B 页改写成官服 L1 已拜师树。
-//
-// ⚠️ DEPRECATED（2026-12-05 18:20，文档72 §34/§35）：本函数已不再被 handleClick6B
-// 调用。官服真帧证明服务端只回显 0x6B 请求的页，对话树由客户端本地持有物列表决定：
-// 50505 通过 0x77 入包（付款当场）/ 0x1E 物品区（重登）写入。0x7D 改写只是表现层
-// workaround，页4 能显示但点「我想学武」客户端仍发页1，已推翻。保留仅供旧测试编译。
-//
-// 定案证据（clearpoint_reference.log 21:03，账号已带 50505）：
-//
-//	C→S 0x6B 页4 → S→C 0x7D 04 00 06 00
-//	C→S 0x6B 页5 → S→C 0x7D 05 00 07 00 08 00
-//
-// 本服存档号 101750 的客户端本地没有标记，重登后仍从 0x6B 页1→2→3 走付款树，
-// 即便两轮 0x14 sub=08 标记同步也不翻树。于是服务端在 0x6B→0x7D 处改写：
-// 页1「恳准拜师」→ 页4「我想跟师父学武」（只需选项6）；
-// 页2/页3（付款确认）→ 页5 学习入口（选项7/8）。
-//
-// 只在 map=2824 且标记 50505 非 0 时生效，cfg.PaidBranchByMark 可关掉回落旧行为。
-// 不执行 (2824,3) 收费事件——那一步本就不该发生；账本侧 paidMarkOf 仍保留兜底。
-//
-// 2026-12-05 17:12 修正（文档 72 §30）：页4 显示成功，但客户端点「我想学武」
-// 后**仍发 0x6B 页1**（seq 由 04 递增到 07，列表还是 [0 1 1]，从未出现页5）。
-// 也就是说 0x7D 只改显示文本，不改客户端本地树。stage 由服务端记录：
-// 发过页4 之后的下一次页1 请求直接推进成页5（官服 L1 的 05 00 07 00 08 00）。
-func paidBranchPage(mapID uint16, req clickReq, hasMark bool, stage uint8) (uint16, []uint16, bool) {
-	if !hasMark || !cfg.PaidBranchByMark || mapID != 2824 {
-		return req.PageID, req.pageOptions(), false
-	}
-	switch req.PageID {
-	case 1:
-		// 客户端本地树永远停在页1；靠服务端推进状态区分「刚进对话」与「点了学武」。
-		if stage >= 1 {
-			return 5, []uint16{7, 8}, true
-		}
-		return 4, []uint16{6}, true
-	case 2, 3:
-		return 5, []uint16{7, 8}, true
-	case 4, 5:
-		// 客户端已经翻到已付费树：原样回显，但必须压住 (2824,5) 的拜师收费事件。
-		// 否则玩家点「我想跟师父学武」那一下会被事件表当成第一次拜师再扣 300。
-		return req.PageID, req.pageOptions(), true
-	default:
-		return req.PageID, req.pageOptions(), false
-	}
-}
-
-// paidTreeStageTTL 超过这个时间没再推进，视为玩家重新点 NPC，从页4重新走。
-const paidTreeStageTTL = 60 * time.Second
 
 // handleClick6B 处理 cmd=0x6B —— 点 NPC，或选中某一项对话选项。
 //
@@ -1008,7 +894,13 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 需要条件（拜师 = "无门派"、收费 = "金钱>=300"）在事件表里，逐条求值。
 	if ok, why := e.Check(jyevents.CondCtx{Money: int64(money), Marks: marks}); !ok {
 		c.log.Printf("[#%d] 末级点击 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
-		c.sendSysText("【" + e.Name + "】" + why)
+		// 排斥条件（"需要有某个标记才能进"）**不向客户端发滚动消息**。
+		// 客户端本来就会按标记翻对话树、自己给出对应提示；服务端再推一条
+		// 0x1A 只会多出一行与官服不同的系统消息（2026-12-06 用户要求）。
+		// 其余条件（拜师无门派、银两不足等）仍照旧提示。
+		if !strings.HasPrefix(why, "排斥条件命中：") {
+			c.sendSysText("【" + e.Name + "】" + why)
+		}
 		return
 	}
 
@@ -1037,7 +929,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 同上：事件引擎写 st 的 5 张 map，必须在 c.mu 内执行；
 	// 顺带把「回写金钱」放进同一锁段，避免中间被 tick 插入读到半更新状态。
 	c.mu.Lock()
-	text := applyEvent(st, e)
+	text, changes := applyEventResult(st, e)
 	if v, ok := st.Attrs["金钱"]; ok {
 		c.moneyNow = v
 	}
@@ -1051,6 +943,9 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 		}
 	}
 	c.mu.Unlock()
+
+	// 同一次事件里的标记/物品/属性分别落到各自保存入口，不做全量覆盖。
+	c.saveEventChanges(changes)
 
 	c.log.Printf("[#%d] 执行事件 map=%d 页=%d → %s（余 %d 两）", c.id, mapID, pageID, text, money)
 	// 私服真机顺序：末级点击先来一条 0x7B（客户端靠它刷新金钱显示），
@@ -1133,11 +1028,11 @@ func handleReady(c *Conn, args []byte) {
 	c.log.Printf("[#%d] 客户端就绪，开始下发角色数据与场景", c.id)
 
 	c.loadPlayerState() // 必须先载入，0x1E 才会用上次的位置
-	// 从这一刻起本连接才有「完整状态」，才允许写存档（见 Conn.entered）。
+	// 标记本连接已进入游戏；存档不再靠这个标志放行，而是各变更域自行落盘。
 	c.mu.Lock()
 	c.entered = true
 	c.mu.Unlock()
-	c.startAutosave()
+	c.ensureAccountSave()
 	c.sendCharData()
 	// 精气神/内力：0x1E 里是模板值，存档里的真实值要用 0x7B 追一次（vitals.go）
 	v := c.initVitals()
@@ -1171,57 +1066,6 @@ func handleReady(c *Conn, args []byte) {
 	// 存档已有标记要同步给客户端：客户端本地标记重登即空，不发就会走付款分支
 	// （paidMarkOf 只在账本侧拦扣钱，改不了客户端对话树）。见 sendLoginMarks。
 	c.sendLoginMarks()
-	// 登录探针（实验开关，默认空）：登录末尾按序下发额外帧，用于 A/B 定位
-	// 「官服客户端不发暗雷」到底是登录期哪个配置帧造成的。见 parseLoginProbe。
-	c.sendLoginProbe()
-}
-
-// parseLoginProbe 解析 `login_probe=cmd:HEX;cmd:HEX`。
-// 例：`a9:960000000000000000000100000000;c2:0601000200030004`。
-// cmd 为 1~2 位十六进制，HEX 为偶数长度；任一段非法则跳过该段并继续。
-func parseLoginProbe(spec string) []struct {
-	cmd     byte
-	payload []byte
-} {
-	type frame = struct {
-		cmd     byte
-		payload []byte
-	}
-	var out []frame
-	for _, part := range strings.Split(spec, ";") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		cs, hs, ok := strings.Cut(part, ":")
-		if !ok {
-			continue
-		}
-		cmd, err := strconv.ParseUint(strings.TrimSpace(cs), 16, 8)
-		if err != nil {
-			continue
-		}
-		payload, err := hex.DecodeString(strings.TrimSpace(hs))
-		if err != nil {
-			continue
-		}
-		out = append(out, frame{byte(cmd), payload})
-	}
-	return out
-}
-
-func (c *Conn) sendLoginProbe() {
-	frames := parseLoginProbe(cfg.LoginProbe)
-	for _, f := range frames {
-		if err := c.send(f.cmd, f.payload); err != nil {
-			c.log.Printf("[#%d] 登录探针下发 0x%02X 失败: %v", c.id, f.cmd, err)
-			continue
-		}
-		c.log.Printf("[#%d] 登录探针下发 cmd=0x%02X len=%d payload=%X", c.id, f.cmd, len(f.payload), f.payload)
-	}
-	if len(frames) > 0 {
-		c.log.Printf("[#%d] 登录探针共下发 %d 帧", c.id, len(frames))
-	}
 }
 
 func (c *Conn) sendReply(ok bool) {

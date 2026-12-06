@@ -1,6 +1,6 @@
 package main
 
-// 回归：消点成功后必须重发已学武功整表（文档 72 §13）。
+// 回归：消点成功后**不得**重发已学武功整表（文档 72 §13 的结论已在 12-06 推翻）。
 //
 // 真帧来源：2026-12-04 16:57–17:00 用户会话日志。
 //
@@ -9,9 +9,16 @@ package main
 //	16:57:45 C->S 0x61 05 51 0F → S->C 0x6E 05 51 0F（灯笼勾蒋家心法 3921）
 //	17:00   战斗仍出「易筋经」飘字
 //
-// 根因：handleLearn5E 成功后只回 0x68，从不调用 sendSkillList；
-// 拜师（handleLearnMaster）与登录（handleReady）路径都有，唯独消点遗漏。
-// 同一会话内不重登时，客户端 0xAA/0x70 两张表始终停留在登录时的空表。
+// 当时的判断是「消点不调 sendSkillList，所以客户端武功表是空的，才导致飘字不对」，
+// 于是在 handleLearn5E 里补了一次 sendSkillList。
+//
+// 2026-12-06 实测推翻该判断：临时跳过这一帧后，
+// 新学的搏击格斗在武学面板正常出现、基本内功的等级与熟练度即时更新、精稳定 450，
+// 三项全对。真帧本来就不发，说明客户端确实拿 0x68 自己回显。
+// 而补的这一帧排在 0x7B 回填之后，客户端处理武功表时会重建武功对象、连带重算
+// 精气神，把刚回填的精冲成 0 —— 正是「消点扣光精」的根因。
+//
+// 拜师（handleLearnMaster）与登录（handleReady）路径仍照发，那是「新增一门武功」的场景。
 
 import (
 	"os"
@@ -54,7 +61,7 @@ func TestLearn3921GoesToAA(t *testing.T) {
 // TestLearn5ECallsSendSkillList 源码级守护：消点成功路径必须重发整表。
 // 不用反射/打桩是因为 Conn 依赖真实 socket 与 setup 全局；这里只守住
 // "函数体内有调用" 这一不变量，防止后续重构再次把这一行删掉。
-func TestLearn5ECallsSendSkillList(t *testing.T) {
+func TestLearn5EDoesNotResendSkillList(t *testing.T) {
 	src, err := os.ReadFile("handlers.go")
 	if err != nil {
 		t.Fatal(err)
@@ -71,9 +78,10 @@ func TestLearn5ECallsSendSkillList(t *testing.T) {
 		t.Fatal("找不到 handleLearn5E 函数末尾")
 	}
 	body := rest[:end+1]
-	if !strings.Contains(body, "c.sendSkillList()") {
-		t.Fatal("handleLearn5E 成功路径未调用 c.sendSkillList()：" +
-			"同一会话内消点学到的武功不会进客户端 0xAA/0x70 表（文档 72 §13）")
+	if strings.Contains(body, "c.sendSkillList()") {
+		t.Fatal("handleLearn5E 不应再调用 c.sendSkillList()：" +
+			"0x68 已带全新等级与熟练度，客户端能自己回显（2026-12-06 实测）；" +
+			"且该帧排在 0x7B 之后会把刚回填的精冲成 0")
 	}
 	// 2026-12-04：私服魔改为「消点不扣精」后，客户端本地扣的精不会上报，
 	// 服务端必须在成功路径上回权威当前值，否则面板会被客户端自己扣到 0。

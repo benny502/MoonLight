@@ -96,10 +96,6 @@ type serverConfig struct {
 	// 登录时用 0x6E 逐槽补发存档里的灯笼装备表（文档 51 §1.6）。
 	// 真服靠 0x1E 回填，但 Go 服 1413 模板与真服 1965 布局不通用，故走 0x6E。
 	EquipLoginResend bool
-	// DEPRECATED（文档72 §34/§35）：0x7D 对话页改写开关，已证实是 workaround。
-	// 真实机制是 50505 作为物品经 0x77（付款当场）/ 0x1E 物品区（重登）写入客户端。
-	// 保留字段只为兼容旧 config.ini，当前 handleClick6B 不再读取它。
-	PaidBranchByMark bool
 
 	// 消点提升精/气/神/内力上限：私服自己加的改动，2026-11-29 17:44 真服抓包定案
 	// （文档 48 §1.3）。真服在消「基本內功 8006」后连发 4 帧单 attr 0x7B：
@@ -134,19 +130,6 @@ type serverConfig struct {
 	// 其余地图按客户端场景怪走（PreferSceneEIDs 生效）。
 	// 格式：`12994-13078,13083-13099,2654,2801,4000`；空串 = 没有权威图（全按场景怪）。
 	SpawnAuthorityMaps string
-	// 2026-12-02 定案：暗雷（大地图走到某点自动遇敌）是旧版机制，新版客户端仍会发
-	// 同图 0x6F，但服务端已屏蔽，只保留明雷（可看见的场景怪/事件点）。
-	// SuppressAmbush=1 时，白名单外的同图 0x6F 不进战斗，并忽略紧随其后的 0x30(tgt=0)。
-	SuppressAmbush bool
-	// 明雷白名单，格式 `地图:点号`（点号 = 0x6F[6:8]，如不良少年 5000:321）。
-	// ⚠️ 不要用事件号做键：文档 55 §15.4/56 §5 已定案事件号两边 8 场从未相同，
-	// 是客户端进程动态编号（369/430/476/581 都指向同一个 5000:321 不良少年）。
-	// 为兼容旧配置，第二字段也会匹配事件号（0x6F[0:4]）；优先按点号理解。
-	SceneEventAllowlist string
-	// 登录探针（实验用，默认空）：在 handleReady 末尾按序下发额外帧，格式 `cmd:HEX;cmd:HEX`。
-	// 2026-12-02 20:09 官服抓到稳定复现的走路暗雷，证明「登录期开关」假设错误，
-	// A9/B9/B7/C2 全部排除；探针保留仅为通用调试工具，正常运行留空。
-	LoginProbe string
 	// 2026-12-02 20:09 官服抓包（darkthunder）：D1 头 2B 是战斗句柄（样本 0x0017），
 	// 客户端在随后的 0xD9/0xD2 原样回传；官服按场次递增，Go 服从 BattleHandleBase 起递增。
 	// 句柄不参与任何服务端校验，仅用于逐字节还原；默认 1 保持旧行为。
@@ -230,7 +213,6 @@ func defaultServerConfig() serverConfig {
 		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
 		EquipReplyMode:   "6e", // 真服实测：0x61 后回 0x6E + 上行 3 字节回声
 		EquipLoginResend: true, // 登录逐槽补发装备表（真服靠 0x1E，Go 服走 0x6E）
-		PaidBranchByMark: true, // 文档72 §29：按 50505 标记直接回官服已付费页 4/5
 
 		// 消点提升上限：数值全部来自 17:44 真服抓包，不臆测。
 		LearnCapSync:    "relative",
@@ -260,9 +242,6 @@ func defaultServerConfig() serverConfig {
 		SpawnTableOn:        true,
 		PreferSceneEIDs:     true,
 		SpawnAuthorityMaps:  "12994-13078,13083-13099,2654,2801,4000",
-		SuppressAmbush:      false, // 20:09 官服抓包证明服务端不屏蔽暗雷
-		SceneEventAllowlist: "5000:321",
-		LoginProbe:          "",
 		BattleHandleBase:    1,
 		BattleOpenDD:        true, // 对齐官服 0xDD 14B 开战帧
 		SpawnMobID:          40011,
@@ -517,13 +496,6 @@ func applyConfig(data []byte) {
 			default:
 				cfg.EquipLoginResend = true
 			}
-		case strings.EqualFold(string(key), "paid_branch_by_mark"):
-			switch strings.ToLower(strings.TrimSpace(val)) {
-			case "0", "off", "false", "no":
-				cfg.PaidBranchByMark = false
-			default:
-				cfg.PaidBranchByMark = true
-			}
 		case strings.EqualFold(string(key), "learn_cap_sync"):
 			switch strings.ToLower(strings.TrimSpace(val)) {
 			case "0", "off", "false", "no":
@@ -577,12 +549,6 @@ func applyConfig(data []byte) {
 			cfg.PreferSceneEIDs = truthy(val)
 		case strings.EqualFold(string(key), "spawn_authority_maps"):
 			cfg.SpawnAuthorityMaps = val
-		case strings.EqualFold(string(key), "suppress_ambush"):
-			cfg.SuppressAmbush = truthy(val)
-		case strings.EqualFold(string(key), "scene_event_allowlist"):
-			cfg.SceneEventAllowlist = val
-		case strings.EqualFold(string(key), "login_probe"):
-			cfg.LoginProbe = val
 		case strings.EqualFold(string(key), "battle_handle_base"):
 			if n, err := strconv.ParseUint(val, 0, 16); err == nil {
 				cfg.BattleHandleBase = uint16(n)
@@ -717,48 +683,6 @@ func isSpawnAuthorityMap(mapID uint16) bool {
 	return false
 }
 
-// isAllowedSceneEvent 判断同图 0x6F 是否在「明雷」白名单里。
-//
-// 白名单格式：`地图:点号`，多个用逗号分隔；地图或点号可写 `*`。
-// 点号 = 0x6F[6:8]（args[6:8]），是稳定的明雷触发点（不良少年 = 5000:321）。
-// ⚠️ 事件号 0x6F[0:4] 每次触发都在变（8 场从未相同，文档 55/56），不能做键；
-// 但为兼容旧配置 `5000:430,5000:476`，第二字段若匹配事件号也放行。
-// 白名单为空 = 一律不放行（新版服务端屏蔽暗雷的缺省行为）。
-func isAllowedSceneEvent(mapID uint16, event uint32, point uint16) bool {
-	if mapID == 0 {
-		return false
-	}
-	for _, part := range strings.Split(cfg.SceneEventAllowlist, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		mp, key, ok := strings.Cut(part, ":")
-		if !ok {
-			continue
-		}
-		mp, key = strings.TrimSpace(mp), strings.TrimSpace(key)
-		if mp != "*" {
-			n, err := strconv.Atoi(mp)
-			if err != nil || n < 0 || n > 65535 || uint16(n) != mapID {
-				continue
-			}
-		}
-		if key == "*" {
-			return true
-		}
-		n, err := strconv.ParseUint(key, 10, 32)
-		if err != nil {
-			continue
-		}
-		// 优先按点号匹配；兼容旧配置把事件号写在第二字段。
-		if uint64(point) == n || uint64(event) == n {
-			return true
-		}
-	}
-	return false
-}
-
 // truthy 解析布尔值：1/true/yes/on/开 都算真。
 func truthy(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
@@ -802,7 +726,7 @@ func describeConfig() string {
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d，阈值 %d%% 实测表 %v）"+
 		" / 修炼内功 %s（每次 +%d 熟练度，-%d 内力）"+
-		" / 主动进战斗 %v（刷怪表 %v，场景eid优先 %v，暗雷屏蔽 %v 明雷白名单 [%s]，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s，敌人受击 hp %d/%d击） / 来源 %s", cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
+		" / 主动进战斗 %v（刷怪表 %v，场景eid优先 %v，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s，敌人受击 hp %d/%d击） / 来源 %s", cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
@@ -814,7 +738,7 @@ func describeConfig() string {
 		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei,
 		cfg.LearnNeedPct, cfg.NeedTableOn,
 		cfg.NeigongReply, cfg.NeigongGain, cfg.NeigongNeiCost,
-		cfg.BattleEnabled, cfg.SpawnTableOn, cfg.PreferSceneEIDs, cfg.SuppressAmbush, cfg.SceneEventAllowlist,
+		cfg.BattleEnabled, cfg.SpawnTableOn, cfg.PreferSceneEIDs,
 		cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
 		cfg.BattleMotionEnabled, gridText(cfg.BattleGridMask),
 		cfg.EnemyAckHP, cfg.EnemyHitsToKill,

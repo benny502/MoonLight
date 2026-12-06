@@ -99,10 +99,13 @@ func handleUseItem(c *Conn, args []byte) {
 		}
 		c.mu.Lock()
 		c.evState.Items[id] -= count
-		if c.evState.Items[id] <= 0 {
+		left := c.evState.Items[id]
+		if left <= 0 {
 			delete(c.evState.Items, id)
+			left = 0
 		}
 		c.mu.Unlock()
+		c.saveItem(id, left)
 	}
 
 	// 药品效果一律按「药品.csv 的回复量」加到**服务端记账的当前值**上，
@@ -144,6 +147,7 @@ func handleUseItem(c *Conn, args []byte) {
 		extra["杀气"] = c.evState.Attrs["杀气"]
 	}
 	c.mu.Unlock()
+	c.saveAttrs(extra)
 
 	// 0x7B 必须**无条件**下发，不能看 vChanged。
 	//
