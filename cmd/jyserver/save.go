@@ -42,6 +42,53 @@ type Save struct {
 
 var saveMu sync.Mutex // 同一账号并发写保护（同账号只允许一个连接，这里只做保险）
 
+// 学点只有一个权威账本：「学习点数」= DB 的 study_count。
+//
+// 历史上曾同时存在「学点」（战斗/药品加成，初值 300）和「学习点数」（消点，
+// 初值 45000），两者都映射到 0x7B 的 0x28，面板看起来像「结算后又倒扣学点」。
+// 现在统一写 attrStudyPoints；attrStudyLegacy 只用于读旧档并一次性迁移。
+const (
+	attrStudyPoints = "学习点数"
+	attrStudyLegacy = "学点"
+	attrStudyMerged = "学点已合并"
+
+	// studyPointsCap 是学点上限，抄私服 DFD8.ecode（结算分支 `学点 > 65200 ⇒ 65200`）。
+	// 客户端把学点存在 u16 字段里（运行时 obj+0x86），超过 65535 会回绕成小数，
+	// 所以必须在上限处夹住，不能让它自然增长。
+	studyPointsCap = 65200
+)
+
+// mergeLegacyStudyPoints 把旧档里的「学点」并入「学习点数」，返回是否发现旧键。
+//
+// 幂等：attrStudyMerged 标记存在时不再累加旧键，避免旧 DB 行没删干净导致
+// 每次登录都重复加一次。合并后旧键从内存移除，调用方负责把它从 DB 删掉。
+func mergeLegacyStudyPoints(attrs map[string]int) bool {
+	if attrs == nil {
+		return false
+	}
+	legacy, hasLegacy := attrs[attrStudyLegacy]
+	if !hasLegacy {
+		return false
+	}
+	if attrs[attrStudyMerged] == 0 {
+		attrs[attrStudyPoints] += legacy
+		attrs[attrStudyMerged] = 1
+	}
+	delete(attrs, attrStudyLegacy)
+	return true
+}
+
+// studyPointsOf 取消点余额：优先权威字段，旧档没有时退回旧字段，都没有用初始值。
+func studyPointsOf(attrs map[string]int) int {
+	if v, ok := attrs[attrStudyPoints]; ok {
+		return v
+	}
+	if v, ok := attrs[attrStudyLegacy]; ok {
+		return v
+	}
+	return studyPoints
+}
+
 // savePath 返回某账号的存档路径。
 func savePath(dir string, account uint32) string {
 	return filepath.Join(dir, fmt.Sprintf("%d.json", account))
@@ -323,6 +370,7 @@ func (sv *Save) toState() *jyevents.State {
 	for k, v := range sv.Attrs {
 		st.Attrs[k] = v
 	}
+	mergeLegacyStudyPoints(st.Attrs)
 	for k, v := range sv.Skills {
 		if id, ok := atoiKey(k); ok {
 			st.Skills[id] = v
@@ -412,6 +460,7 @@ func cloneStateLocked(st *jyevents.State) *jyevents.State {
 	for k, v := range st.Attrs {
 		out.Attrs[k] = v
 	}
+	mergeLegacyStudyPoints(out.Attrs)
 	for k, v := range st.Skills {
 		out.Skills[k] = v
 	}

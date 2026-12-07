@@ -138,7 +138,7 @@ func TestBuildAttrAck7B(t *testing.T) {
 // attrsTo7B：六项全部映射到已验证的 attr id，且输出顺序固定（实战/学点/杀气/金钱/气血/内力）。
 func TestAttrsTo7B(t *testing.T) {
 	attrs := map[string]int{
-		"金钱": 1199, "杀气": 92880, "学点": 47700,
+		"金钱": 1199, "杀气": 92880, attrStudyPoints: 47700,
 		"实战": 106695000, "气血": 57967, "内力": 409,
 	}
 	entries, unknown := attrsTo7B(attrs)
@@ -157,6 +157,30 @@ func TestAttrsTo7B(t *testing.T) {
 	// 未知属性只报出、不构造（防止把未验证的 id 发给客户端）
 	if _, unk := attrsTo7B(map[string]int{"名声": 1}); len(unk) != 1 || unk[0] != "名声" {
 		t.Errorf("名声应被列为未知，实际 %v", unk)
+	}
+}
+
+// 学点双账合并后，0x7B 的 0x28 只能有一个值。
+// 旧键还在旧存档里时，「学习点数」必须优先，不能让 map 遍历顺序决定面板值。
+func TestAttrsTo7BStudyAliasPrecedence(t *testing.T) {
+	both := map[string]int{
+		attrStudyPoints: 45283,
+		attrStudyLegacy: 300,
+	}
+	for i := 0; i < 20; i++ {
+		entries, unknown := attrsTo7B(both)
+		if len(unknown) != 0 {
+			t.Fatalf("学点别名不应算未知属性：%v", unknown)
+		}
+		if len(entries) != 1 || entries[0].ID != AttrIDStudy || entries[0].Value != 45283 {
+			t.Fatalf("双键并存时应只发正式账本 45283，实际 %+v", entries)
+		}
+	}
+
+	// 只有旧键时仍可映射，保证读旧档未迁移前不会丢字段。
+	entries, unknown := attrsTo7B(map[string]int{attrStudyLegacy: 300})
+	if len(unknown) != 0 || len(entries) != 1 || entries[0].Value != 300 {
+		t.Fatalf("旧键单独存在应映射 0x28=300，实际 %+v / %v", entries, unknown)
 	}
 }
 

@@ -192,25 +192,33 @@ func TestKillReportTypeFilter(t *testing.T) {
 		}, s
 	}
 
-	// 实测原帧：攻击者 0x05FA8C3C | type=0x45 | eid 0x000D74A5 | 计数 9 | 尾 CF
+	// 实测原帧：攻击者 0x05FA8C3C | type=0x45 | 被打者 0x000D74A5 | 计数 9 | 尾 CF。
+	// 2026-12-07 方向定案后，args[3]=0x05 ⇒ 这是「怪打人」帧：玩家受击、怪绝不结算。
 	attack := []byte{0x3C, 0x8C, 0xFA, 0x05, 0x45, 0xA5, 0x74, 0x0D, 0x00, 0x09, 0x00, 0x00, 0x00, 0xCF}
 	c, sock := newConn()
 	handleKillReportDF(c, attack)
-	if len(sock.frames) != 0 || c.battleSettled != 0 {
-		t.Fatalf("type=0x45 是过程上报，不应结算：发了 %d 帧、settled=%d", len(sock.frames), c.battleSettled)
+	if c.battleSettled != 0 {
+		t.Fatalf("怪打人帧不应结算任何怪：settled=%d", c.battleSettled)
+	}
+	if len(sock.frames) == 0 {
+		t.Error("怪打人帧应回一条玩家血条 0xD8")
 	}
 
-	// 默认白名单为空：0x13 也不结算（它只是「命中 1 只」的密文，不是击杀 type）。
-	kill := []byte{0x3C, 0x8C, 0xFA, 0x05, 0x13, 0xA5, 0x74, 0x0D, 0x00, 0x17, 0x00, 0x00, 0x00, 0xCF}
-	c2, sock2 := newConn()
+	// 我方攻击方向的帧（args[3]=0x00）：account=0 时 key=0xA0DEF，
+	// 被攻击者密文 0x05FC7800 解出 0x05F675EF（名册里那只怪）。
+	// 默认白名单为空：type=0x13 不结算（它只是命中上报，不是击杀 type）。
+	kill := []byte{0x09, 0xB8, 0x0B, 0x00, 0x13, 0x00, 0xC7, 0x5F, 0x05, 0x17, 0x00, 0x00, 0x00, 0xCF}
+	c2, _ := newConn()
+	c2.battleRandSeedSet = false // 无 seed ⇒ 走旧的 type 过滤路径
 	handleKillReportDF(c2, kill)
-	if len(sock2.frames) != 0 || c2.battleSettled != 0 {
-		t.Fatalf("默认不应按 0xDF 结算：发了 %d 帧、settled=%d", len(sock2.frames), c2.battleSettled)
+	if c2.battleSettled != 0 {
+		t.Fatalf("默认不应按 0xDF 结算：settled=%d", c2.battleSettled)
 	}
 
 	// 显式配置才回到旧行为（A/B 对照用）。
 	cfg.KillReportTypes = []byte{0x13}
 	c3, sock3 := newConn()
+	c3.battleRandSeedSet = false
 	handleKillReportDF(c3, kill)
 	if len(sock3.frames) == 0 || c3.battleSettled == 0 {
 		t.Fatalf("显式配置 0x13 后应结算：发了 %d 帧、settled=%d", len(sock3.frames), c3.battleSettled)
@@ -242,5 +250,38 @@ func TestSettleKillsDoesNotSpendJing(t *testing.T) {
 	}
 	if after.Shen != before.Shen {
 		t.Fatalf("击杀结算不应扣精神：%d → %d", before.Shen, after.Shen)
+	}
+}
+
+// 击杀结算只写权威学点账本，0x7B 里 0x28 只能出现一次。
+func TestSettleKillsUsesSingleStudyLedger(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+	cfg = defaultServerConfig()
+
+	c := newVitalsConn()
+	c.initVitals()
+	c.sock = &captureSock{} // 只统计结算本身发的帧
+	c.evState.Attrs[attrStudyPoints] = 45000
+	c.evState.Attrs[attrStudyLegacy] = 300 // 模拟旧键还没被迁移掉
+
+	c.settleKills(1)
+	if got := c.evState.Attrs[attrStudyPoints]; got <= 45000 {
+		t.Fatalf("战斗学点应加到权威账本，实际 %d", got)
+	}
+	if _, ok := c.evState.Attrs[attrStudyLegacy]; ok {
+		t.Fatal("结算不应继续写旧学点键")
+	}
+
+	studyEntries := 0
+	for _, p := range framesByCmd(c.sock.(*captureSock), cmdAttr7B) {
+		for i := 0; i+6 <= len(p); i += 6 {
+			if p[i] == AttrIDStudy {
+				studyEntries++
+			}
+		}
+	}
+	if studyEntries != 1 {
+		t.Fatalf("一次结算应只发一条 0x28，实际 %d 条", studyEntries)
 	}
 }

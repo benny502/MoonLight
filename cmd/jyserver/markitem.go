@@ -2,9 +2,7 @@ package main
 
 // 拜师标记的**真实协议载体**（2026-12-05 官服 L1 定案，文档 72 §34/§35）。
 //
-// 推翻的旧结论：
-//   - 0x14 sub=08「得到標記﹕京城武館標記 」只是提示文本，不写客户端状态。
-//     16:50 登录期两轮补发实测仍走付款树。
+// 两条已证伪的旧认知，别再往回改：
 //   - 门派/师承字段无关：付款后门派仍全「无」，对话树当场翻徒弟分支。
 //   - 0x7D 只能改当前显示文本，改不了客户端本地对话树；paidBranchPage/stage 是 workaround。
 //
@@ -50,28 +48,63 @@ func (c *Conn) sendMarkItemIn(markID uint32) bool {
 	return true
 }
 
-// 0x1E 物品区布局（官服 1493 与 Go 1413 模板完全一致，均已用真帧逐字节核对）：
+// 0x1E 物品区布局（2026-12-07 由四份官服样本互证，含条数字段）：
 //
-//	起点    0x7（载荷内，cmd 字节之后）
-//	步长    5 字节
-//	槽格式  <u16 itemID><u8 0><u8 0><u8 耐久>
-//	空槽    itemID==0 && 两字节 0 && 耐久==0
+//	[0x5:0x7]        u16 物品条数 N
+//	[0x7:0x7+5N]     N × 5 字节 <u16 itemID><u8 0><u8 0><u8 耐久>
+//	[0x7+5N:+45]     装备区 9 槽 × 5 字节（见 equipment.go patchCharDataItemEquip）
+//	[+45:+4]         u32 账号，其后是姓名长度 + Big5 姓名
 //
-// 官服 1493：有效槽 idx=0..105，50505 在 idx=105（0x214），0x219 起全 0。
-// Go 1413 ：有效槽 idx=0..89（0x1C4 结束），0x1C9 起全 0，0x1F6 之后是别的字段。
+// 四份官服样本全部对得上（条数 / 物品区结束 / 其后 45 字节全 0）：
+//
+//	char_1e_1413.bin        N=90 → 0x1C9   装备区 0x1C9..0x1F6   账号 0x1F6
+//	char_1e_official_1428   N=93 → 0x1D8   装备区 0x1D8..0x205
+//	char_1e_official.bin    N=79 → 0x192   装备区 0x192..0x1BF
+//
+// 与私服 `窗口1程序集.ecode:3330` 的字段顺序逐项一致：
+// `denglushijian + 物品加标记16 + 物品加标记总封包 + 装备封包 + 账号 + 姓名长度`。
 const (
-	charItemSlotStart = 0x7
-	charItemSlotStep  = 5
+	charDataItemCountOff = 0x5 // u16 物品条数
+	charItemSlotStart    = 0x7 // 物品记录起点
+	charItemSlotStep     = 5   // <u16 id><00 00><u8 耐久>
 )
 
-// patchCharDataMarks 在 0x1E 载荷的物品区写入已有标记。
+// charDataItemCount 读 0x1E 载荷里的物品条数。
+func charDataItemCount(payload []byte) (int, error) {
+	if len(payload) < charItemSlotStart {
+		return 0, fmt.Errorf("0x1E 载荷只有 %d 字节，读不到物品条数", len(payload))
+	}
+	n := int(payload[charDataItemCountOff]) | int(payload[charDataItemCountOff+1])<<8
+	if charItemSlotStart+n*charItemSlotStep > len(payload) {
+		return 0, fmt.Errorf("0x1E 载荷 %d 字节，物品条数 %d 越界", len(payload), n)
+	}
+	return n, nil
+}
+
+// charDataItemEquipOffset 返回装备区起点 = 0x7 + 物品条数*5。
+// 必须动态算：写入标记会把物品区撑长，装备区随之整体后移。
+func charDataItemEquipOffset(payload []byte) (int, error) {
+	n, err := charDataItemCount(payload)
+	if err != nil {
+		return 0, err
+	}
+	return charItemSlotStart + n*charItemSlotStep, nil
+}
+
+// patchCharDataMarks 把存档里已有的标记补进 0x1E 物品区，返回新载荷与写入条数。
 //
-// 用「扫描找空槽」而不是硬编码 idx：官服 1493 与 Go 1413 模板槽数不同，
-// 且模板一旦更新，绝对偏移会失效。已存在的 itemID 不重复写。
-// 返回写入的槽数（通常为 1）。
-func patchCharDataMarks(payload []byte, st *jyevents.State) (int, error) {
+// 为什么是「插记录 + 加条数」而不是「找空槽覆盖」（2026-12-07 修正）：
+// 旧实现扫空槽，但官服模板的物品区是**写满的**（1413 样本 90/90、1428 样本
+// 93/93、1358 样本 79/79），扫不到空槽就一路扫进装备区，把 50505 写到了
+// 0x1C9 —— 那正好是装备区第一槽（头盔）。客户端按条数只读 90 条物品，
+// 所以标记其实从来没进过背包，反而污染了装备。
+//
+// 插入点之后的装备区/账号/姓名/金钱/坐标整体后移 5 字节；这些字段除了装备区
+// 之外全部按「距包尾」定位（jyproto/chardata_patch.go），距尾距离不变，
+// 所以插入是安全的。装备区由 charDataItemEquipOffset 动态定位，同样安全。
+func patchCharDataMarks(payload []byte, st *jyevents.State) ([]byte, int, error) {
 	if st == nil {
-		return 0, nil
+		return payload, 0, nil
 	}
 	// 只写有 L1 证据的标记，按 id 排序保证确定性。
 	ids := make([]uint32, 0, len(st.Marks))
@@ -82,48 +115,44 @@ func patchCharDataMarks(payload []byte, st *jyevents.State) (int, error) {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	if len(ids) == 0 {
-		return 0, nil
+		return payload, 0, nil
 	}
 
-	// 扫一遍现有槽，建 itemID → 是否已存在的集合。
+	count, err := charDataItemCount(payload)
+	if err != nil {
+		return payload, 0, err
+	}
 	existing := map[uint16]bool{}
-	firstEmpty := -1
-	for off := charItemSlotStart; off+charItemSlotStep <= len(payload); off += charItemSlotStep {
+	for i := 0; i < count; i++ {
+		off := charItemSlotStart + i*charItemSlotStep
 		id := uint16(payload[off]) | uint16(payload[off+1])<<8
-		z1, z2, dura := payload[off+2], payload[off+3], payload[off+4]
-		if id == 0 && z1 == 0 && z2 == 0 && dura == 0 {
-			if firstEmpty < 0 {
-				firstEmpty = off
-			}
-			continue
-		}
-		// 有效槽必须是 <id><0><0><dura>；名字等其它数据落在这段时 z 非 0，跳过。
-		if z1 == 0 && z2 == 0 {
+		if id != 0 {
 			existing[id] = true
 		}
 	}
-	if firstEmpty < 0 {
-		return 0, fmt.Errorf("0x1E 载荷 %d 字节物品区没有空槽，无法写入标记", len(payload))
-	}
 
+	out := payload
 	n := 0
-	writeAt := firstEmpty
 	for _, id := range ids {
 		itemID := markAsItemID(id)
 		if existing[itemID] {
 			continue
 		}
-		if writeAt+charItemSlotStep > len(payload) {
-			return n, fmt.Errorf("0x1E 载荷 %d 字节，标记 %d 写入越界", len(payload), id)
+		if count >= 0xFFFF {
+			return out, n, fmt.Errorf("0x1E 物品条数已达上限，标记 %d 无法写入", id)
 		}
-		payload[writeAt+0] = byte(itemID)
-		payload[writeAt+1] = byte(itemID >> 8)
-		payload[writeAt+2] = 0
-		payload[writeAt+3] = 0
-		payload[writeAt+4] = 200
+		pos := charItemSlotStart + count*charItemSlotStep
+		rec := []byte{byte(itemID), byte(itemID >> 8), 0, 0, 200} // 耐久 200 同 L1 真帧 C8
+		next := make([]byte, 0, len(out)+charItemSlotStep)
+		next = append(next, out[:pos]...)
+		next = append(next, rec...)
+		next = append(next, out[pos:]...)
+		out = next
+		count++
+		out[charDataItemCountOff] = byte(count)
+		out[charDataItemCountOff+1] = byte(count >> 8)
 		existing[itemID] = true
 		n++
-		writeAt += charItemSlotStep
 	}
-	return n, nil
+	return out, n, nil
 }

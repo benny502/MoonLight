@@ -68,38 +68,42 @@ func battleDecodeHits(cipher byte, userID, aRandSeed int32) int {
 }
 
 // attackDF 是 0xDF 解析后的结果。
+//
+// 【2026-12-07 定案：方向字段语义】私服 DFD8.ecode 逐行 + 官服/私服真帧双向验证：
+//
+//	args[0:4] = 攻击者 eid 密文（私服变量「调试账号」）
+//	args[4]   = 明文 type
+//	args[5:9] = 被打者 eid 密文（私服变量「被打账号」），也是第 1 个目标
+//	args[9:13] = 全局发包序号（明文，单调递增，不是伤害）
+//	args[13]   = 校验字节
+//
+// 私服判据：四字节十六转十(调试账号) == 玩家账号 ⇒ 人打怪（目标从 [5:9] 起）；
+//
+//	否则 被打账号 == 玩家账号 ⇒ 怪打人（玩家掉血，怪物绝不能扣血）。
+//
+// 历史误判：2026-12-03 把 args[0:4] 当「目标」、args[5:9] 当「攻击者/特效」，
+// 是因为官服真帧 `3C 8C FA 05 | 45 | A5 74 0D 00` 里 args[0:4] 恰好解出怪 eid
+// 0x05F675EF —— 那其实是**怪打人帧的攻击者**，不是目标。
+// 该帧 args[5:9] 解出 0x00018D76 才是玩家账号，双向密钥自洽，方向判据零例外。
 type attackDF struct {
-	Target uint32 // 被攻击目标 eid（由 args[0:4] 解密得到）
-	Type   byte   // 明文的攻击类型（实测 0x45）
-	Tail   uint32 // 尾部计数（明文，单调递增）
+	Attacker uint32 // 攻击者 eid（args[0:4] 解密）
+	Target   uint32 // 被打者 eid（args[5:9] 解密）：人打怪时是怪，怪打人时是玩家账号
+	Type     byte   // 明文的攻击类型
+	Tail     uint32 // 尾部计数（明文，单调递增）
 }
 
-// parseAttackDF 解析 C→S 0xDF。
+// parseAttackDF 解析 C→S 0xDF 的 14B 命中帧，按方向拆出攻击者与被打者。
 //
-// 【实测定案，2026-12-03 18:50】官方客户端 14B 真帧
-// `3C 8C FA 05 | 45 | A5 74 0D 00 | 09 00 00 00 | CF`（userid 101750 / seed 0x00B8796E）：
-//
-//	args[0:4]  目标 eid 的**密文** → ^0x000CF9D3 = 0x05F675EF（正是名册里那只黄狗）
-//	args[4]    **明文** type = 0x45
-//	args[5:9]  攻击者的 eid（明文 0x000D74A5）—— 不是「特效 eid」，见下方 2026-12-04 修正
-//	args[9:13] 客户端本地时钟（明文，单调递增；曾误判为「累计伤害」，见文档 55 §31）
-//	args[13]   校验字节 0xCF
-//
-// ⚠️ 原先按单机版反汇编推测「args[0:4] 是攻击者、args[4] 是命中数密文」是错的：
-// 用真帧一算，前者解出的是目标怪、后者解出 77（不可能）。**实测优先于反汇编推断。**
-//
-// 【2026-12-04 12:35 二次修正】args[5:9] 的「特效 eid」命名作废：
-// kill_window_full.log 85 条 14B 帧只出现两个 eid（玩家 0x05FAA0B3 / 敌 0x0D582A），
-// 且 args[0:4] 与 args[5:9] 随攻击方向互换（45+25+13 条，0 例外）。
-// 故 [0:4]=受击者、[5:9]=攻击者的「一对 eid」，与特效无关。
-// 但 type 字节 83 条 0x0C / 2 条 0x0D，与四种攻击方式（普攻/特技/内功/绝技）无对应，
-// 四类攻击不编码在本帧里 —— 见文档 72 §8.2/§8.3。
+// 原实现只读 args[0:4] 当 Target，导致怪打人帧（args[0:4]=怪 eid、args[5:9]=玩家账号）
+// 被误判成「人打怪」，怪每打玩家一次就给自己扣一次血 —— 用户实测「对着空地挥，
+// 怪却一个个死」。改由 handleKillReportDF 先判方向再决定扣谁的血。
 func parseAttackDF(args []byte, userID, aRandSeed int32) (attackDF, bool) {
 	var a attackDF
 	if len(args) < 10 {
 		return a, false
 	}
-	a.Target = battleDecodeEID(binary.LittleEndian.Uint32(args[0:4]), userID, aRandSeed)
+	a.Attacker = battleDecodeEID(binary.LittleEndian.Uint32(args[0:4]), userID, aRandSeed)
+	a.Target = battleDecodeEID(binary.LittleEndian.Uint32(args[5:9]), userID, aRandSeed)
 	a.Type = args[4]
 	a.Tail = binary.LittleEndian.Uint32(args[len(args)-5:])
 	return a, true
@@ -153,7 +157,12 @@ func battleDamageDiff(atk, def int32, jitterPct int) int32 {
 
 // battleHitRoll 命中判定。ratePct 为命中率百分比；<=0 或 >=100 视为必中。
 //
-// 实测：一场战斗 45 次「我→敌」攻击上报，只有 28 次紧跟敌方掉血 ⇒ 62.2%，
+// ⚠️ 2026-12-07 起**主链路不再调用**（用户定案：不做闪避，全部按命中）。
+// 依据：私服源码 辅助.ecode「战斗打怪去血计算」(1538) 的 PVE 分支没有闪避 roll，
+// 闪避只存在于 PVP「PK扣血计算」(1830)，用被PK者.闪避（心法查表/250×心法级数）。
+// 没有可行的 PVE 闪避算法，所以不保留固定 62% 的假 roll。函数留着供以后接真实公式。
+//
+// 历史实测：一场战斗 45 次「我→敌」攻击上报，只有 28 次紧跟敌方掉血 ⇒ 62.2%，
 // 与玩家资料里「闪避是伤害之前的独立 roll，命中即免伤」吻合。
 func battleHitRoll(ratePct int) bool {
 	if ratePct <= 0 || ratePct >= 100 {
@@ -179,6 +188,17 @@ func mobDefense(t *jydata.Tables, mobID uint32) int32 {
 		}
 	}
 	return 2
+}
+
+// mobCombat 取 MOB 表第 4 列「实战」—— 实战压制模型的核心轴。
+// 缺表时兜底 300（流氓的实战值，挂机表最低档）。
+func mobCombat(t *jydata.Tables, mobID uint32) float64 {
+	if t != nil {
+		if m := t.Mobs[mobID]; m != nil && m.Combat > 0 {
+			return float64(m.Combat)
+		}
+	}
+	return 300
 }
 
 // battleDamage 计算一次攻击的伤害。

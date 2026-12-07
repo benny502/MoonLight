@@ -26,6 +26,91 @@ import (
 	"jyserver/internal/jyproto"
 )
 
+// 礼盒类物品：目前只落地传家礼盒 37682（0x9332）。
+//
+// 2026-12-07 官服宝盒抓包定案（同类宝盒 37619）：
+//
+//	C→S 0x0B len=11 <u32 itemID> <u16 参数> <4B 其他> <checksum>
+//	S→C 0x0B len=6  原样回请求前 6 字节
+//	S→C 0x77 len=6  <u32 itemID> <u8 耐久> <u8 数量=1>   × N
+//
+// 注意 0x77 的 `3C 01` 是「耐久 60 + 数量 1」，不是 16 位耐久 316；
+// 装备数据.csv 里传家宝耐久是 20，所以帧尾应为 `14 01`。
+const giftBoxHeirloom = 37682
+
+// heirloomGearIDs 是传家礼盒下发的 8 件传家宝，顺序照私服装备表/礼盒清单。
+var heirloomGearIDs = []uint32{
+	11047, // 传家宝刀
+	12130, // 传家宝剑
+	13066, // 传家宝棍
+	14056, // 传家宝枪
+	15080, // 传家宝鞭
+	18072, // 传家宝爪
+	27058, // 传家宝衣
+	26028, // 传家宝鞋
+}
+
+var giftBoxContents = map[int][]uint32{
+	giftBoxHeirloom: heirloomGearIDs,
+}
+
+// findGiftBoxID 在 0x0B 载荷里找礼盒物品 ID。
+// 复用药品的宽容解析：先按 u32，再按 u16，避免客户端把 ID 放在不同偏移。
+func findGiftBoxID(args []byte) int {
+	for _, off := range []int{0, 1, 2, 3} {
+		if off+4 <= len(args) {
+			if id := int(binary.LittleEndian.Uint32(args[off:])); id > 0 {
+				if _, ok := giftBoxContents[id]; ok {
+					return id
+				}
+			}
+		}
+		if off+2 <= len(args) {
+			if id := int(binary.LittleEndian.Uint16(args[off:])); id > 0 {
+				if _, ok := giftBoxContents[id]; ok {
+					return id
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// giftItemDurability 从装备表取 0x77 的耐久字节；表里没有就退回 1。
+// 0x77 的耐久只有一个字节，超过 255 按 255 钳住。
+func giftItemDurability(itemID uint32) byte {
+	if setup.tables != nil && setup.tables.Equipment != nil {
+		if eq := setup.tables.Equipment[itemID]; eq != nil && eq.Durability > 0 {
+			if eq.Durability > 255 {
+				return 255
+			}
+			return byte(eq.Durability)
+		}
+	}
+	return 1
+}
+
+// handleGiftBoxUse 处理礼盒：先回声 0x0B，再逐件发 0x77，最后把物品写进账本。
+// 顺序照官服抓包，不能把 0x77 排在 0x0B 前面。
+func handleGiftBoxUse(c *Conn, args []byte, boxID int) {
+	if len(args) >= 6 {
+		if err := c.send(cmdUseItem0B, args[:6]); err != nil {
+			c.log.Printf("[#%d] 礼盒 %d 回 0x0B 确认失败: %v", c.id, boxID, err)
+			return
+		}
+	}
+
+	items := giftBoxContents[boxID]
+	for _, itemID := range items {
+		if err := c.sendItemIn(uint16(itemID), giftItemDurability(itemID), 1, 1); err != nil {
+			c.log.Printf("[#%d] 礼盒 %d 下发物品 %d 失败: %v", c.id, boxID, itemID, err)
+			return
+		}
+	}
+	c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。", len(items)))
+	c.log.Printf("[#%d] 使用礼盒 %d：下发 %d 件物品", c.id, boxID, len(items))
+}
+
 // findMedicine 在请求载荷里找出一个药品。
 // 返回 药品、id、数量（数量找不到时返回 1）。
 func findMedicine(args []byte) (*jydata.Medicine, int, int) {
@@ -73,6 +158,12 @@ func handleUseItem(c *Conn, args []byte) {
 		c.log.Printf("[#%d] 0x0B/0x0C/0x0E 长包（%d 字节），不当使用物品处理", c.id, len(args))
 		return
 	}
+	// 礼盒分支要在药品之前：它的载荷里可能夹着能被药品解析命中的字节。
+	if boxID := findGiftBoxID(args); boxID != 0 {
+		handleGiftBoxUse(c, args, boxID)
+		return
+	}
+
 	med, id, count := findMedicine(args)
 	if med == nil {
 		c.log.Printf("[#%d] 使用物品请求（未匹配到药品）：%s", c.id, jyproto.Hex(args))
@@ -131,8 +222,8 @@ func handleUseItem(c *Conn, args []byte) {
 		c.evState = jyevents.NewState()
 	}
 	if med.Study != 0 {
-		c.evState.Attrs["学点"] += int(med.Study) * count
-		extra["学点"] = c.evState.Attrs["学点"]
+		c.evState.Attrs[attrStudyPoints] += int(med.Study) * count
+		extra[attrStudyPoints] = c.evState.Attrs[attrStudyPoints]
 	}
 	if med.Combat != 0 {
 		c.evState.Attrs["实战经验"] += int(med.Combat) * count

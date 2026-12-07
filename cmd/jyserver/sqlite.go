@@ -39,6 +39,7 @@ func kvToState(p *jystore.Player) *jyevents.State {
 	for k, v := range p.Attrs {
 		st.Attrs[k] = v
 	}
+	mergeLegacyStudyPoints(st.Attrs)
 	for k, v := range p.Skills {
 		if id, ok := parseKey(k); ok {
 			st.Skills[id] = v
@@ -81,6 +82,7 @@ func playerFromSnapshot(account uint32, name, title []byte,
 	for k, v := range st.Attrs {
 		p.Attrs[k] = v
 	}
+	mergeLegacyStudyPoints(p.Attrs)
 	for k, v := range st.Skills {
 		p.Skills[itoa(k)] = v
 	}
@@ -123,8 +125,10 @@ func (c *Conn) loadPlayerState() {
 		if err != nil {
 			c.log.Printf("[#%d] 读 SQLite 失败: %v", c.id, err)
 		} else if ok {
+			_, hadLegacyStudy := pl.Attrs[attrStudyLegacy]
 			c.mu.Lock()
 			c.evState = kvToState(pl)
+			studyTotal := c.evState.Attrs[attrStudyPoints]
 			if pl.Map != 0 {
 				c.lastMap = uint16(pl.Map)
 				c.lastX, c.lastY = uint16(pl.X), uint16(pl.Y)
@@ -138,14 +142,26 @@ func (c *Conn) loadPlayerState() {
 			c.mu.Unlock()
 			c.log.Printf("[#%d] 载入 SQLite 存档：地图 %d 坐标 (%d,%d) 标记 %d 物品 %d 武学 %d",
 				c.id, pl.Map, pl.X, pl.Y, len(pl.Marks), len(pl.Items), len(pl.Skills))
+			if hadLegacyStudy {
+				// 旧档两账合并：写回权威值 + 合并标记，再删旧键。标记保证删键失败时
+				// 下次登录也不会把旧值重复加一遍。
+				c.saveAttrs(map[string]int{attrStudyPoints: studyTotal, attrStudyMerged: 1})
+				c.saveError("学点旧键迁移", setup.store.DeleteKV(c.account, "attr", attrStudyLegacy))
+				c.log.Printf("[#%d] 学点旧账已合并到学习点数：%d", c.id, studyTotal)
+			}
 			return
 		}
 	}
 	// 退回旧 JSON
 	if sv, ok := loadSave(setup.saveDir, c.account); ok {
+		_, hadLegacyStudy := sv.Attrs[attrStudyLegacy]
 		c.log.Printf("[#%d] 载入 JSON 存档（旧格式）：地图 %d 坐标 (%d,%d)", c.id, sv.Map, sv.X, sv.Y)
+		var migratedState *jyevents.State
 		c.mu.Lock()
 		c.evState = sv.toState()
+		if hadLegacyStudy && setup.store == nil {
+			migratedState = cloneStateLocked(c.evState)
+		}
 		if sv.Map != 0 {
 			c.lastMap = uint16(sv.Map)
 			c.lastX, c.lastY = uint16(sv.X), uint16(sv.Y)
@@ -153,6 +169,11 @@ func (c *Conn) loadPlayerState() {
 		c.charName = sv.nameBytes()
 		c.charTitle = sv.titleBytes()
 		c.mu.Unlock()
+		if migratedState != nil {
+			// 没有数据库可迁时，直接重写 JSON，避免下次登录重复累加旧账。
+			sv.fromState(migratedState)
+			c.saveError("学点旧键迁移", writeSave(setup.saveDir, sv))
+		}
 		// JSON 只作旧档兜底：一旦数据库可用就一次性搬进去，
 		// 之后的变更全部走 SQLite 的增量入口，不再回写 JSON。
 		if setup.store != nil {

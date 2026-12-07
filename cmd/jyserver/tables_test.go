@@ -1,9 +1,13 @@
 package main
 
 import (
+	"fmt"
+	"sort"
+	"strings"
 	"testing"
 
 	"jyserver/internal/jydata"
+	"jyserver/internal/jyproto"
 )
 
 // S2 golden：10 张新表从 UTF-8 副本加载后的有效行数。
@@ -59,8 +63,8 @@ func TestLoadTablesCounts(t *testing.T) {
 }
 
 // 标记名尾空格是协议语义：0x14 sub=08「得到標記﹕<名> 」末字节必须是 0x20，
-// 客户端按整串匹配本地标记表并翻转付费对话树（文档72 §25 真帧）。
-// 2026-12-05 重登仍付款的根因就是 loadMarks 的 cell() 把尾空格 TrimSpace 掉了。
+// 与真帧逐字节对齐（文档72 §25）。cell() 会 TrimSpace 整格，所以 loadMarks
+// 直接取 row[1]，只对 id 部分做 trim。
 func TestLoadMarksKeepsTrailingSpace(t *testing.T) {
 	tbl, err := loadTables("data")
 	if err != nil {
@@ -80,6 +84,67 @@ func TestLoadMarksKeepsTrailingSpace(t *testing.T) {
 		if m.Name != tc.want {
 			t.Errorf("标记 %d 名称 %q，期望 %q（尾空格必须保留）", tc.id, m.Name, tc.want)
 		}
+	}
+}
+
+// TestMarkNamesBig5Safe 守简繁转换这条链：标记名必须能被 Big5 编出来。
+//
+// 背景（2026-12-06）：internal/jyproto 原来只有 432 条手工 s2t 表，标记表 6124 条里
+// 有 1535 条（25%）含 '?'（乐/顽/赢/兰/买 这些常用字全缺）。换成 zhconv 生成的
+// 2612 条完整表 + big5Variant 异体归一表后，全表 6124 条**零例外**。
+//
+// 原先有两条源数据损坏，已按原表订正，所以这里不放任何白名单：
+//
+//	33615「商家堡-找到苗人?」→「商家堡-找到苗人鳳」（NPC 表可查证）
+//	51601「大闸蟹六小时时间标记」→ 删掉尾部 GBK 私用区残留 U+E54F
+//
+// 这条测试的作用是：一旦有人把手写表改回去、删掉 big5Variant、或往标记表里
+// 塞进 Big5 编不出的字，这里立刻炸。
+func TestMarkNamesBig5Safe(t *testing.T) {
+	tbl, err := loadTables("data")
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+
+	var bad []string
+	for id, m := range tbl.Marks {
+		if m == nil {
+			continue
+		}
+		if got := jyproto.SanitizeForBig5(m.Name); strings.ContainsRune(got, '?') {
+			bad = append(bad, fmt.Sprintf("%d %q -> %q", id, m.Name, got))
+		}
+	}
+	if len(bad) > 0 {
+		sort.Strings(bad)
+		t.Fatalf("有 %d 条标记名 Big5 编不出来（简繁表退化了？）:\n%s",
+			len(bad), strings.Join(bad, "\n"))
+	}
+
+	// 上面的循环只能证明「能编码」，证明不了「转换对」——万一 s2t 表退化成
+	// 恒等映射，纯繁体名照样编得过。这里钉几条精确输出：
+	//   简→繁  乐→樂 顽→頑 赢→贏 兰→蘭 买→買（老手写表全缺这几个）
+	//   异体归一 啓→啟 僞→偽 爲→為（zhconv 选的异体 Big5 没有）
+	for _, tc := range []struct{ in, want string }{
+		{"长乐标记A", "長樂標記A"},
+		{"回答小顽童时间标记", "回答小頑童時間標記"},
+		{"风月夷光一B跳赢", "風月夷光一B跳贏"},
+		{"风月兰儿一A看女", "風月蘭兒一A看女"},
+		{"风月芳儿一A买糖", "風月芳兒一A買糖"},
+		{"开启射鵰故事1标记", "開啟射鵰故事1標記"}, // 启→啓→啟，两级都要过
+		{"绝内C伪装", "絕內C偽裝"},         // 伪→僞→偽
+	} {
+		if got := jyproto.ToTraditional(tc.in); got != tc.want {
+			t.Errorf("ToTraditional(%q) = %q，期望 %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 两条已订正的源数据要真的落到表里。
+	if m := tbl.Marks[33615]; m == nil || m.Name != "商家堡-找到苗人鳳" {
+		t.Errorf("33615 应为「商家堡-找到苗人鳳」，得到 %+v", m)
+	}
+	if m := tbl.Marks[51601]; m == nil || m.Name != "大闸蟹六小时时间标记" {
+		t.Errorf("51601 应为「大闸蟹六小时时间标记」，得到 %+v", m)
 	}
 }
 

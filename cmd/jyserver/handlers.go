@@ -246,10 +246,7 @@ func handleLearn5E(c *Conn, args []byte) {
 	if !ok {
 		cur = 0
 	}
-	left, has := c.evState.Attrs["学习点数"]
-	if !has {
-		left = studyPoints
-	}
+	left := studyPointsOf(c.evState.Attrs)
 	c.mu.Unlock()
 
 	if pts <= 0 {
@@ -288,7 +285,7 @@ func handleLearn5E(c *Conn, args []byte) {
 	c.mu.Lock()
 	c.evState.Skills[int(skill)] = next
 	c.evState.Attrs[expKey] = expLeft
-	c.evState.Attrs["学习点数"] = left
+	c.evState.Attrs[attrStudyPoints] = left
 	c.mu.Unlock()
 
 	// 0x68 末 2 字节回的是「当前精」，客户端拿它刷新面板。
@@ -334,7 +331,18 @@ func handleLearn5E(c *Conn, args []byte) {
 	// 上限变化已由 applyLearnCaps 在属性域写入。
 	// 必须先落盘，下面的 sendSkillList 才能读到新等级/新熟练度。
 	c.saveSkill(int(skill), next)
-	c.saveAttrs(map[string]int{expKey: expLeft, "学习点数": left})
+	c.saveAttrs(map[string]int{expKey: expLeft, attrStudyPoints: left})
+
+	// 旧账键若仍在状态里，顺手删掉，避免下次加载再次参与合并。
+	c.mu.Lock()
+	_, hasLegacy := c.evState.Attrs[attrStudyLegacy]
+	if hasLegacy {
+		delete(c.evState.Attrs, attrStudyLegacy)
+	}
+	c.mu.Unlock()
+	if hasLegacy && setup.store != nil {
+		c.saveError("学点旧键迁移", setup.store.DeleteKV(c.account, "attr", attrStudyLegacy))
+	}
 
 	// 消点后**不重发**已学武功整表（0xAA/0x70）。
 	//
@@ -1063,6 +1071,10 @@ func handleReady(c *Conn, args []byte) {
 	// + 一帧 24B 当前值（#86/#87/#88），客户端 C→S 0x31 回包还要晚 424ms。
 	// 补发锚点必须是这里的服务端 0x31，不能是客户端回包（详见 vitals.go sendLoginVitalsBurst）。
 	c.sendLoginVitalsBurst()
+	// 实战/学点/杀气/金钱也要在登录时喂真实绝对值：客户端结算弹窗的「得到 X」
+	// 是「新绝对值 − 登录时记住的旧值」，基准错了第一次击杀就弹天文数字
+	// （用户实测「得到学点 44756」= 52768 − 模板基准 8012）。见 attrsend.go。
+	c.sendLoginScoreBurst()
 	// 存档已有标记要同步给客户端：客户端本地标记重登即空，不发就会走付款分支
 	// （paidMarkOf 只在账本侧拦扣钱，改不了客户端对话树）。见 sendLoginMarks。
 	c.sendLoginMarks()
@@ -1108,15 +1120,24 @@ func handleClientInit(c *Conn, args []byte) {
 	// 客户端真的能显示了，此刻用 0x6E 逐槽补发存档里的装备，重登才保持勾选。
 	// 真服是把 16 槽塞在 0x1E 里，但那是 1965 字节布局，Go 服 1413 模板不能套。
 	c.sendEquipSlotsOnLogin()
+	// 物品装备 8 槽：真服在 0x1E 里带，Go 服模板无可靠槽位，用 0x17 逐槽补发。
+	c.sendItemEquipOnLogin()
 
 	// 标记：50505 已由登录 0x1E 物品区承载（sendCharData 内 patchCharDataMarks），
-	// 官服 18:10 重登真帧只有那一次 0x1E，没有额外补发。0x14 sub=08 文本补发
-	// 实测两轮都翻不了对话树，已废弃（文档72 §34/§35）。
-	// 其它非物品载体标记（如西夏武馆 50058）仍沿用 0x14 文本，在此补发一次。
+	// 官服 18:10 重登真帧只有那一次 0x1E，没有额外补发。
+	// 其余标记走 0x14 sub=08「得到標記﹕<名>」补发一次——Go 服自定义行为：
+	// 每次得到标记都通知玩家，重登时把存档里已有的标记重新提示一遍。
 	c.sendLoginMarks()
 
 	// 精气神补发不在这里：官服 17:49 抓包证明锚点是服务端 S→C 0x31（#55），
 	// 客户端 C→S 0x31 回包（#219）还要晚 424ms。补发已移到 handleReady 的 0x31 之后。
+
+	// 成绩四项（实战/学点/杀气/金钱）在这里**再推一次**。
+	// 客户端的战斗结算弹窗「得到學點」= 它自己的字段 − 弹窗创建时的快照，
+	// 而这个字段在登录早期可能被客户端的本地缓存覆盖（实测出现过 8012 这种
+	// 服务端从未下发过的旧值）。等客户端回报"初始化完成"再推一次绝对值，
+	// 才能保证之后第一次击杀的差值等于本次真实增量。
+	c.sendLoginScoreBurst()
 }
 
 // buildCharPayload 用当前客户端的 1413 字节新布局构造 0x1E 载荷。
@@ -1145,34 +1166,76 @@ func buildCharPayload(name, title []byte, mapID, x, y uint16, money int64) ([]by
 }
 
 // sendCharData 构造并下发 cmd=0x1E 角色数据包
+//
+// 【2026-12-07 修正】金钱改读存档账本（旧实现恒用 setup.money 默认值 100000，
+// 登录后客户端金钱显示 100000 而存档是 100100），学点/实战/杀气/名声/历练
+// 也按存档写进 0x1E —— 与私服登录包拼接串一致，见下方注释。
 func (c *Conn) sendCharData() {
 	c.mu.Lock()
 	name, title := c.charName, c.charTitle
 	mapID, x, y := c.lastMap, c.lastX, c.lastY
+	st := c.evState
+	money := setup.money
+	if st != nil {
+		if v, ok := st.Attrs["金钱"]; ok {
+			money = int64(v)
+		}
+	}
 	c.mu.Unlock()
 
-	payload, err := buildCharPayload(name, title, mapID, x, y, setup.money)
+	payload, err := buildCharPayload(name, title, mapID, x, y, money)
 	if err != nil {
 		c.log.Printf("[#%d] 构造角色数据失败: %v", c.id, err)
 		return
 	}
-	// 重登时把存档里已有的标记写进 0x1E 物品区（文档72 §35）。
+	// 学点/实战/杀气/名声/历练按存档绝对值写进 0x1E —— 私服就是这么做的
+	// （`窗口1程序集.ecode:3330` 的拼接串里 xuedian16 / shizhan16 / shaqi16 / mingsheng16
+	// 全是登录包字段），这也是它结算弹窗不会弹天文数字的原因：客户端登录时
+	// 拿到的就是真值，结算时「当前 − 快照」自然等于本次增量。
+	// 距尾偏移与宽度见 attrsend.go attrSlots 的注释（逐字节核对过）。
+	if st != nil {
+		attrPatch := map[string]int{}
+		for _, k := range []string{"实战经验", attrStudyPoints, "杀气", "名声", "历练"} {
+			if v, ok := st.Attrs[k]; ok {
+				attrPatch[k] = v
+			}
+		}
+		if len(attrPatch) > 0 {
+			if patched, err := patchCharAttrs(payload, attrPatch); err != nil {
+				c.log.Printf("[#%d] 0x1E 写入属性失败: %v", c.id, err)
+			} else {
+				payload = patched
+				c.log.Printf("[#%d] 0x1E 写入属性：%s", c.id, describeAttrs(attrPatch))
+			}
+		}
+	}
+	// 重登时把存档里已有的标记补进 0x1E 物品区（文档72 §35）。
 	// 官服 18:10 重登真帧：50505 在 1493 字节包的 0x214 槽；Go 1413 模板物品区起点
 	// 同为 0x7，用按槽扫描找空槽写入，兼容两种长度。
-	c.mu.Lock()
-	st := c.evState
-	c.mu.Unlock()
-	if n, err := patchCharDataMarks(payload, st); err != nil {
+	// 官服模板物品区是写满的（1413 样本 90/90），所以这里是「插记录 + 加条数」，
+	// 载荷会变长 5 字节/条；其后所有字段都是距尾定位，插入安全。
+	if patched, n, err := patchCharDataMarks(payload, st); err != nil {
 		c.log.Printf("[#%d] 0x1E 写入标记失败: %v", c.id, err)
+	} else {
+		payload = patched
+		if n > 0 {
+			c.log.Printf("[#%d] 0x1E 物品区插入 %d 个存档标记（重登后客户端据此翻对话树，文档72 §35）", c.id, n)
+		}
+	}
+	// 装备区：私服 0x1E 里本来就带这段，客户端装备栏吃它。
+	// 不写的话重登后「纸娃娃穿着、装备栏空着」，见 equipment.go 的 patchCharDataItemEquip。
+	// 必须放在标记之后——标记会撑长物品区，装备区起点随之后移。
+	if n, err := patchCharDataItemEquip(payload, st); err != nil {
+		c.log.Printf("[#%d] 0x1E 写入装备区失败: %v", c.id, err)
 	} else if n > 0 {
-		c.log.Printf("[#%d] 0x1E 物品区写入 %d 个存档标记（重登后客户端据此翻对话树，文档72 §35）", c.id, n)
+		c.log.Printf("[#%d] 0x1E 装备区写入 %d 件物品装备", c.id, n)
 	}
 	if err := c.send(cmdCharData, payload); err != nil {
 		c.log.Printf("[#%d] 发角色数据失败: %v", c.id, err)
 		return
 	}
 	c.log.Printf("[#%d] 已下发角色数据：模板=%d字节 名称=%s 称号=%s 地图=%d 坐标=(%d,%d) 钱=%d（偏移0x27B）",
-		c.id, len(payload), dispStr(string(name)), dispStr(string(title)), mapID, x, y, setup.money)
+		c.id, len(payload), dispStr(string(name)), dispStr(string(title)), mapID, x, y, money)
 }
 
 // dispStr 显示字符串：全是可打印 ASCII 就直接显示，否则（Big5 等）显示十六进制
@@ -1364,10 +1427,11 @@ func (c *Conn) sendMarkGain(markID uint32) {
 // 会继续走付款对话树——即使 paidMarkOf 已在账本侧拦住重复扣钱（2026-12-05
 // 15:46 实测：日志显示跳过收费，界面仍弹出 300 两付款页）。
 //
-// 帧格式复用 sendMarkGain 的 0x14 sub=08「得到標記﹕<名> 」——私服付费真帧已
-// 证明客户端认这条通道并翻转分支。登录期重发属工程补齐：官服已付费账号登录
-// 的 L1 抓包里没有这类帧（客户端本地已有），但我们的客户端本地是空的，必须补。
-// 按证据分级不宣称官服逐字节同构，只保证「接得住客户端」。
+// 帧格式复用 sendMarkGain 的 0x14 sub=08「得到標記﹕<名> 」。
+//
+// 这是 Go 服自定义行为：每次得到标记都通知玩家，重登时把存档里已有的标记
+// 重新提示一遍。官服已付费账号登录的 L1 抓包里没有这类帧（客户端本地已有），
+// 因此不宣称与官服逐字节同构，只保证「接得住客户端」。
 //
 // 排序只为日志/测试确定性，协议不要求顺序。
 func (c *Conn) sendLoginMarks() {

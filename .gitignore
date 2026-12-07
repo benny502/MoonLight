@@ -17,8 +17,12 @@
 saves/*.db-wal
 saves/*.db-shm
 saves/backup_*/
-saves/_backup_*/
+saves/_backup_*
 saves/*.pre_*
 
 # 本地技术文档：只作本地参考，不进版本库、不推远程
 docs/
+
+# 本地工作守则 / 编辑器临时锁文件
+AGENTS.md
+.~lock.*#

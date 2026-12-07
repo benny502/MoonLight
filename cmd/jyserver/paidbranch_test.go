@@ -150,49 +150,49 @@ func TestClick6BAlwaysEchoesRequestedPage(t *testing.T) {
 	}
 }
 
-// 重登：0x1E 物品区要写入存档已有的 50505。
-// 用 Go 1413 模板逐字节验证：写在第一个空槽（0x1C9，idx=90），
-// 且只动这 5 字节，其它字段（金钱/名字/属性）保持不变。
+// 重登：0x1E 物品区要带上存档已有的 50505。
+//
+// 2026-12-07 修正：官服模板物品区是写满的（1413 样本 90/90），没有空槽可覆盖，
+// 所以标记是「在物品区末尾插一条 + 条数加 1」，载荷从 1413 变 1418。
+// 旧实现扫空槽会一路扫进装备区（0x1C9 = 头盔槽），标记其实从没进过背包。
 func TestCharDataMarksPaidBranch(t *testing.T) {
 	raw := jyproto.CharTemplateNew()
-	before := append([]byte(nil), raw...)
+	countBefore, err := charDataItemCount(raw)
+	if err != nil {
+		t.Fatalf("读模板条数失败: %v", err)
+	}
 
 	st := jyevents.NewState()
 	st.Marks[50505] = 1
-	n, err := patchCharDataMarks(raw, st)
+	out, n, err := patchCharDataMarks(raw, st)
 	if err != nil {
 		t.Fatalf("写标记失败: %v", err)
 	}
 	if n != 1 {
 		t.Fatalf("应写 1 个标记，实际 %d", n)
 	}
+	if len(out) != len(raw)+charItemSlotStep {
+		t.Fatalf("载荷长度 = %d，期望 %d", len(out), len(raw)+charItemSlotStep)
+	}
+	countAfter, err := charDataItemCount(out)
+	if err != nil {
+		t.Fatalf("读新条数失败: %v", err)
+	}
+	if countAfter != countBefore+1 {
+		t.Fatalf("物品条数 = %d，期望 %d", countAfter, countBefore+1)
+	}
 
-	// 定位写入槽：与 before 的差异必须落在同一个 5 字节槽内
-	// （原槽全 0，写入 49 C5 00 00 C8 后只有 3 个字节真的变了）。
-	diff := []int{}
-	for i := range raw {
-		if raw[i] != before[i] {
-			diff = append(diff, i)
-		}
-	}
-	if len(diff) == 0 {
-		t.Fatalf("写入后与模板完全相同，没有改动")
-	}
-	slotBase := diff[0] - (diff[0]-charItemSlotStart)%charItemSlotStep
-	for _, d := range diff {
-		if d < slotBase || d >= slotBase+charItemSlotStep {
-			t.Fatalf("差异字节 0x%X 不在同一槽 [0x%X,0x%X) 内", d, slotBase, slotBase+charItemSlotStep)
-		}
-	}
+	// 插入位置必须是物品区末尾（即原装备区起点 0x1C9），且记录内容对
+	slotBase := charItemSlotStart + countBefore*charItemSlotStep
 	want := []byte{0x49, 0xC5, 0x00, 0x00, 0xC8}
-	if !bytes.Equal(raw[slotBase:slotBase+5], want) {
-		t.Fatalf("写入槽 = % X，want % X", raw[slotBase:slotBase+5], want)
+	if !bytes.Equal(out[slotBase:slotBase+charItemSlotStep], want) {
+		t.Fatalf("插入槽 = % X，want % X", out[slotBase:slotBase+charItemSlotStep], want)
 	}
-	// 槽起点必须落在 0x7 + 5k 上。
-	if (slotBase-charItemSlotStart)%charItemSlotStep != 0 {
-		t.Fatalf("写入偏移 0x%X 不在物品槽网格上", slotBase)
+	// 物品记录区必须逐字节不变（只有 0x5 的条数字段会变），装备区还没动过
+	if !bytes.Equal(out[charItemSlotStart:slotBase], raw[charItemSlotStart:slotBase]) {
+		t.Fatalf("原有物品记录被改动")
 	}
-	t.Logf("50505 写入 Go 1413 模板 @0x%X（idx=%d）", slotBase, (slotBase-charItemSlotStart)/charItemSlotStep)
+	t.Logf("50505 插入 Go 1413 模板 @0x%X（idx=%d），新条数 %d", slotBase, countBefore, countAfter)
 }
 
 // 重复调用不能写两次；空状态不写；无 L1 证据的标记不写。
@@ -202,24 +202,28 @@ func TestCharDataMarksIdempotent(t *testing.T) {
 	st.Marks[50505] = 1
 	st.Marks[50058] = 1 // 西夏武馆标记没有 0x77 入包真帧，不应写 0x1E
 
-	n, err := patchCharDataMarks(raw, st)
+	out, n, err := patchCharDataMarks(raw, st)
 	if err != nil || n != 1 {
 		t.Fatalf("首次应写 1 个，实际 n=%d err=%v", n, err)
 	}
-	n2, err := patchCharDataMarks(raw, st)
+	out2, n2, err := patchCharDataMarks(out, st)
 	if err != nil || n2 != 0 {
 		t.Fatalf("重复应写 0 个，实际 n=%d err=%v", n2, err)
 	}
-	// 确认只有一个 50505 槽。
+	if len(out2) != len(out) {
+		t.Fatalf("重复调用改变了载荷长度：%d → %d", len(out), len(out2))
+	}
+	// 确认只有一个 50505 记录，且只在物品区内
 	cnt := 0
-	for off := charItemSlotStart; off+charItemSlotStep <= len(raw); off += charItemSlotStep {
-		id := uint16(raw[off]) | uint16(raw[off+1])<<8
-		if id == 50505 {
+	total, _ := charDataItemCount(out2)
+	for i := 0; i < total; i++ {
+		off := charItemSlotStart + i*charItemSlotStep
+		if uint16(out2[off])|uint16(out2[off+1])<<8 == 50505 {
 			cnt++
 		}
 	}
 	if cnt != 1 {
-		t.Fatalf("50505 槽应有 1 个，实际 %d", cnt)
+		t.Fatalf("50505 记录应有 1 个，实际 %d", cnt)
 	}
 }
 

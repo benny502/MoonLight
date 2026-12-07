@@ -201,10 +201,19 @@ func (c *Conn) spawnBattleUnits() []battleUnit {
 	}
 
 	// ② 自建刷怪表：按 (地图, 点号) 抽一档。这就是本服的怪物分布。
+	// 注意：非权威图（如 5000 京城）这只是**预置候选**，不是本场最终怪。
+	// 私服源码印证：0xDA 到来时客户端把场景怪 eid 报上来，服务端按 eid%100000
+	// 反查 mob_id 重建 0xD5 名册，不查刷怪表。黄狗这类兜底行只会出现在预置日志里，
+	// 敌方 0xD5 延后到 0xDA 才定稿，预置怪根本不下发。日志措辞必须区分这两种权威。
 	if cfg.SpawnTableOn && len(currentSpawns()) > 0 {
 		if mob, n, ok := pickSpawn(mapID, point); ok {
-			c.log.Printf("[#%d] 刷怪表命中 map=%d point=%d → mob=%d ×%d（%s）",
-				c.id, mapID, point, mob, n, spawnMobName(mob))
+			if cfg.PreferSceneEIDs && !isSpawnAuthorityMap(mapID) {
+				c.log.Printf("[#%d] 预置刷怪表候选 map=%d point=%d → mob=%d ×%d（%s）；非权威图，等 0xDA 按场景怪 eid 定稿",
+					c.id, mapID, point, mob, n, spawnMobName(mob))
+			} else {
+				c.log.Printf("[#%d] 刷怪表命中 map=%d point=%d → mob=%d ×%d（%s）",
+					c.id, mapID, point, mob, n, spawnMobName(mob))
+			}
 			return c.makeBattleUnits(mob, n)
 		}
 		c.log.Printf("[#%d] 刷怪表未覆盖 map=%d point=%d（from6F=%v），回落默认怪",
@@ -587,7 +596,8 @@ func handleBattleFleeF9(c *Conn, args []byte) {
 // handleBattleLeaveE5 处理 C→S 0xE5：离场四连。
 //
 // 结果码：样本①认输 0x81 02、样本②/③打完 0x81 01。
-// 文档 55 §8 第 7 步：**不在这里结算**，结算只在收到击杀上报时发生；
+// **不在这里结算**：中途认输不发结算批；击杀结算由服务端判定怪血归零驱动，
+// 客户端 0xDF 只是过程上报（逆向分析-67 §4）。
 // 离场 0x7B 18 01 下发的是实时当前气血，别写死 58000。
 func handleBattleLeaveE5(c *Conn, args []byte) {
 	if !cfg.BattleEnabled {

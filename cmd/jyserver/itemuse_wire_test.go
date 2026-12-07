@@ -92,3 +92,58 @@ func TestUseItemAlwaysSends7B(t *testing.T) {
 		}
 	}
 }
+
+// TestUseItemHeirloomBox 回归：传家礼盒 37682 必须先回 0x0B 前 6 字节，
+// 再按礼盒清单逐件发 0x77 <u16 id><00 00><耐久><数量1>，并写进 Items 账本。
+// 耐久取装备数据.csv（传家宝 20）；不能照搬生活工具宝盒的 `3C 01`。
+func TestUseItemHeirloomBox(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	cfg = defaultServerConfig()
+	setup.tables = jydata.NewTables()
+	for _, id := range heirloomGearIDs {
+		setup.tables.Equipment[id] = &jydata.Equipment{ItemID: id, Durability: 20}
+	}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+
+	// 37682 = 0x9332；后 5 字节照 37619 宝盒抓包填一份等价样本。
+	args := []byte{0x32, 0x93, 0x00, 0x00, 0xC8, 0x01, 0x04, 0x00, 0x00, 0x00, 0x48}
+	handleUseItem(c, args)
+
+	echo := framesByCmd(sock, cmdUseItem0B)
+	if len(echo) != 1 || len(echo[0]) != 6 {
+		t.Fatalf("礼盒 0x0B 回声应恰好一帧 6 字节，得到 %+v", echo)
+	}
+	for i := 0; i < 6; i++ {
+		if echo[0][i] != args[i] {
+			t.Fatalf("礼盒 0x0B 回声第 %d 字节不一致", i)
+		}
+	}
+
+	items := framesByCmd(sock, cmdItemIn77)
+	if len(items) != len(heirloomGearIDs) {
+		t.Fatalf("礼盒应下发 %d 个 0x77，得到 %d", len(heirloomGearIDs), len(items))
+	}
+	for i, p := range items {
+		if len(p) != 6 {
+			t.Fatalf("第 %d 个 0x77 长度应为 6，得到 %d", i+1, len(p))
+		}
+		wantID := heirloomGearIDs[i]
+		gotID := uint32(p[0]) | uint32(p[1])<<8
+		if gotID != wantID {
+			t.Fatalf("第 %d 个 0x77 物品 ID：want %d got %d", i+1, wantID, gotID)
+		}
+		if p[2] != 0 || p[3] != 0 {
+			t.Fatalf("第 %d 个 0x77 第 3/4 字节应为 0，得到 % X", i+1, p)
+		}
+		if p[4] != 20 || p[5] != 1 {
+			t.Fatalf("第 %d 个 0x77 应为耐久20+数量1，得到 % X", i+1, p)
+		}
+		if c.evState.Items[int(wantID)] != 1 {
+			t.Fatalf("物品 %d 未写进账本：%+v", wantID, c.evState.Items)
+		}
+	}
+}

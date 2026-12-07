@@ -203,6 +203,12 @@ type Conn struct {
 	battleEnemyHits   map[uint32]enemyHitState // 0xD8 受击者句柄 → 敌人 eid/受击次数（每只独立计数）
 	battleHitCursor   int                      // 新句柄按名册顺序轮转分配 eid 的游标
 
+	// 玩家最近一次 0xD7 上报的当前招式（见 battle.go / 逆向分析-74 §8.6）。
+	// 客户端每击都把「谁用什么招打谁」写进上行包，服务端直接取用，不按武器/灯笼猜。
+	//	[0:4] 攻击者 eid  [4] type(02基础/03门派绝技/AE内功)  [6:10] 招式编号=武学ID×100+式序
+	battleSkillNo   uint32 // 招式编号，如 801201 = 搏击格斗8012 第1式；0=尚未上报
+	battleSkillType byte   // 0xD7[4]，仅 type=02 用于 classic 的基础武功 T/W
+
 	// 状态恢复（见 vitals.go / regen.go）
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）
 	vitTickN  int  // 定时器累计拍数（只用于日志降噪）
@@ -529,7 +535,7 @@ func main() {
 		cmdUnitStateD7:  handleUnitStateD7,  // 单位状态同步 → 真服不回包（文档 55 §12）
 		cmdCombatAckD8:  handleAtkReportD8,  // 攻击/结算上报 → 回 0xD8 ack
 		cmdBattleInitDA: handleBattleInitDA, // 进战斗：敌人 eid 列表
-		cmdKillReportDF: handleKillReportDF, // 击杀上报 → 掉落 + ack + 0x7B 结算
+		cmdKillReportDF: handleKillReportDF, // 攻击/过程上报；结算由服务端血量归零驱动
 		cmdDropShowE4:   handlePickupE4,     // 手动拾取（只带坐标）
 		cmdVipToggleC7:  handleVipToggleC7,  // 自动拾取开关
 		// 主动进战斗 / 战斗场景 / 怪物生成（文档 55，三份真服抓包定案）
@@ -545,6 +551,9 @@ func main() {
 		cmdBattleInitD2: handleBattleInitD2,
 		cmdBattleDoneDB: handleBattleDoneDB,
 		cmdBattlePing83: handleBattlePing83, // 0x83 战后心跳，真服无回包（静默，避免刷「未实现」）
+		// 物品装备：0x15 穿 / 0x16 脱（2026-12-07 真帧定案，见 equipment.go）。
+		cmdEquipItem15:   handleEquipItem15,
+		cmdUnequipItem16: handleUnequipItem16,
 		// 使用物品（吃药）：真实命令字 = 0x0B（文档 49，含回声帧）；0x0C/0x0E 仅作兜底保留。
 		cmdUseItem0B: handleUseItem,
 		cmdUseItem0C: handleUseItem,

@@ -27,36 +27,44 @@ import (
 
 // attrFromEnd 是 0x1E 载荷里各属性距包尾的字节数（end-relative）。
 //
-// 来源：chardata.go 旧布局偏移 + 0x155 平移，与 chardata_patch.go 的注释一致：
+// 来源：私服 `窗口1程序集.ecode:3330` 的 0x1E 拼接串（2026-12-07 核对，逐字段对得上）：
 //
-//	offKillAura 0x119→0x26E, offStudyPts 0xF3→0x248, offMoney 0x126→0x27B
-//	offFame 0x12A→0x27F, offExp 0x16B→0x2C0
+//	... zigong16 + xuedian16(2) + 00×8 + shizhan16(4) + 00×12 + 武器强度 + 防具强度
+//	  + 8A 00 00 00 + yinshi16(4) + 9B 00 + yinshui16(4) + shaqi16(4) + pk16(1)
+//	  + 0F 00 00 00 00 00 00 00 + jinqian16(4) + mingsheng16(4)
 //
-// 由 1413 模板换算成距末尾：1413-0x27B=778（金钱，已实测）。
-// 其余按同一平移量推导：名声 774 / 历练 709 / 杀气 791 / 学点 829。
-// 3 字节字段（名声/历练/杀气）按旧布局注释是 3 字节小端有符号值。
+// 即 **学点(2B) 与 实战(4B) 只隔 8 个 0 字节**，杀气(4)+PK(1)+8 常量 = 13 字节，
+// 正好 791 − 13 = 778（金钱，已被 1413/1428 两个真样本钉死）。
+// 这条链在 Go 服 1418 载荷上逐字节验过：学点 off589=`64 00`、杀气 off627=`01 00 00 00`、
+// 常量 off632=`0c 00…`（官服是 0C，私服写 0F）、金钱 off640=`a0 86 01 00`。
+//
+// 宽度以私服源码为准（shaqi/mingsheng/lilian 都是 4 字节，不是 3）。
 type attrSlot struct {
 	FromEnd int
-	Width   int // 2=u16, 3=u24, 4=u32
+	Width   int // 2=u16, 4=u32
 	Signed  bool
 }
 
 var attrSlots = map[string]attrSlot{
-	"金钱":    {778, 4, false},
-	"钱":     {778, 4, false},
-	"money": {778, 4, false},
-	"名声":    {774, 3, true},
-	"名聲":    {774, 3, true},
-	"fame":  {774, 3, true},
-	"历练":    {709, 3, true},
-	"歷練":    {709, 3, true},
-	"exp":   {709, 3, true},
-	"杀气":    {791, 3, true},
-	"殺氣":    {791, 3, true},
-	"kill":  {791, 3, true},
-	"学习点数":  {829, 2, false},
-	"學點":    {829, 2, false},
-	"study": {829, 2, false},
+	"金钱":            {778, 4, false},
+	"钱":             {778, 4, false},
+	"money":         {778, 4, false},
+	"名声":            {774, 4, true},
+	"名聲":            {774, 4, true},
+	"fame":          {774, 4, true},
+	"历练":            {709, 4, true},
+	"歷練":            {709, 4, true},
+	"exp":           {709, 4, true},
+	"杀气":            {791, 4, true},
+	"殺氣":            {791, 4, true},
+	"kill":          {791, 4, true},
+	attrStudyPoints: {829, 2, false},
+	"学点":            {829, 2, false}, // 旧账别名；运行时统一写 attrStudyPoints
+	"學點":            {829, 2, false},
+	"study":         {829, 2, false},
+	"实战经验":          {819, 4, false},
+	"实战":            {819, 4, false},
+	"combat":        {819, 4, false},
 }
 
 // patchCharAttrs 在 0x1E 载荷上按 end-relative 偏移写属性，返回新切片。
@@ -141,14 +149,14 @@ type AttrEntry struct {
 // attrIDByName 把事件引擎的属性名映射到 0x7B 的 attr id。
 // 只收已验证过 DB 对应的六项；未列出的属性不发 0x7B（宁可少发，不发错）。
 var attrIDByName = map[string]byte{
-	"气血":   AttrIDHP,
-	"气":    AttrIDHP,
-	"学点":   AttrIDStudy,
-	"学习点数": AttrIDStudy,
-	"实战":   AttrIDCombat,
-	"实战经验": AttrIDCombat,
-	"杀气":   AttrIDKill,
-	"金钱":   AttrIDMoney,
+	"气血":            AttrIDHP,
+	"气":             AttrIDHP,
+	attrStudyLegacy: AttrIDStudy, // 旧账别名；attrsTo7B 里正式键优先
+	attrStudyPoints: AttrIDStudy,
+	"实战":            AttrIDCombat,
+	"实战经验":          AttrIDCombat,
+	"杀气":            AttrIDKill,
+	"金钱":            AttrIDMoney,
 	// 内力单独发也无副作用：2026-11-29 17:44 真服抓包定案
 	// 0x1B = 当前内力、0x1C = 内力上限（旧注释「0x1C 当前值 / 0x1D 上限」是错的）。
 	// 但「精/气/神」成对维护，统一由 vitals.go 的 sendVitals / sendVitalsCaps 发，
@@ -188,6 +196,13 @@ func attrsTo7B(attrs map[string]int) ([]AttrEntry, []string) {
 			unknown = append(unknown, name)
 			continue
 		}
+		if id == AttrIDStudy && name == attrStudyLegacy {
+			// 两个名字共用 0x28：正式账本存在时旧别名不能覆盖它，
+			// 否则 map 遍历顺序会决定面板显示哪一个值。
+			if _, hasCanonical := attrs[attrStudyPoints]; hasCanonical {
+				continue
+			}
+		}
 		byID[id] = int64(v)
 	}
 	out := make([]AttrEntry, 0, len(byID))
@@ -220,6 +235,43 @@ func (c *Conn) sendAttrRefresh(attrs map[string]int) error {
 	}
 	c.log.Printf("[#%d] 属性刷新 0x7B（%d 条）：%s", c.id, len(entries), describeAttrs(attrs))
 	return nil
+}
+
+// 登录补发的「四项成绩」键序，与私服结算帧 2B/28/37/3C 同序。
+//
+// 私服登录包本身就把 学点/实战/杀气/金钱 写进 0x1E（`窗口1程序集.ecode:3330`），
+// 客户端弹窗「得到學點 / 得到實戰經驗」= 它自己的字段（obj+0x86 u16 / obj+0xE0 u32）
+// − 弹窗创建时的快照，快照就取自这个字段。所以 0x1E 写对了，差值才对。
+//
+// 这里再用 0x7B 补一遍是**兜底**：客户端登录早期可能用本地缓存覆盖字段
+// （实测出现过 8012 这种服务端从未下发过的旧值），多推一次绝对值不会有害。
+var loginScoreKeys = []string{"实战经验", attrStudyPoints, "杀气", "金钱"}
+
+// sendLoginScoreBurst 在登录 0x31 之后补发四项成绩的绝对值。
+//
+// 与 sendLoginVitalsBurst 同理，这是「客户端基准值」问题而非显示问题：
+// 服务端从头到尾只发绝对值（私服 DFD8.ecode 423 行也是只发绝对值），
+// 「本次获得」由客户端自己减，所以登录时必须把真实绝对值先喂给客户端。
+func (c *Conn) sendLoginScoreBurst() {
+	c.mu.Lock()
+	var attrs map[string]int
+	if c.evState != nil {
+		attrs = make(map[string]int, len(loginScoreKeys))
+		for _, k := range loginScoreKeys {
+			if v, ok := c.evState.Attrs[k]; ok {
+				attrs[k] = v
+			}
+		}
+	}
+	c.mu.Unlock()
+	if len(attrs) == 0 {
+		return
+	}
+	if err := c.sendAttrRefresh(attrs); err != nil {
+		c.log.Printf("[#%d] 登录补发成绩 0x7B 失败: %v", c.id, err)
+		return
+	}
+	c.log.Printf("[#%d] 登录补发成绩（客户端「得到」弹窗的基准值）：%s", c.id, describeAttrs(attrs))
 }
 
 // sendAttrChange 把 evState.Attrs 中的属性写进 0x1E 载荷并整包重发。
@@ -258,7 +310,7 @@ func (c *Conn) sendAttrChange(attrs map[string]int) error {
 
 // describeAttrs 生成可读的属性变更摘要（按固定顺序，日志稳定）。
 func describeAttrs(attrs map[string]int) string {
-	order := []string{"金钱", "名声", "历练", "杀气", "学习点数"}
+	order := []string{"实战经验", attrStudyPoints, "杀气", "金钱", "名声", "历练"}
 	parts := make([]string, 0, len(attrs))
 	for _, k := range order {
 		if v, ok := attrs[k]; ok {

@@ -156,3 +156,77 @@ func TestCloneStateIsDeepCopy(t *testing.T) {
 		t.Fatal("nil 状态应返回 nil 快照")
 	}
 }
+
+// 旧档两账合并：学习点数(消点账) + 学点(战斗账) → 单一学习点数。
+// 合并标记保证旧 DB 行没删干净时不会每次登录重复累加。
+func TestMergeLegacyStudyPoints(t *testing.T) {
+	attrs := map[string]int{
+		attrStudyPoints: 44983,
+		attrStudyLegacy: 300,
+	}
+	if !mergeLegacyStudyPoints(attrs) {
+		t.Fatal("应发现旧学点键")
+	}
+	if attrs[attrStudyPoints] != 45283 {
+		t.Fatalf("两账应相加，得到 %d", attrs[attrStudyPoints])
+	}
+	if _, ok := attrs[attrStudyLegacy]; ok {
+		t.Fatal("旧键必须移除")
+	}
+	if attrs[attrStudyMerged] != 1 {
+		t.Fatal("应写入合并标记")
+	}
+
+	// 模拟旧行没删掉：标记存在时不得再加一次。
+	attrs[attrStudyLegacy] = 300
+	if !mergeLegacyStudyPoints(attrs) {
+		t.Fatal("仍应发现旧学点键")
+	}
+	if attrs[attrStudyPoints] != 45283 {
+		t.Fatalf("重复迁移不应重复累加，得到 %d", attrs[attrStudyPoints])
+	}
+
+	// 只有旧键的更老存档：直接搬过来。
+	old := map[string]int{attrStudyLegacy: 1200}
+	mergeLegacyStudyPoints(old)
+	if old[attrStudyPoints] != 1200 {
+		t.Fatalf("旧键单独存在应搬成 %d", old[attrStudyPoints])
+	}
+	if studyPointsOf(map[string]int{}) != studyPoints {
+		t.Fatal("空属性应回退到初始学习点数")
+	}
+	if studyPointsOf(map[string]int{attrStudyLegacy: 77}) != 77 {
+		t.Fatal("未迁移旧档应能读出旧账")
+	}
+}
+
+// 旧 JSON/DB 载入路径必须把两账并成一账，且不再保留旧键。
+func TestLoadStateMergesLegacyStudyPoints(t *testing.T) {
+	sv := &Save{Attrs: map[string]int{
+		attrStudyPoints: 44983,
+		attrStudyLegacy: 300,
+		"实战经验":          106695000,
+	}}
+	st := sv.toState()
+	if st.Attrs[attrStudyPoints] != 45283 {
+		t.Fatalf("JSON 载入应合并为 45283，实际 %d", st.Attrs[attrStudyPoints])
+	}
+	if _, ok := st.Attrs[attrStudyLegacy]; ok {
+		t.Fatal("JSON 载入后不应残留旧键")
+	}
+	if sv.Attrs[attrStudyLegacy] != 300 {
+		t.Fatal("toState 不应改原始存档 map")
+	}
+
+	pl := &jystore.Player{Attrs: map[string]int{
+		attrStudyPoints: 44983,
+		attrStudyLegacy: 300,
+	}}
+	st2 := kvToState(pl)
+	if st2.Attrs[attrStudyPoints] != 45283 {
+		t.Fatalf("SQLite 载入应合并为 45283，实际 %d", st2.Attrs[attrStudyPoints])
+	}
+	if _, ok := st2.Attrs[attrStudyLegacy]; ok {
+		t.Fatal("SQLite 载入后不应残留旧键")
+	}
+}

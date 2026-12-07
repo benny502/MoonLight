@@ -10,20 +10,19 @@ import (
 //
 //	3C 8C FA 05 | 45 | A5 74 0D 00 | 09 00 00 00 | CF
 //
-// userid 101750，`0x30` arandseed = 0x00B8796E。
-// args[0:4] 解密后必须等于 0x05F675EF —— 那场战斗名册里唯一一只黄狗。
+// userid 101750，`0x30` arandseed = 0x00B8796E，key = 0x000CF9D3。
 //
-// 这条断言的价值：它同时验证了
-//  1. 解密常量 0xA0DEF / 1000000 正确；
-//  2. arandseed 取自 0x30 args[14:18] 正确；
-//  3. 「args[0:4] 是目标 eid」而不是「攻击者」。
+// 2026-12-07 方向定案：这是**怪打人**帧。args[0:4] 解出 0x05F675EF 是攻击者
+// （名册里那只黄狗），args[5:9] 解出 0x00018D76 = 玩家账号 101750 才是被打者。
+// 两个字段用同一把 key 双向自洽，正是「args[0:4]=攻击者、args[5:9]=被打者」的铁证。
 //
-// 任何一项写错，结果都不会是那只狗的 eid。
+// 旧测试把 args[0:4] 当「目标」是误判；据它改出的 0xDF 扣血逻辑会在怪打人时
+// 给怪自己扣血（用户实测「对着空地挥怪却一个个死」）。本测试钉住正确语义。
 func TestParseAttackDFRealFrame(t *testing.T) {
 	args := []byte{
-		0x3C, 0x8C, 0xFA, 0x05, // 目标 eid 密文
+		0x3C, 0x8C, 0xFA, 0x05, // 攻击者 eid 密文（怪）
 		0x45,                   // 明文 type
-		0xA5, 0x74, 0x0D, 0x00, // 特效 eid
+		0xA5, 0x74, 0x0D, 0x00, // 被打者 eid 密文（玩家账号）
 		0x09, 0x00, 0x00, 0x00, // 计数
 		0xCF, // 校验
 	}
@@ -31,8 +30,14 @@ func TestParseAttackDFRealFrame(t *testing.T) {
 	if !ok {
 		t.Fatal("14B 真帧应能解析")
 	}
-	if a.Target != 0x05F675EF {
-		t.Fatalf("目标 eid 解出 0x%08X，应为 0x05F675EF（名册里的黄狗）", a.Target)
+	if a.Attacker != 0x05F675EF {
+		t.Errorf("攻击者 eid 解出 0x%08X，应为 0x05F675EF（名册里的黄狗）", a.Attacker)
+	}
+	if a.Target != 0x00018D76 {
+		t.Fatalf("被打者 eid 解出 0x%08X，应为 0x00018D76（玩家账号 101750）", a.Target)
+	}
+	if side := combatAckSide(args); side != 0 {
+		t.Errorf("combatAckSide = %d，怪打人帧应为 0（玩家受击）", side)
 	}
 	if a.Type != 0x45 {
 		t.Errorf("type 应为明文 0x45，实际 0x%02X", a.Type)
@@ -55,21 +60,19 @@ func TestDecodeEIDDependsOnSeed(t *testing.T) {
 	}
 }
 
-// 扣血节奏（divide 旧模型）：enemy_hits_to_kill=2 时两下必须打死，且第一下不能死。
+// 实战压制模型的下限与死亡判定：空存档（实战 0）打实战 300 的怪 ⇒ 每击 1 点。
+// 血量钳位交给扣血层（hp -= dmg; hp<0→0），公式本身不钳怪血。
 //
-// 默认已是 diff 模型（14 攻 / 300 血要打 20 多下），这条测试显式切回 divide 才能
-// 继续守「等分 + 向上取整」这个曾经出过 bug 的地方。
-func TestApplyBattleHitKillsInConfiguredHits(t *testing.T) {
+// 旧的私服「固定 100 / min(怪血)」和 divide 模型「N 击致死」都已废弃。
+func TestApplyBattleHitLinearFloor(t *testing.T) {
 	oldCfg := cfg
 	defer func() { cfg = oldCfg }()
 	cfg = defaultServerConfig()
-	cfg.DamageModel = "divide"
-	cfg.EnemyHitsToKill = 2
 
 	const eid = 0x05F675EF
 	c := &Conn{
-		battleRoster: []battleUnit{{EID: eid, Tag: battleTagEnemy, MobID: 38127}},
-		battleMob:    map[uint32]uint32{eid: 38127},
+		battleRoster: []battleUnit{{EID: eid, Tag: battleTagEnemy, MobID: 40011}},
+		battleMob:    map[uint32]uint32{eid: 40011},
 		log:          &Logger{},
 	}
 
@@ -78,18 +81,72 @@ func TestApplyBattleHitKillsInConfiguredHits(t *testing.T) {
 		t.Fatalf("最大气血应被初始化，实际 %d", max1)
 	}
 	if !hit1 {
-		t.Fatal("divide 模型不应做命中判定")
+		t.Fatal("线性模型 PVE 无闪避，必须命中")
 	}
-	if dead1 {
-		t.Fatalf("第 1 下就死了（maxHP=%d hp=%d），enemy_hits_to_kill=2 不成立", max1, hp1)
+	// 空存档攻击力 0 ⇒ 差值 <0 ⇒ 每击线性下限 1。单测环境 setup.tables
+	// 未必加载，怪血可能是兜底 100 或表值；这里只钉「首击伤害 = 1」。
+	wantDmg1 := int32(1)
+	if max1 < wantDmg1 {
+		wantDmg1 = max1
 	}
-	if hp1 >= max1 || hp1 <= 0 {
-		t.Fatalf("第 1 下后气血应介于 0 与 max 之间，实际 %d/%d", hp1, max1)
+	if got := max1 - hp1; got != wantDmg1 {
+		t.Fatalf("首击伤害应为 %d（差值<0 的线性下限），实际 %d", wantDmg1, got)
+	}
+	if max1 > 1 && (dead1 || hp1 <= 0) {
+		t.Fatalf("怪血 >1 时首击不应致死：maxHP=%d hp=%d", max1, hp1)
 	}
 
 	hp2, _, dead2, _ := c.applyBattleHit(eid)
-	if !dead2 || hp2 != 0 {
-		t.Fatalf("第 2 下应归零死亡，实际 hp=%d dead=%v", hp2, dead2)
+	if max1 > 2 {
+		if want := max1 - 2; hp2 != want || dead2 {
+			t.Fatalf("两击后应为 hp=%d dead=false，实际 hp=%d dead=%v", want, hp2, dead2)
+		}
+	} else if !dead2 || hp2 != 0 {
+		t.Fatalf("怪血 ≤2 时两击应归零死亡，实际 hp=%d dead=%v", hp2, dead2)
+	}
+}
+
+// TestDeadUnitDoesNotResettle 尸体再挨打只回 0 血，不重复触发结算。
+//
+// 2026-12-07 21:05 六怪战实测：客户端只打死 2 只，服务端却结算 6 次
+// （实战 600→4800）。根因是 hp 已 0 时每击仍返回 dead=true，
+// settleBattleBatch 从名册头部取下一只（takeBattleBatch 按 battleSettled 顺序，
+// 不认 eid），于是把没打过的怪也结算了。
+func TestDeadUnitDoesNotResettle(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+	cfg = defaultServerConfig()
+
+	const eid1 = uint32(0x05F675EF)
+	const eid2 = uint32(0x05F7FC8F)
+	c := &Conn{
+		battleRoster: []battleUnit{
+			{EID: eid1, Tag: battleTagEnemy, MobID: 38127},
+			{EID: eid2, Tag: battleTagEnemy, MobID: 38127},
+		},
+		battleMob: map[uint32]uint32{eid1: 38127, eid2: 38127},
+		battleHP:  map[uint32]int32{eid1: 1, eid2: 300}, // eid1 濒死
+		log:       &Logger{},
+	}
+
+	// 致死一击：hit/dead=true，hp=0。
+	hp, maxHP, dead, hit := c.applyBattleHit(eid1)
+	if !hit || !dead || hp != 0 || maxHP <= 0 {
+		t.Fatalf("致死一击应 hit/dead=true hp=0，实际 hp=%d max=%d dead=%v hit=%v", hp, maxHP, dead, hit)
+	}
+
+	// 尸体继续挨打：仍算命中（照常回 hp=0），但 dead=false，不再结算。
+	for i := 0; i < 5; i++ {
+		hp, _, dead, hit = c.applyBattleHit(eid1)
+		if !hit || dead || hp != 0 {
+			t.Fatalf("第 %d 次打尸体应 hit=true/dead=false/hp=0，实际 %d/%v/%v", i+2, hp, dead, hit)
+		}
+	}
+
+	// 另一只活怪仍能正常致死。
+	c.battleHP[eid2] = 1
+	if _, _, dead, hit = c.applyBattleHit(eid2); !hit || !dead {
+		t.Fatal("活怪致死一击仍应结算")
 	}
 }
 

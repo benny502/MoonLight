@@ -1,30 +1,20 @@
 package main
 
-// 战斗相关：握手 ack、击杀上报解析、结算。
+// 战斗相关：攻击宣告、血量维护、命中/伤害、结算批编排。
 //
-// 依据 C1 抓包真值（逆向分析-42 / 43）+ 主动切磋三份样本（逆向分析-55）：
+// 定案机制见 docs/战斗机制.md；证据链见逆向分析-42/43/55/67/72/74。
 //
-//	· 伤害与死亡判定**在客户端**，服务端只 ack，不模拟战斗；
-//	· ⚠️ C→S 0xD7（28B 单位状态）真服**完全不回包** —— 四场切磋抓包
-//	  （11-29 三场 + 11-30 10:11 单怪场）零例外。旧实现每条回 0xD8 血条，
-//	  是 11-30 00:13 联调「敌人不动 / 攻击没伤害」的多发干扰源，已在 §12 修正。
-//	  只有 C→S 0xD8（10/14B 攻击上报）才回 9B ack：01 + u32(玩家 jyid) + u32(当前气血)。
-//	  旧注释把第三个 u32 写成「递减战斗倒计时」，文档 55 §3.4 已证伪：
-//	  0xDC 开战值、0xD8 ack、离场 0x7B 0x18 三点同值且随掉血递减。
-//	· C→S 0xDF 才是「击杀上报」：<u32 攻击者><u8 标志><N×u32 敌人 eid><u32 计数><u8 尾>，
-//	  N = (len-10)/4，实测 14/22/26/30/46 字节分别是 1/3/4/5/9 个目标；
-//	· 0xDF 之后服务端的响应顺序固定为：掉落四连（0xE4/0x77/0xE8/0x1A）→
-//	  0xD8 多目标 ack（01 + N×(eid,4B 0)）→ 24 字节 0x7B 结算四属性。
+//	· 伤害由服务端算、服务端扣、服务端推；客户端上行帧不含伤害值。
+//	· C→S 0xD7（28B）是「谁用什么招打谁」的逐击招式上报，真服通常不回包；
+//	  玩家与怪各发一路，只认 eid == 自己账号那一路的 type/招式编号。
+//	· C→S 0xD8 / 0xDF 都是 14B 攻击/过程上报，[9:13] 是全局发包序号，不是伤害。
+//	· S→C 0xD8 (9B) = <flag><eid><当前气血>；0xDC 开战值、0xD8 ack、离场 0x7B 0x18
+//	  三点同值且随掉血递减，不是倒计时。血量帧次数与出手指次数不成 1:1。
+//	· 结算点在服务端判定怪血归零，不依赖客户端 0xDF；0xDF 是逐次过程上报。
+//	  每批固定顺序：0x7B(0x1B 内力) → 掉落四连 → 0xD8 清怪 → 0x7B 四属性。
 //
-// ✅ 文档 55 §8 已落地（见 battle_scene.go）：
-//
-//	· 结算统一走 settleBattleBatch()：清怪长帧与掉落只取本场 S→C 0xD5 名册，
-//	  不再把 0xDF 载荷那套特效实体 eid 喂给 mobForEID() 反查怪种（§6.3）；
-//	· 0xD8 ack 的第三个 u32 改读存档 attr 0x18 当前气血，每次攻击 −1（§3.4）。
-//
-// ⚠️ 剩余空白：多怪分批结算时「0xD7 里哪个字段表示死亡」未定案（§9 #11）。
-// 首版仍以 C→S 0xDF 为唯一触发点，但结算已抽成独立方法，
-// 抓到字段后在 0xD7 handler 里加一行 settleBattleBatch(...) 即可，不必重写链路。
+// 结算统一走 settleBattleBatch()：清怪长帧与掉落只取本场 S→C 0xD5 名册，
+// 不能用 0xDF 载荷里那套实体编号反查怪种。
 
 import (
 	"encoding/binary"
@@ -36,10 +26,10 @@ import (
 
 // C→S 战斗命令字。
 const (
-	cmdUnitStateD7  = 0xD7 // 单位状态同步 → 回 0xD8 ack
-	cmdCombatAckD8  = 0xD8 // 攻击/结算上报 → 回 0xD8 ack；也是 S→C ack 的命令字
+	cmdUnitStateD7  = 0xD7 // 招式/单位状态上报，真服通常不回包
+	cmdCombatAckD8  = 0xD8 // 攻击/过程上报；S→C 同号帧携带当前气血
 	cmdBattleInitDA = 0xDA // 进战斗：6 字节头 + N×10 字节（u32 eid + 6 字节附加）
-	cmdKillReportDF = 0xDF // 击杀上报（详见本文件头注释）
+	cmdKillReportDF = 0xDF // 攻击/过程上报，结算由服务端血量归零驱动
 )
 
 // 结算基准（文档 43 §十二）：基础实战 60，其余三项由实战派生。
@@ -65,6 +55,21 @@ func handleUnitStateD7(c *Conn, args []byte) {
 		return
 	}
 	eid := binary.LittleEndian.Uint32(args[0:4])
+
+	// 记录玩家自己这一路的当前招式（逆向分析-74 §8.6 定案）。
+	// 0xD7 是「谁用什么招打谁」的上行帧：玩家和怪各发一路，客户端连怪的招也代报。
+	// 只对 eid == 自己账号的那一路记 T/W，免得把怪的秦氏劍法当成玩家的基础武功。
+	// 还原式：招式编号 = 武学ID×100 + 式序（800301=基本劍法8003第1式，801201=搏擊格鬥8012）。
+	if eid == c.account && len(args) >= 10 {
+		skillNo := binary.LittleEndian.Uint32(args[6:10])
+		skillType := args[4]
+		c.mu.Lock()
+		c.battleSkillNo, c.battleSkillType = skillNo, skillType
+		c.mu.Unlock()
+		c.log.Printf("[#%d] 0xD7 当前招式：编号=%d 武学=%d 式=%d type=%02X",
+			c.id, skillNo, skillNo/100, skillNo%100, skillType)
+	}
+
 	c.mu.Lock()
 	c1Path := len(c.battleGridPool) > 0
 	c.mu.Unlock()
@@ -81,14 +86,19 @@ func handleUnitStateD7(c *Conn, args []byte) {
 	}
 }
 
-// combatAckSide 判定 C→S 0xD8 这一击的受击方。
+// combatAckSide 判定 C→S 0xD8 / 0xDF 这一击的受击方，两条命令同构、共用本判据。
 //
-// 14B 布局：<u32 攻击者句柄><u8 动作标志><u32 受击者句柄><u32 战斗序号><u8 校验>；
-// 10B 布局：<u32 攻击者句柄><u8 00><u32 战斗序号><u8 校验>（真服零回包）。
+// 14B 布局：<u32 攻击者eid密文><u8 动作标志><u32 被打者eid密文><u32 战斗序号><u8 校验>；
+// 10B 布局：<u32 攻击者eid密文><u8 00><u32 战斗序号><u8 校验>（真服零回包）。
 //
-// 2026-11-30 22:18 真服击杀样本 + 10:11 / 11-29 三场共 5 场零例外：
-// 攻击者句柄最高字节 05（敌方 jyid 段）→ 敌打我 → 9B ack 里写玩家 eid + 当前气血；
-// 00（我方 jyid 段）→ 我打敌 → 写敌人 eid + 敌人血量（100 活 / 0 死）。
+// args[0:4] 是**攻击者**、args[5:9] 是**被打者**（私服 DFD8.ecode 定案）。
+// key = (userid+arandseed+0xA0DEF)%1000000 < 1e6 < 2^20，异或不动第 4 字节，
+// 故 args[3] 直接等于攻击者 eid 的最高字节：
+// 05（敌方 mob eid 段）→ 敌打我 → ack 写玩家 eid + 当前气血；
+// 00（我方账号段）→ 我打敌 → 写敌人 eid + 敌人血量。
+//
+// 2026-11-30 22:18 真服击杀样本 + 10:11 / 11-29 三场共 5 场零例外；
+// 2026-12-07 D8/DF 私服真帧双向解 eid 再次印证（见 battle_damage.go 注释）。
 // 旧实现不解析这个字节，一律写玩家 eid，客户端把玩家自己的每次攻击都算成
 // 「玩家受击」，敌人血条永远不动 —— 这就是联调里「玩家打不掉血」的直接原因。
 func combatAckSide(args []byte) int {
@@ -105,16 +115,18 @@ func combatAckSide(args []byte) int {
 	}
 }
 
-// handleAtkReportD8 处理 C→S 0xD8：攻击结算上报。
+// handleAtkReportD8 处理 C→S 0xD8：攻击上报。
 //
-// 伤害/死亡判定仍在客户端，服务端只把这一击归属到正确的受击者并回 9B 血条：
-// 敌打我 → 玩家 eid + 当前气血 −1；我打敌 → 敌人 eid + 敌人血量。
+// 服务端按伤害模型算出扣血并回 9B 当前气血帧：
+// 敌打我 → 玩家 eid + 玩家当前气血；我打敌 → 敌人 eid + 敌人当前气血。
+// 这个 u32 不是倒计时，也不是累计伤害。
 func handleAtkReportD8(c *Conn, args []byte) {
 	switch combatAckSide(args) {
 	case -1:
 		c.log.Printf("[#%d] 0xD8 %dB 上报（真服不回包）", c.id, len(args))
 	case 1:
-		// [5:9] = 受击者句柄；真服服务端不靠它查目标，这里只用于多怪分账。
+		// [5:9] = 受击者句柄。2026-12-07 21:31 六怪场真帧证明它就是 0xDF 用的
+		// 目标 eid 密文，可用 battleDecodeEID 直接解出真目标（见下方函数注释）。
 		handle := uint32(0)
 		if len(args) >= 9 {
 			handle = binary.LittleEndian.Uint32(args[5:9])
@@ -140,9 +152,9 @@ func handleAtkReportD8(c *Conn, args []byte) {
 //   - 0xD8 ack 的 eid/hp 取自同一个战斗单位对象（+0x5c / 属性 0x80000301），
 //     而句柄↔eid 的绑定只存在于服务端内存，从不下发网络。
 //
-// 因此 Go 服无法从抓包层面还原真服的句柄映射。这里按「句柄首次出现顺序
-// 轮转分配本场名册 eid」做工程兜底：单敌人行为与真服逐字节一致，
-// 多敌人时每只独立计数，避免旧实现把全部伤害都算到 roster[0] 头上。
+// 2026-12-07 六怪战真帧补正：0xD8 的 [5:9] 句柄与 0xDF 的 args[0:4] 是同一份密文，
+// 用 battleDecodeEID + 本场 arandseed 可直接解出目标 eid（见 enemyTargetFromD8HandleLocked）。
+// 「按首次出现顺序轮转分配」只在 seed 未同步或解出的 eid 不在名册时兜底。
 type enemyHitState struct {
 	eid  uint32
 	hits int
@@ -159,6 +171,31 @@ func enemyAckHPForHits(hits int) int {
 		return 0
 	}
 	return hp
+}
+
+// enemyTargetFromD8HandleLocked 把 C→S 0xD8 的 [5:9] 受击者句柄解成名册 eid。
+//
+// 2026-12-07 21:31 六怪战真帧定案：
+//
+//	C→S 0xD8 8C B8 F4 05 15 75 C9 02 00 ...   → [5:9] = 0x05F4B88C
+//	C→S 0xDF 8C B8 F4 05 15 75 C9 02 00 ...   → args[0:4] 与上面完全相同
+//	解析出的目标 = 0x05F7FC8F，与清怪 0xD8 长帧里的 eid 一致。
+//
+// 也就是说 0xD8 的「句柄」并非无法映射的客户端本地编号，而是 0xDF 用的同一份
+// 密文；用 battleDecodeEID + 本场 arandseed 就能直接得到正确 eid。
+// 旧实现按「句柄首次出现顺序轮转分配 roster」只是兜底，同一句柄会被分到
+// roster[0]，于是玩家打 A 怪、服务端扣 B 怪的血——正是本次用户实测的现象。
+func (c *Conn) enemyTargetFromD8HandleLocked(handle uint32) (uint32, bool) {
+	if !c.battleRandSeedSet {
+		return 0, false
+	}
+	eid := battleDecodeEID(handle, int32(c.account), int32(c.battleRandSeed))
+	for _, u := range c.battleRoster {
+		if u.EID == eid {
+			return eid, true
+		}
+	}
+	return 0, false
 }
 
 // battleEnemyEidsLocked 返回本场敌人 eid 列表，调用方须已持 c.mu。
@@ -194,8 +231,20 @@ func (c *Conn) sendEnemyHitAck(targetHandle uint32) {
 		return
 	}
 	st, ok := c.battleEnemyHits[targetHandle]
-	if !ok {
-		// 新句柄：按首次出现顺序轮转分配名册里的一只敌人。
+	if c.battleRandSeedSet {
+		// 真帧已证明句柄 = 0xDF 的目标密文。seed 已同步时解出的目标必须在
+		// 本场名册内；不在名册说明是空挥/重复上报/已结算单位，与 0xDF 路径
+		// 一样直接忽略，绝不能轮转到别的敌人头上。
+		eid, decoded := c.enemyTargetFromD8HandleLocked(targetHandle)
+		if !decoded {
+			c.mu.Unlock()
+			c.log.Printf("[#%d] 0xD8 我方攻击：句柄 0x%08X 解出的目标不在本场名册，忽略（不扣血）",
+				c.id, targetHandle)
+			return
+		}
+		st.eid = eid // 即使之前误按轮转分配过，这里也纠正回正确目标
+	} else if !ok {
+		// 只有 seed 根本没同步（老包/截断）才退回轮转兜底。
 		st = enemyHitState{eid: eids[c.battleHitCursor%len(eids)]}
 		c.battleHitCursor++
 	}
@@ -248,13 +297,34 @@ func (c *Conn) maybeSettleOnHPZero(hp int) {
 
 // mobHitDamage 怪物打玩家的一击伤害。
 //
-// diff 模式：max(MOB.攻 − 玩家防, 1)。MOB 表「不良少年」攻=2、player_def 默认 1
-// ⇒ 恒 1，正是官服真帧里我方气血 449→417 每次只掉 1 的来源（文档 72 §3.2）。
+// 2026-12-07 晚定案：走实战压制模型（见 battle_formula.go 文件头）。
+//
+//	人物防御力 = 格挡武功防/50×格挡级数 + 防具强度×2 + 心法防/50×心法级数 + 实战/1e7
+//	伤害 = max(1, round(玩家血上限/10 × supp(怪实战/玩家实战) × 防修正))
+//
+// 实战差太多时怪一击即可秒杀；血量钳位交给扣血层。过去按 damage_model
+// 分流的 diff/classic/divide 三套已废弃，配置键仅保留兼容。
 func (c *Conn) mobHitDamage() int {
-	if cfg.DamageModel == damageModelDiff {
-		return int(battleDamageDiff(mobAttack(setup.tables, c.battleMobID()), cfg.PlayerDef, cfg.DamageJitterPct))
-	}
-	return 1
+	mobID := c.battleMobID()
+
+	// 装配读存档，必须持 c.mu；调用方 handleAtkReportD8 未持锁。
+	c.mu.Lock()
+	defIn := privateDefInputLocked(c, setup.tables)
+	c.mu.Unlock()
+
+	// 当前气血的真值在 vitals（0x7B 18），vSnapshot 自己加锁。
+	v := c.vSnapshot()
+	curHP, maxHP := int32(v.Qi), int32(v.QiMax)
+	mobAtk := mobAttack(setup.tables, mobID)
+	mobCom := mobCombat(setup.tables, mobID)
+	defPower := privateDefensePower(defIn)
+	dmg := privateMobHitDamage(mobAtk, defPower, maxHP, defIn.Combat, mobCom)
+	c.log.Printf("[#%d] 压制怪打人：怪 %d 实战=%.0f 攻=%d 玩家实战=%.0f 人物防=%.2f(格挡%.0f×%.0f/50+防具%.0f×2+心法%.0f×%.0f/50+实战%.0f) → 伤害 %d (血 %d/%d)",
+		c.id, mobID, mobCom, mobAtk, defIn.Combat, defPower,
+		defIn.BlockDef, defIn.BlockLevel, defIn.ArmorStr,
+		defIn.HeartDef, defIn.HeartLevel, defIn.Combat,
+		dmg, curHP, maxHP)
+	return int(dmg)
 }
 
 // sendCombatAck 发一条 0xD8 战斗 ack：01 + u32(jyid) + u32(当前气血)。
@@ -420,11 +490,18 @@ func handleBattleInitDA(c *Conn, args []byte) {
 // 帧布局与解密见 battle_damage.go 的 parseAttackDF / battleDecodeEID。
 // 链路（单机版 0x457FD0 + 官服 kill_window 62 条 0xD8 交叉）：
 //
-//	0xDF → 解出目标 → 目标 HP -= damage → HP ≤ 0 置 0
+//	0xDF → 判方向 → 解出目标 → 目标 HP -= damage → HP ≤ 0 置 0
 //	      → 广播 0xD8(01|eid|hp) → 归零则清怪 + 结算
 //
 // ⚠️ §28 写的「广播 0xEF(<eid><hp>)」已被官服真帧推翻：0xEF 是 5B `<eid><1B>`，
 // 值恒 10/16、不随气血变；气血广播一直是 0xD8（文档 70 §3.2/§3.3）。
+//
+// 【2026-12-07 方向定案】0xD8 与 0xDF 同构，args[0:4] 恒为**攻击者**、
+// args[5:9] 恒为**被打者**（私服 DFD8.ecode 的「调试账号」/「被打账号」）。
+// 旧实现不解方向、直接把 args[0:4] 当目标扣血，于是怪打人帧（args[0:4]=怪 eid、
+// args[5:9]=玩家账号）被当成「我打怪」，怪每打玩家一次就给自己扣一次血 ——
+// 正是用户实测「对着空地挥，怪却一个个死」。现在先按 args[3] 分方向：
+// 0x00=我方攻击（敌人受击），0x05=敌方攻击（玩家受击，只扣玩家血）。
 //
 // 若解密失败（没有 arandseed，或包被截断），退回旧行为：只记录，
 // 仅当 kill_report_types 显式配置时才按旧方式结算（A/B 对照用）。
@@ -433,6 +510,16 @@ func handleKillReportDF(c *Conn, args []byte) {
 		return
 	}
 	typ, counter := parseDFMeta(args)
+
+	// 方向优先于目标解密：args[3] 是攻击者 eid 密文的最高字节，key<1e6 不影响它。
+	// 该判据与 0xD8 的 combatAckSide 同源，已由 9 条真帧零例外验证。
+	if side := combatAckSide(args); side == 0 {
+		c.sendCombatAck(c.mobHitDamage())
+		return
+	} else if side < 0 {
+		c.log.Printf("[#%d] 0xDF %dB 上报（真服不回包）", c.id, len(args))
+		return
+	}
 
 	c.mu.Lock()
 	seed, seedOK := c.battleRandSeed, c.battleRandSeedSet
@@ -449,11 +536,11 @@ func handleKillReportDF(c *Conn, args []byte) {
 		return
 	}
 
-	// 解出的目标必须在名册里，否则说明这一帧不是「我打怪」——
-	// （seed 不同步、已结算的怪、或别的用途的 0xDF）。此时不动血量最安全。
+	// 我方攻击：被打者在 args[5:9]，必须在本场名册里。
+	// 不在名册说明 seed 不同步/已结算/别的用途，不动血量最安全。
 	if !c.battleUnitInRoster(atk.Target) {
-		c.log.Printf("[#%d] 0xDF 目标 0x%08X 不在本场名册（type=0x%02X 计数=%d）：忽略",
-			c.id, atk.Target, atk.Type, atk.Tail)
+		c.log.Printf("[#%d] 0xDF 我方攻击：被打者 0x%08X 不在本场名册（攻击者 0x%08X type=0x%02X 计数=%d）：忽略",
+			c.id, atk.Target, atk.Attacker, atk.Type, atk.Tail)
 		return
 	}
 
@@ -532,20 +619,39 @@ func (c *Conn) applyBattleHit(eid uint32) (hp, maxHP int32, dead, hit bool) {
 	if !seen {
 		hp = maxHP // 首次出场视为满血
 	}
-
-	// 命中判定 + 伤害计算（文档 72 §3）。未命中直接返回，气血不变、不回任何包 ——
-	// 官服 45 次「我→敌」上报里有 17 次没有紧跟任何 S→C 0xD8，正是闪避。
-	var dmg int32
-	switch cfg.DamageModel {
-	case damageModelDiff:
-		if !battleHitRoll(cfg.PlayerHitRate) {
-			c.battleHP[eid] = hp
-			return hp, maxHP, false, false
-		}
-		dmg = battleDamageDiff(cfg.PlayerAtk, mobDefense(setup.tables, c.battleMob[eid]), cfg.DamageJitterPct)
-	default:
-		dmg = battleDamage(maxHP, cfg.EnemyHitsToKill)
+	// 已归零的怪不再触发第二次结算。
+	//
+	// 2026-12-07 21:05 六怪战实测：客户端在 0x05F675EF / 0x05F7FC8F 死后仍继续
+	// 上报 0xD8/0xDF，hp 已是 0 ⇒ 每击都返回 dead=true ⇒ settleBattleBatch(1)
+	// 从名册**头部**取下一只（takeBattleBatch 按 battleSettled 顺序，不认 eid），
+	// 结果只打死 2 只却把 6 只全结算了，实战 600→4800。
+	// 这里 dead 语义改为「这一击**导致**死亡」：尸体再挨打仍算命中（照常回 hp=0
+	// 让客户端血条不脱节），但 dead=false 不再结算。
+	if seen && hp <= 0 {
+		return 0, maxHP, false, true
 	}
+
+	// 伤害计算。2026-12-07 用户定案：**不做闪避判定，全部按命中**。
+	// 依据：私服源码 辅助.ecode「战斗打怪去血计算」(1538) 的 PVE 分支里根本没有
+	// 闪避 roll —— 人物攻击力 − 怪防 直接返回；闪避只存在于 PVP「PK扣血计算」(1830)，
+	// 用的是被PK者.闪避（心法查表 /250 × 心法级数）。既然没有可行的 PVE 闪避算法，
+	// 宁可全按命中，也不保留一个固定 62% 的假 roll。
+	// 保留 battleHitRoll 函数供以后接到别处；主链路不再调用，cfg.PlayerHitRate 不再生效。
+	// 伤害计算：2026-12-07 晚定案，实战压制模型（见 battle_formula.go 文件头）。
+	// 普攻不触发暴击（基本武功暴击判定恒不成立），攻特也不参与。
+	// 旧的 damage_model 三选一（diff / classic / divide）已废弃，配置键仅兼容保留。
+	mobID := c.battleMob[eid]
+	atkIn := privateAttackInputLocked(c, setup.tables) // c.mu 已持有，勿再加锁
+	power := privateAttackPower(atkIn)
+	mobDef := mobDefense(setup.tables, mobID)
+	mobCom := mobCombat(setup.tables, mobID)
+	// 基准尺度用 maxHP 而非剩余 hp，否则伤害会随掉血递减。
+	dmg := privateMobDamage(power, mobDef, maxHP, atkIn.Combat, mobCom)
+	c.log.Printf("[#%d] 压制打怪：怪 %d 实战=%.0f 招式=%d(type=%02X) 武功%d/%.0f级 心法%d/%.0f级 武器强度%.0f 玩家实战%.0f → 攻击 %.2f − 防 %d → 伤害 %d (剩余血 %d)",
+		c.id, mobID, mobCom, c.battleSkillNo, c.battleSkillType,
+		privateUseSkillLocked(c), atkIn.SkillLevel,
+		privateEquipSkillLocked(c, setup.tables, "心"), atkIn.HeartLevel,
+		atkIn.WeaponStr, atkIn.Combat, power, mobDef, dmg, hp)
 
 	hp -= dmg
 	if hp < 0 {
@@ -665,6 +771,8 @@ func (c *Conn) settleKills(kills int) {
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
 	}
+	// 旧档没走登录迁移就先打架时，顺手并账，避免继续写旧键。
+	mergeLegacyStudyPoints(c.evState.Attrs)
 	playerCombat := c.evState.Attrs["实战经验"]
 	c.mu.Unlock()
 
@@ -681,14 +789,17 @@ func (c *Conn) settleKills(kills int) {
 	}
 	c.moneyNow += money
 	c.evState.Attrs["实战经验"] += combat
-	c.evState.Attrs["学点"] += study
+	c.evState.Attrs[attrStudyPoints] += study
+	if c.evState.Attrs[attrStudyPoints] > studyPointsCap {
+		c.evState.Attrs[attrStudyPoints] = studyPointsCap
+	}
 	c.evState.Attrs["杀气"] += killVal
 	c.evState.Attrs["金钱"] = c.moneyNow
 	cur := map[string]int{
-		"实战经验": c.evState.Attrs["实战经验"],
-		"学点":   c.evState.Attrs["学点"],
-		"杀气":   c.evState.Attrs["杀气"],
-		"金钱":   c.moneyNow,
+		"实战经验":          c.evState.Attrs["实战经验"],
+		attrStudyPoints: c.evState.Attrs[attrStudyPoints],
+		"杀气":            c.evState.Attrs["杀气"],
+		"金钱":            c.moneyNow,
 	}
 	c.mu.Unlock()
 	c.saveAttrs(cur)
@@ -702,7 +813,7 @@ func (c *Conn) settleKills(kills int) {
 	// 此前 JingPerKill=5 是 Go 服自造规则，2026-12-04 按用户要求删除。
 	c.log.Printf("[#%d] 结算 %d 只：实战+%d 学点+%d 金钱+%d 杀气+%d（当前 实战%d 学点%d 杀气%d 金钱%d）",
 		c.id, kills, combat, study, money, killVal,
-		cur["实战经验"], cur["学点"], cur["杀气"], cur["金钱"])
+		cur["实战经验"], cur[attrStudyPoints], cur["杀气"], cur["金钱"])
 }
 
 // killReward 计算一批击杀的四项增量。

@@ -72,8 +72,7 @@ func TestSendPossessionChangeKeepsSub(t *testing.T) {
 }
 
 // 登录标记同步只对**非物品载体**的标记发 0x14 文本（如西夏武馆 50058）。
-// 50505 已改由 0x1E 物品区承载（文档72 §35），不再发 0x14——真机证明
-// 0x14 sub=08 只是提示文本，两轮补发都翻不了对话树。
+// 50505 已改由 0x1E 物品区承载（文档72 §35），不再发 0x14。
 func TestSendLoginMarksSyncsSavedMarks(t *testing.T) {
 	oldTables := setup.tables
 	setup.tables = &jydata.Tables{Marks: map[uint32]*jydata.Mark{
