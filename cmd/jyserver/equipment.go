@@ -186,12 +186,24 @@ func recomputeItemEquipStrengthLocked(c *Conn) {
 }
 
 // equipSevenAttrTable 是装备 CSV 八项人物属性里能落到玩家七维的七项。
-// 「流血」没有 0x1E 槽位也没有公式消费，先不接进玩家属性，只保留在 Equipment 里。
+//
+// 「流血」列 2026-12-08 定案：**负值按客户端显示为臂力减益**。
+// 用户截图「强效护手 22006」客户端显示「臂力 -4」，而 CSV 里是臂力=0、流血=-4；
+// 用户确认以客户端为准。全表流血<0 只有 4 件且全是护手、臂力列都为 0
+// （22006 -4 / 22005 -4 / 22008 -1 / 22004 -5），流血>0 的 682 件是武器攻击特效，
+// 负数场景完全隔离，所以只把负值并入臂力，正值原样留在 Equipment 不碰。
 var equipSevenAttrTable = []struct {
 	name string
 	get  func(*jydata.Equipment) int32
 }{
-	{"臂力", func(e *jydata.Equipment) int32 { return e.Strength }},
+	// 臂力 = 臂力列 + min(流血列, 0)：流血负值是客户端显示成臂力的减益。
+	{"臂力", func(e *jydata.Equipment) int32 {
+		bleed := e.Bleed
+		if bleed > 0 {
+			bleed = 0
+		}
+		return e.Strength + bleed
+	}},
 	{"胆识", func(e *jydata.Equipment) int32 { return e.Courage }},
 	{"悟性", func(e *jydata.Equipment) int32 { return e.Comprehension }},
 	{"富源", func(e *jydata.Equipment) int32 { return e.Fortune }},
@@ -239,6 +251,10 @@ func itemEquipSevenAttrChanges(c *Conn, itemID uint32, sign int) map[string]int 
 // 武器/防具强度读汇总键；神上限按官服「每点悟性 +8 神」的边际，
 // 用存档基线神上限 + 当前装备悟性增量×8 推出 —— 本地存档是固定上限模型，
 // 不去改账本，只在下发的帧里反映装备带来的变化。
+//
+// 基线必须从 vit.shen_max 取：2026-12-08 实测账号 112233 的 Attrs 里
+// 压根没有「神上限」这个键（精气神单独存 vit.* 域），旧代码读成 0 后
+// 出现「脱装备神上限=8 / 穿减益装备跳回 308」的乱跳。
 func equipAttrSnapshotLocked(c *Conn) equipAttrSnapshot {
 	wisdom := c.evState.Attrs["悟性"]
 	// 当前装备贡献的悟性增量 = 已穿装备悟性列之和
@@ -252,11 +268,12 @@ func equipAttrSnapshotLocked(c *Conn) equipAttrSnapshot {
 			equipWisdom += int(eq.Comprehension)
 		}
 	}
-	shenMax := c.evState.Attrs["神上限"] + equipWisdom*8
-	if shenMax <= 0 {
-		shenMax = 308 // 新号可能没有神上限键，用存档基线
+	shenMax := c.vitalsLocked().ShenMax + equipWisdom*8
+	if shenMax < 0 {
+		shenMax = 0
 	}
 	return equipAttrSnapshot{
+		Strength:     c.evState.Attrs["臂力"],
 		Courage:      c.evState.Attrs["胆识"],
 		Wisdom:       wisdom,
 		ShenMax:      shenMax,
@@ -384,22 +401,19 @@ func handleUnequipItem16(c *Conn, args []byte) {
 
 	c.mu.Lock()
 	account := c.account
-	candidates := []byte{}
-	if validItemEquipSlot(args[0]) {
-		candidates = append(candidates, args[0])
-	}
-	if len(args) >= 2 && validItemEquipSlot(args[1]) {
-		candidates = append(candidates, args[1])
-	}
+	// 真帧固定 `<01><pos>`（2026-12-07 16:28 实测），首字节 01 是协议前缀、
+	// **不是头盔槽**。旧实现把两个字节都当候选槽，再挑「当前已穿」的那个，
+	// 2026-12-08 实测翻车：客户端发 `01 07` 想脱护腕，当时头盔也穿着东西，
+	// 结果优先命中头盔槽，把头盔脱了、护腕还穿着。
+	//
+	// 新规则：2 字节帧只认 args[1]；单字节帧才是 `<pos>`（老兼容）。
 	pos := byte(0)
-	for _, cand := range candidates {
-		if equippedItemIDLocked(c, cand) != 0 {
-			pos = cand
-			break
+	if len(args) >= 2 {
+		if validItemEquipSlot(args[1]) {
+			pos = args[1]
 		}
-	}
-	if pos == 0 && len(candidates) > 0 {
-		pos = candidates[0]
+	} else if validItemEquipSlot(args[0]) {
+		pos = args[0]
 	}
 	itemID := equippedItemIDLocked(c, pos)
 	c.mu.Unlock()

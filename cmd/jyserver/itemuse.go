@@ -74,9 +74,43 @@ var blessedGearIDs = []uint32{
 	27169, // 神佑袍   防90
 }
 
+// giftBoxContents 是硬编码兜底表，只在 宝盒内容.csv 未加载时用（测试/老部署）。
+// 正常运行时内容全部来自 setup.tables.GiftBoxes —— 加新宝盒只改 CSV，不改代码。
 var giftBoxContents = map[int][]uint32{
 	giftBoxHeirloom: heirloomGearIDs,
 	giftBoxBlessed:  blessedGearIDs,
+}
+
+// giftBoxItemsOf 取宝盒的固定内容列表。
+// 表里有就用表（顺序 = CSV 行序），没加载才回退硬编码；两者都没有返回 nil。
+func giftBoxItemsOf(boxID int) []jydata.GiftBoxItem {
+	if setup.tables != nil {
+		if items, ok := setup.tables.GiftBoxes[uint32(boxID)]; ok && len(items) > 0 {
+			return items
+		}
+	}
+	if ids, ok := giftBoxContents[boxID]; ok {
+		out := make([]jydata.GiftBoxItem, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, jydata.GiftBoxItem{ItemID: id, Count: 1})
+		}
+		return out
+	}
+	return nil
+}
+
+// isGiftBoxID 判断一个物品 ID 是不是已配置的宝盒。
+func isGiftBoxID(id int) bool {
+	if id <= 0 {
+		return false
+	}
+	if setup.tables != nil {
+		if items := setup.tables.GiftBoxes[uint32(id)]; len(items) > 0 {
+			return true
+		}
+	}
+	_, ok := giftBoxContents[id]
+	return ok
 }
 
 // findGiftBoxID 在 0x0B 载荷里找礼盒物品 ID。
@@ -84,17 +118,13 @@ var giftBoxContents = map[int][]uint32{
 func findGiftBoxID(args []byte) int {
 	for _, off := range []int{0, 1, 2, 3} {
 		if off+4 <= len(args) {
-			if id := int(binary.LittleEndian.Uint32(args[off:])); id > 0 {
-				if _, ok := giftBoxContents[id]; ok {
-					return id
-				}
+			if id := int(binary.LittleEndian.Uint32(args[off:])); isGiftBoxID(id) {
+				return id
 			}
 		}
 		if off+2 <= len(args) {
-			if id := int(binary.LittleEndian.Uint16(args[off:])); id > 0 {
-				if _, ok := giftBoxContents[id]; ok {
-					return id
-				}
+			if id := int(binary.LittleEndian.Uint16(args[off:])); isGiftBoxID(id) {
+				return id
 			}
 		}
 	}
@@ -128,15 +158,24 @@ func handleGiftBoxUse(c *Conn, args []byte, boxID int) {
 		}
 	}
 
-	items := giftBoxContents[boxID]
-	for _, itemID := range items {
-		if err := c.sendItemIn(uint16(itemID), giftItemDurability(itemID), 1, 1); err != nil {
-			c.log.Errorf("[#%d] 礼盒 %d 下发物品 %d 失败: %v", c.id, boxID, itemID, err)
-			return
+	items := giftBoxItemsOf(boxID)
+	if len(items) == 0 {
+		c.log.Errorf("[#%d] 礼盒 %d 没有配置内容（宝盒内容.csv 缺失或 boxID 未登记）", c.id, boxID)
+		return
+	}
+	total := 0
+	for _, item := range items {
+		dura := giftItemDurability(item.ItemID)
+		for i := 0; i < item.Count; i++ {
+			if err := c.sendItemIn(uint16(item.ItemID), dura, 1, 1); err != nil {
+				c.log.Errorf("[#%d] 礼盒 %d 下发物品 %d 失败: %v", c.id, boxID, item.ItemID, err)
+				return
+			}
+			total++
 		}
 	}
-	c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。", len(items)))
-	c.log.Infof("[#%d] 使用礼盒 %d：下发 %d 件物品", c.id, boxID, len(items))
+	c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。", total))
+	c.log.Infof("[#%d] 使用礼盒 %d：下发 %d 件物品（%d 种）", c.id, boxID, total, len(items))
 }
 
 // findMedicine 在请求载荷里找出一个药品。

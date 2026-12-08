@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"jyserver/internal/jydata"
+	"jyserver/internal/jyevents"
 )
 
 // writeTestCSV 在临时目录写一张表，返回完整路径。
@@ -202,5 +203,63 @@ func TestBOMHeaderAndWildcardMap(t *testing.T) {
 	s := tbl.Spawns[0]
 	if s.Map != 0 || s.Point != -1 || s.MobID != 40011 || s.CountMin != 2 {
 		t.Fatalf("刷怪条目解析错：%v", s)
+	}
+}
+
+// TestGiftBoxTableMatchesLegacyLists 回归：宝盒内容.csv 必须与原来的硬编码清单
+// 逐字节一致（顺序也算）—— 2026-12-08 配置化改造不能改变任何既有礼盒行为。
+func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {
+	tables, err := loadTables("data")
+	if err != nil {
+		t.Fatalf("加载数据表失败: %v", err)
+	}
+	cases := []struct {
+		boxID int
+		want  []uint32
+	}{
+		{giftBoxHeirloom, heirloomGearIDs},
+		{giftBoxBlessed, blessedGearIDs},
+	}
+	for _, tc := range cases {
+		got := tables.GiftBoxes[uint32(tc.boxID)]
+		if len(got) != len(tc.want) {
+			t.Fatalf("礼盒 %d 条数 = %d，期望 %d", tc.boxID, len(got), len(tc.want))
+		}
+		for i, item := range got {
+			if item.ItemID != tc.want[i] || item.Count != 1 {
+				t.Errorf("礼盒 %d 第 %d 项 = {%d,%d}，期望 {%d,1}",
+					tc.boxID, i+1, item.ItemID, item.Count, tc.want[i])
+			}
+		}
+	}
+	// 表里不能意外多出别的 boxID（防止手滑把备注行当数据）
+	if len(tables.GiftBoxes) != 2 {
+		t.Errorf("宝盒种类 = %d，期望 2", len(tables.GiftBoxes))
+	}
+}
+
+// TestGiftBoxTableSupportsCount 回归：count 列 >1 时按件展开下发。
+func TestGiftBoxTableSupportsCount(t *testing.T) {
+	oldTables := setup.tables
+	defer func() { setup.tables = oldTables }()
+	setup.tables = jydata.NewTables()
+	setup.tables.GiftBoxes[99999] = []jydata.GiftBoxItem{
+		{ItemID: 11047, Count: 2},
+		{ItemID: 27058, Count: 1},
+	}
+	setup.tables.Equipment[11047] = &jydata.Equipment{ItemID: 11047, Durability: 20}
+	setup.tables.Equipment[27058] = &jydata.Equipment{ItemID: 27058, Durability: 200}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	handleGiftBoxUse(c, []byte{0x2F, 0x86, 0x01, 0x00, 0xC8, 0x01}, 99999)
+
+	frames := framesByCmd(sock, cmdItemIn77)
+	if len(frames) != 3 {
+		t.Fatalf("count=2+1 应下发 3 个 0x77，得到 %d", len(frames))
+	}
+	if c.evState.Items[11047] != 2 {
+		t.Errorf("物品 11047 账本 = %d，期望 2", c.evState.Items[11047])
 	}
 }

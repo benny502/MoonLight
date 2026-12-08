@@ -1152,6 +1152,11 @@ func handleClientInit(c *Conn, args []byte) {
 	// 物品装备 8 槽：真服在 0x1E 里带，Go 服模板无可靠槽位，用 0x17 逐槽补发。
 	c.sendItemEquipOnLogin()
 
+	// 背包物品：0x1E 物品区只写标记，普通物品不写（sendCharData 里没有）。
+	// 所以存档里的物品不主动 0x77 补发，客户端背包就是空的 —— 2026-12-08 实测
+	// 账号 112233 存档 19 件、重登后一件都看不到。逐件补发，stateDelta=0 不再入账。
+	c.sendBackpackOnLogin()
+
 	// 标记：50505 已由登录 0x1E 物品区承载（sendCharData 内 patchCharDataMarks），
 	// 官服 18:10 重登真帧只有那一次 0x1E，没有额外补发。
 	// 其余标记走 0x14 sub=08「得到標記﹕<名>」补发一次——Go 服自定义行为：

@@ -708,6 +708,12 @@ func main() {
 		c["标记"], c["商城"], c["答题"], c["兑换"], c["防挂验证"])
 	log.Infof("              刷怪表 %d 行（本服自建分布，[battle] spawn_table=%v）",
 		c["刷怪表"], cfg.SpawnTableOn)
+	giftEntries := 0
+	for _, items := range setup.tables.GiftBoxes {
+		giftEntries += len(items)
+	}
+	log.Infof("              宝盒内容 %d 种 / %d 件（本服自建，固定内容；随机类另行适配）",
+		c["宝盒内容"], giftEntries)
 	log.Infof("              升级阈值实测表 %d 点（[learn] need_table=%v；未命中回落 (级+1)³×系数×%d%%，文档 66）",
 		needRowCount(), cfg.NeedTableOn, cfg.LearnNeedPct)
 	log.Infof("              权威图 [%s]：怪由刷怪表决定；其余图按客户端 0xDA 场景怪（prefer_scene_eids=%v）",

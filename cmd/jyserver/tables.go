@@ -39,7 +39,8 @@ const (
 	quizCSVName      = "答题.csv"
 	exchangeCSVName  = "兑换.csv"
 	anticheatCSVName = "防挂验证.csv"
-	spawnCSVName     = "刷怪表.csv" // 本服自建（原版无表可抄，见逆向分析 62）
+	spawnCSVName     = "刷怪表.csv"  // 本服自建（原版无表可抄，见逆向分析 62）
+	giftBoxCSVName   = "宝盒内容.csv" // 本服自建：固定内容宝盒，替代私服 89 个 itemID 硬编码分支
 )
 
 func readRows(path string) ([][]string, error) {
@@ -435,6 +436,38 @@ func loadMall(t *jydata.Tables, path string) error {
 	return tab.finish(n)
 }
 
+// loadGiftBoxes 加载固定内容宝盒表。
+//
+// 列：boxID / itemID / count / 备注（备注只给人看，不解析）。
+// 同一 boxID 的多行按文件顺序 append —— 下发顺序就是行顺序，
+// 这样「先武器后防具」的既有帧序能原样保留（用户实测过顺序）。
+// count 允许 >1（逐件发 0x77），缺省或 0 按 1 处理。
+func loadGiftBoxes(t *jydata.Tables, path string) error {
+	tab, err := openTable(path)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for i := 1; i < len(tab.rows); i++ {
+		r := tab.row(i)
+		if isHeader(r.data) || len(r.data) < 2 {
+			continue
+		}
+		boxID := r.u32("boxID")
+		itemID := r.u32("itemID")
+		if boxID == 0 || itemID == 0 {
+			continue
+		}
+		count := 1
+		if c := r.u32("count"); c > 0 && c < 255 {
+			count = int(c)
+		}
+		t.GiftBoxes[boxID] = append(t.GiftBoxes[boxID], jydata.GiftBoxItem{ItemID: itemID, Count: count})
+		n++
+	}
+	return tab.finish(n)
+}
+
 func loadQuizzes(t *jydata.Tables, path string) error {
 	tab, err := openTable(path)
 	if err != nil {
@@ -617,6 +650,7 @@ func loadTables(dir string) (*jydata.Tables, error) {
 		{exchangeCSVName, loadExchanges},
 		{anticheatCSVName, loadAntiCheats},
 		{spawnCSVName, loadSpawns},
+		{giftBoxCSVName, loadGiftBoxes},
 	}
 	for _, j := range jobs {
 		p := filepath.Join(dir, j.name)

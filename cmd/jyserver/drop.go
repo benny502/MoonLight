@@ -21,6 +21,7 @@ package main
 
 import (
 	"math/rand"
+	"sort"
 
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
@@ -213,6 +214,73 @@ func (c *Conn) sendItemIn(itemID uint16, durability, count byte, stateDelta int)
 	c.mu.Unlock()
 	c.saveItem(key, val)
 	return nil
+}
+
+// sendBackpackOnLogin 把存档里的背包物品用 0x77 逐件补发回客户端。
+//
+// 为什么必须有这一步（2026-12-08 实测缺口）：客户端背包 = 0x1E 物品区 + 历次 0x77 累积，
+// 而 sendCharData 的 0x1E 物品区只写标记（patchCharDataMarks），普通物品从不写。
+// 于是服务端账本里有的东西（宝盒发的、GM 改档塞的、以后新增的入包路径），
+// 只要没在当前会话走过 0x77，重登后客户端一律看不到 —— 账号 112233 存档 19 件，
+// 日志「载入 SQLite 存档：物品 19」，但背包是空的。
+//
+// 用 stateDelta=0：这些物品本来就在账本里，补发只是重放入包帧，绝不能再加一遍。
+// 耐久取装备表/药品表（与 giftItemDurability 同源），表里没有就退回 1。
+// 数量按账本逐件发（count=1），跟礼盒、地面拾取的已验证帧序一致。
+func (c *Conn) sendBackpackOnLogin() {
+	if c.evState == nil {
+		return
+	}
+
+	type itemStack struct {
+		id    uint32
+		count int
+	}
+	c.mu.Lock()
+	stacks := make([]itemStack, 0, len(c.evState.Items))
+	for id, n := range c.evState.Items {
+		if n <= 0 || id <= 0 || id > 0xFFFF {
+			continue
+		}
+		stacks = append(stacks, itemStack{uint32(id), n})
+	}
+	c.mu.Unlock()
+	sort.Slice(stacks, func(i, j int) bool { return stacks[i].id < stacks[j].id })
+
+	sent := 0
+	for _, stack := range stacks {
+		dur := loginItemDurability(stack.id)
+		for i := 0; i < stack.count; i++ {
+			if err := c.sendItemIn(uint16(stack.id), dur, 1, 0); err != nil {
+				c.log.Errorf("[#%d] 登录补发背包物品 %d 失败: %v", c.id, stack.id, err)
+				return
+			}
+			sent++
+		}
+	}
+	if sent > 0 {
+		c.log.Infof("[#%d] 登录补发背包：%d 件（%d 种），客户端据此重建背包", c.id, sent, len(stacks))
+	}
+}
+
+// loginItemDurability 取登录补发 0x77 用的耐久字节。
+// 装备表优先、药品表兜底，与 giftItemDurability 同源；超过一个字节钳到 255。
+func loginItemDurability(itemID uint32) byte {
+	if setup.tables != nil {
+		if eq := setup.tables.Equipment[itemID]; eq != nil && eq.Durability > 0 {
+			if eq.Durability > 255 {
+				return 255
+			}
+			return byte(eq.Durability)
+		}
+		if med := setup.tables.Medicine[itemID]; med != nil && med.Durability > 0 {
+			if med.Durability > 255 {
+				return 255
+			}
+			return byte(med.Durability)
+		}
+	}
+	return 1
 }
 
 // buildDropGone 构造 6 字节地面消失包：<jyid:u32><x><y>。

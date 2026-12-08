@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"testing"
+
+	"jyserver/internal/jydata"
 )
 
 // TestBuildDropShow 对齐羊毛落地帧 `17 1a 18 ad`（x=23, y=26, item=44312）。
@@ -112,4 +114,57 @@ func TestDropRoll(t *testing.T) {
 		}
 	}
 	_ = dropRoll(30) // 随机档只验证不 panic
+}
+
+// TestSendBackpackOnLogin 回归：存档里的背包物品必须在登录时用 0x77 补发，
+// 否则客户端背包是空的（0x1E 物品区只写标记，不写普通物品）。
+// 2026-12-08 账号 112233 存档 19 件、重登后一件都看不到的缺口。
+func TestSendBackpackOnLogin(t *testing.T) {
+	c, sock, done := withItemEquipConn(t)
+	defer done()
+
+	c.evState.Items = map[int]int{} // 清掉 withItemEquipConn 预置的传家宝
+	setup.tables.Equipment[25092] = &jydata.Equipment{ItemID: 25092, Name: "大锅盖", Durability: 200}
+	c.evState.Items[25092] = 1
+	c.evState.Items[11199] = 2 // 砍柴刀，装备表没定义，耐久退回 1
+
+	before := map[int]int{}
+	for id, n := range c.evState.Items {
+		before[id] = n
+	}
+
+	c.sendBackpackOnLogin()
+
+	frames := framesByCmd(sock, cmdItemIn77)
+	if len(frames) != 3 {
+		t.Fatalf("补发 0x77 帧数 = %d，期望 1+2=3", len(frames))
+	}
+	// 按 id 排序：11199 两件、25092 一件
+	want11199 := []byte{0xBF, 0x2B, 0x00, 0x00, 0x01, 0x01} // 11199=0x2BBF 耐久退回1
+	want25092 := []byte{0x04, 0x62, 0x00, 0x00, 0xC8, 0x01} // 25092=0x6204 耐久200
+	for i := 0; i < 2; i++ {
+		if string(frames[i]) != string(want11199) {
+			t.Fatalf("第%d件砍柴刀帧不符：want % X got % X", i+1, want11199, frames[i])
+		}
+	}
+	if string(frames[2]) != string(want25092) {
+		t.Fatalf("大锅盖帧不符：want % X got % X", want25092, frames[2])
+	}
+	// stateDelta=0：账本不能被补发再入一遍
+	for id, n := range before {
+		if c.evState.Items[id] != n {
+			t.Errorf("补发改动了账本：物品 %d %d→%d", id, n, c.evState.Items[id])
+		}
+	}
+}
+
+// TestSendBackpackOnLoginEmpty 回归：空背包不发任何帧。
+func TestSendBackpackOnLoginEmpty(t *testing.T) {
+	c, sock, done := withItemEquipConn(t)
+	defer done()
+	c.evState.Items = map[int]int{}
+	c.sendBackpackOnLogin()
+	if frames := framesByCmd(sock, cmdItemIn77); len(frames) != 0 {
+		t.Fatalf("空背包却发了 %d 帧 0x77", len(frames))
+	}
 }

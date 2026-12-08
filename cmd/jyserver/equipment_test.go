@@ -152,7 +152,8 @@ func TestEquipAttrRefresh7B(t *testing.T) {
 	c.evState.Attrs["胆识"] = 24
 	c.evState.Attrs["悟性"] = 27
 	c.evState.Attrs["根骨"] = 20
-	c.evState.Attrs["神上限"] = 367
+	// 神上限基线在 vit.shen_max 域，官服抓包真值 367（悟性27）；不是 Attrs["神上限"]。
+	c.storeVitalsLocked(vitals{ShenMax: 367})
 
 	handleEquipItem15(c, blessedBlade)
 
@@ -167,6 +168,7 @@ func TestEquipAttrRefresh7B(t *testing.T) {
 		AttrEntry{ID: AttrIDWeaponPow, Value: 110},
 		AttrEntry{ID: AttrIDArmorPow, Value: 0},
 		AttrEntry{ID: AttrIDConstitution, Value: 20},
+		AttrEntry{ID: AttrIDStrength, Value: 0}, // 推断项，本测试未设臂力
 	)
 	if string(frames[0]) != string(wantOn) {
 		t.Fatalf("穿神佑刀 0x7B 不符：want % X got % X", wantOn, frames[0])
@@ -202,6 +204,7 @@ func TestEquipAttrRefresh7B(t *testing.T) {
 		AttrEntry{ID: AttrIDWeaponPow, Value: 0},
 		AttrEntry{ID: AttrIDArmorPow, Value: 0},
 		AttrEntry{ID: AttrIDConstitution, Value: 20},
+		AttrEntry{ID: AttrIDStrength, Value: 0}, // 推断项，本测试未设臂力
 	)
 	if string(frames[1]) != string(wantOff) {
 		t.Fatalf("脱神佑刀 0x7B 不符：want % X got % X", wantOff, frames[1])
@@ -343,5 +346,187 @@ func TestCharDataMarksThenEquip(t *testing.T) {
 	}
 	if got := out[start+5*charItemEquipSlotStep : start+6*charItemEquipSlotStep]; string(got) != string([]byte{0x27, 0x2B, 0x00, 0x00, 0x14}) {
 		t.Fatalf("武器槽 = % X，期望 27 2B 00 00 14", got)
+	}
+}
+
+// TestUnequip16UsesSecondByteAsSlot 回归：真帧 `<01><pos>` 的前导 01 是协议前缀，
+// 不是头盔槽。2026-12-08 实测翻车：客户端发 `01 07` 想脱护腕，头盔也穿着东西，
+// 旧实现把 01 当候选槽并优先命中，结果脱了头盔、护腕还在。
+func TestUnequip16UsesSecondByteAsSlot(t *testing.T) {
+	c, _, done := withItemEquipConn(t)
+	defer done()
+
+	// 头盔和护腕都穿上，再只脱护腕（pos=07）
+	setup.tables.Equipment[25092] = &jydata.Equipment{ItemID: 25092, Name: "大锅盖", Defense: 50}
+	setup.tables.Equipment[22006] = &jydata.Equipment{ItemID: 22006, Name: "强效护手", Defense: 55}
+	c.evState.Items[25092] = 1
+	c.evState.Items[22006] = 1
+	handleEquipItem15(c, []byte{0x01, 0x01, 0x04, 0x62, 0x00, 0x00, 0xC8}) // 头盔 25092
+	handleEquipItem15(c, []byte{0x01, 0x07, 0xF6, 0x55, 0x00, 0x00, 0x64}) // 护腕 22006
+
+	handleUnequipItem16(c, []byte{0x01, 0x07}) // 客户端要脱护腕
+
+	if got := c.evState.Attrs[itemEquipAttrKey(0x07)]; got != 0 {
+		t.Errorf("护腕槽未清空：%d（期望 0）", got)
+	}
+	if got := c.evState.Attrs[itemEquipAttrKey(0x01)]; got != 25092 {
+		t.Errorf("头盔被误脱：%d（期望仍是 25092）", got)
+	}
+}
+
+// TestEquipAttrRefreshShenMaxFromVitals 回归：神上限基线必须读 vit.shen_max，
+// 不是 Attrs["神上限"]（后者不存在）。2026-12-08 实测旧代码出现
+// 「脱装备神上限=8 / 穿减益装备跳回 308」的乱跳。
+func TestEquipAttrRefreshShenMaxFromVitals(t *testing.T) {
+	c, sock, done := withItemEquipConn(t)
+	defer done()
+
+	setup.tables.Equipment[25092] = &jydata.Equipment{
+		ItemID: 25092, Name: "大锅盖", Defense: 50, Comprehension: -24,
+	}
+	c.evState.Items[25092] = 1
+	c.evState.Attrs["悟性"] = 31
+	c.storeVitalsLocked(vitals{ShenMax: 308}) // 存档基线
+
+	handleEquipItem15(c, []byte{0x01, 0x01, 0x04, 0x62, 0x00, 0x00, 0xC8})
+
+	frames := framesByCmd(sock, cmdAttr7B)
+	if len(frames) != 1 {
+		t.Fatalf("0x7B 帧数 = %d，期望 1", len(frames))
+	}
+	// 悟性 31-24=7，神上限 308 + (-24)*8 = 116（不是 0+(-24)*8<0→308）
+	got := map[byte]int64{}
+	for off := 0; off+6 <= len(frames[0]); off += 6 {
+		got[frames[0][off]] = int64(binary.LittleEndian.Uint32(frames[0][off+2 : off+6]))
+	}
+	if got[AttrIDWisdom] != 7 {
+		t.Errorf("悟性 = %d，期望 7", got[AttrIDWisdom])
+	}
+	if got[AttrIDShenMax] != 116 {
+		t.Errorf("神上限 = %d，期望 308-24*8=116", got[AttrIDShenMax])
+	}
+}
+
+// TestEquipAttrRefreshStrength 回归：装备的臂力增减必须进刷新帧最后一条（0x1E 推断项）。
+// 真表「破龙帽 25025」臂力 -5：25 → 20，脱下还原 25。
+func TestEquipAttrRefreshStrength(t *testing.T) {
+	c, sock, done := withItemEquipConn(t)
+	defer done()
+
+	setup.tables.Equipment[25025] = &jydata.Equipment{
+		ItemID: 25025, Name: "破龙帽", Defense: 5, Strength: -5,
+	}
+	c.evState.Items[25025] = 1
+	c.evState.Attrs["臂力"] = 25
+
+	handleEquipItem15(c, []byte{0x01, 0x01, 0xC1, 0x61, 0x00, 0x00, 0x02}) // 25025=0x61C1 耐久2
+	if got := c.evState.Attrs["臂力"]; got != 20 {
+		t.Fatalf("穿破龙帽后臂力 = %d，期望 25-5=20", got)
+	}
+	frames := framesByCmd(sock, cmdAttr7B)
+	if len(frames) != 1 {
+		t.Fatalf("0x7B 帧数 = %d，期望 1", len(frames))
+	}
+	// 最后一条 6 字节就是臂力
+	tail := frames[0][len(frames[0])-6:]
+	want := []byte{AttrIDStrength, attrFlagSet, 20, 0, 0, 0}
+	if string(tail) != string(want) {
+		t.Fatalf("臂力刷新条目不符：want % X got % X（整帧 % X）", want, tail, frames[0])
+	}
+
+	handleUnequipItem16(c, []byte{0x01, 0x01})
+	if got := c.evState.Attrs["臂力"]; got != 25 {
+		t.Fatalf("脱破龙帽后臂力 = %d，期望还原 25", got)
+	}
+	frames = framesByCmd(sock, cmdAttr7B)
+	if len(frames) != 2 {
+		t.Fatalf("脱装备后 0x7B 帧数 = %d，期望 2", len(frames))
+	}
+	tail = frames[1][len(frames[1])-6:]
+	want = []byte{AttrIDStrength, attrFlagSet, 25, 0, 0, 0}
+	if string(tail) != string(want) {
+		t.Fatalf("脱下后臂力条目不符：want % X got % X", want, tail)
+	}
+}
+
+// TestEquipBleedDebuffMapsToStrength 回归：客户端把「流血<0」显示为臂力减益
+// （用户截图强效护手 22006 显示臂力 -4，CSV 是臂力=0/流血=-4）。
+// 全表流血<0 只有 4 件护手、臂力列都为 0；流血>0 的 682 件是武器特效不能碰。
+func TestEquipBleedDebuffMapsToStrength(t *testing.T) {
+	c, _, done := withItemEquipConn(t)
+	defer done()
+
+	// 强效护手 22006：流血 -4、臂力 0 → 客户端应显示臂力 -4
+	setup.tables.Equipment[22006] = &jydata.Equipment{
+		ItemID: 22006, Name: "强效护手", Defense: 55, Strength: 0, Bleed: -4,
+	}
+	c.evState.Items[22006] = 1
+	c.evState.Attrs["臂力"] = 25
+
+	handleEquipItem15(c, []byte{0x01, 0x07, 0xF6, 0x55, 0x00, 0x00, 0x64}) // 22006=0x55F6
+	if got := c.evState.Attrs["臂力"]; got != 21 {
+		t.Errorf("穿强效护手后臂力 = %d，期望 25-4=21（流血负值并入）", got)
+	}
+	handleUnequipItem16(c, []byte{0x01, 0x07})
+	if got := c.evState.Attrs["臂力"]; got != 25 {
+		t.Errorf("脱强效护手后臂力 = %d，期望还原 25", got)
+	}
+
+	// 血刀 11023：流血 +9 是攻击特效，不能并进臂力
+	setup.tables.Equipment[11023] = &jydata.Equipment{
+		ItemID: 11023, Name: "血刀", Attack: 100, Strength: 0, Bleed: 9,
+	}
+	c.evState.Items[11023] = 1
+	handleEquipItem15(c, []byte{0x01, 0x06, 0xCF, 0x2B, 0x00, 0x00, 0x64}) // 11023=0x2BCF
+	if got := c.evState.Attrs["臂力"]; got != 25 {
+		t.Errorf("流血正值不该改臂力：得到 %d，期望 25", got)
+	}
+}
+
+// TestEquipAttrRefreshClampsNegativeAttr 回归：多件减悟性装备把悟性打到负数时，
+// 0x7B 必须下发 0（面板 u8/u32 无符号），不能发 u32 补码让客户端溢出。
+// 同时账本保留真值 —— 脱装备要能还原，穿时夹断账本会永久丢资质。
+// 2026-12-08 实测：悟性 -15 发出 `20 01 F1 FF FF FF`，面板溢出。
+func TestEquipAttrRefreshClampsNegativeAttr(t *testing.T) {
+	c, sock, done := withItemEquipConn(t)
+	defer done()
+
+	// 大锅盖 25092 悟性 -24 已穿（账本已含这 -24）；再穿砍柴刀 -2 → 账本 -19-2 = -21
+	c.evState.Items[11199] = 1
+	c.evState.Attrs["悟性"] = 5 - 24                  // 初始5，穿大锅盖后账本 -19
+	c.evState.Attrs[itemEquipAttrKey(0x01)] = 25092 // 模拟已穿大锅盖
+	setup.tables.Equipment[25092] = &jydata.Equipment{ItemID: 25092, Name: "大锅盖", Comprehension: -24}
+	setup.tables.Equipment[11199] = &jydata.Equipment{ItemID: 11199, Name: "砍柴刀", Comprehension: -2}
+
+	handleEquipItem15(c, []byte{0x01, 0x06, 0xBF, 0x2B, 0x00, 0x00, 0xC8}) // 11199=0x2BBF
+
+	// 账本保留真值 -21，不能夹断
+	if got := c.evState.Attrs["悟性"]; got != -21 {
+		t.Fatalf("账本悟性 = %d，期望保留真值 5-24-2=-21", got)
+	}
+	frames := framesByCmd(sock, cmdAttr7B)
+	if len(frames) != 1 {
+		t.Fatalf("0x7B 帧数 = %d，期望 1", len(frames))
+	}
+	got := map[byte]int64{}
+	for off := 0; off+6 <= len(frames[0]); off += 6 {
+		got[frames[0][off]] = int64(binary.LittleEndian.Uint32(frames[0][off+2 : off+6]))
+	}
+	if got[AttrIDWisdom] != 0 {
+		t.Errorf("面板悟性下发 = %d，期望夹到 0（不能发 u32 补码）", got[AttrIDWisdom])
+	}
+	// 神上限 = vit.shen_max(308) + 装备悟性和(-26)*8 = 100，正数原样下发
+	if got[AttrIDShenMax] != 100 {
+		t.Errorf("神上限下发 = %d，期望 308-26*8=100", got[AttrIDShenMax])
+	}
+
+	// 脱掉砍柴刀 → 悟性 -19；再脱大锅盖 → 回到 5（证明账本真值没丢）
+	handleUnequipItem16(c, []byte{0x01, 0x06})
+	if got := c.evState.Attrs["悟性"]; got != -19 {
+		t.Errorf("脱砍柴刀后悟性 = %d，期望 -19", got)
+	}
+	handleUnequipItem16(c, []byte{0x01, 0x01})
+	if got := c.evState.Attrs["悟性"]; got != 5 {
+		t.Errorf("脱大锅盖后悟性 = %d，期望还原初始 5（账本真值被夹断会丢）", got)
 	}
 }

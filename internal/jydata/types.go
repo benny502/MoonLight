@@ -186,6 +186,18 @@ type Tables struct {
 	Exchanges  map[uint32]*Exchange
 	AntiCheats map[uint32]*AntiCheat
 	Spawns     []*SpawnEntry // 刷怪表：顺序扫描，条数很小
+
+	// 宝盒内容：本服自建表，boxID → 固定内容列表（顺序即下发顺序）。
+	// 私服用 89 个 itemID 硬编码分支，这里把「100% 固定物品」那一类提出来配置化；
+	// 随机/几率类以后单独适配，不塞进这张表。
+	GiftBoxes map[uint32][]GiftBoxItem
+}
+
+// GiftBoxItem 是宝盒里的一件固定物品。
+// Count 是数量，实际下发仍逐件发 0x77（与礼盒、地面拾取的已验证帧序一致）。
+type GiftBoxItem struct {
+	ItemID uint32
+	Count  int
 }
 
 // NewTables 建空索引。
@@ -201,6 +213,7 @@ func NewTables() *Tables {
 		Quizzes:    map[uint32]*Quiz{},
 		Exchanges:  map[uint32]*Exchange{},
 		AntiCheats: map[uint32]*AntiCheat{},
+		GiftBoxes:  map[uint32][]GiftBoxItem{},
 	}
 }
 
@@ -221,6 +234,7 @@ func (t *Tables) Counts() map[string]int {
 		"兑换":    len(t.Exchanges),
 		"防挂验证":  len(t.AntiCheats),
 		"刷怪表":   len(t.Spawns),
+		"宝盒内容":  len(t.GiftBoxes),
 	}
 }
 

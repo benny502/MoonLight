@@ -214,6 +214,13 @@ const (
 	AttrIDWeaponPow    byte = 0x2F // 武器强度
 	AttrIDArmorPow     byte = 0x30 // 防具强度
 	AttrIDConstitution byte = 0x24 // 根骨
+
+	// 臂力 0x1E —— 2026-12-08 客户端实测确证。
+	// 先由「七维 attrID = 0x1D + 序号」的规律推出（胆识第2=0x1F、悟性第3=0x20、
+	// 根骨第7=0x24 三个抓包确证点全中），再由用户穿破龙帽 25025（臂力-5）
+	// 实测面板 25→20 验证通过，且没有覆盖任何已知字段（0x1E 不在文档53 的 14 项内）。
+	AttrIDStrength byte = 0x1E
+
 	// 神上限 0x19 复用 vitals.go 的 AttrIDShenMax（值相同，别重复定义）。
 )
 
@@ -244,8 +251,9 @@ var attrIDByName = map[string]byte{
 	"内力": AttrIDNei,
 }
 
-// equipAttrSnapshot 是穿/脱装备后官服下发的六项面板值。
+// equipAttrSnapshot 是穿/脱装备后官服下发的面板值。
 type equipAttrSnapshot struct {
+	Strength     int // 臂力（推断 attrID，见 AttrIDStrength 注释）
 	Courage      int // 胆识
 	Wisdom       int // 悟性（含装备增减）
 	ShenMax      int // 神上限（悟性派生）
@@ -254,24 +262,50 @@ type equipAttrSnapshot struct {
 	Constitution int // 根骨
 }
 
-// sendEquipAttrRefresh 按官服真帧发装备变更后的属性刷新（0x7B 六条）。
+// clampPanelAttr 把属性夹到客户端面板能显示的无符号范围。
 //
-// 官服顺序固定：1F 胆识 / 20 悟性 / 19 神上限 / 2F 武器强度 / 30 防具强度 / 24 根骨。
-// 顺序照抓包，不要改成 sort —— 客户端按条目覆盖，顺序本身不影响结果，但对齐真帧好排查。
+// 2026-12-08 实测缺口：多件减悟性装备把悟性打到 -15，0x7B 下发
+// `20 01 F1 FF FF FF`（u32 补码），客户端按无符号读成 42 亿，面板溢出。
+// 0x1E 的七维槽早有 u8 夹取，但 0x7B 这条路径漏了。
+//
+// **只在下发层夹，绝不动 evState.Attrs 账本**：账本保留真值给学点/伤害公式；
+// 更要命的是穿装备时若把 5-24 夹成 0 存回去，脱装备再 +24 会变成 24，
+// 原始资质 5 永久丢失。面板显示 0、账记 -19，脱下才还原正确。
+func clampPanelAttr(v int, max int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+// sendEquipAttrRefresh 按官服真帧发装备变更后的属性刷新（0x7B）。
+//
+// 官服抓包确证的六条顺序：1F 胆识 / 20 悟性 / 19 神上限 / 2F 武器强度 / 30 防具强度 / 24 根骨。
+// 臂力 0x1E 是实测确证项（用户穿破龙帽 25→20），放在最后一条是因为官服抓包
+// 那次没穿臂力装备、六条真帧里没有它；顺序照抓包，不要改成 sort。
 func (c *Conn) sendEquipAttrRefresh(s equipAttrSnapshot) error {
+	// 七维在客户端面板是 u8，夹到 [0,255]；神上限/强度是 u32，只夹下界。
+	// 账本真值不动（见 clampPanelAttr 注释）。
 	entries := []AttrEntry{
-		{ID: AttrIDCourage, Value: int64(s.Courage)},
-		{ID: AttrIDWisdom, Value: int64(s.Wisdom)},
-		{ID: AttrIDShenMax, Value: int64(s.ShenMax)},
-		{ID: AttrIDWeaponPow, Value: int64(s.WeaponPow)},
-		{ID: AttrIDArmorPow, Value: int64(s.ArmorPow)},
-		{ID: AttrIDConstitution, Value: int64(s.Constitution)},
+		{ID: AttrIDCourage, Value: int64(clampPanelAttr(s.Courage, 255))},
+		{ID: AttrIDWisdom, Value: int64(clampPanelAttr(s.Wisdom, 255))},
+		{ID: AttrIDShenMax, Value: int64(clampPanelAttr(s.ShenMax, math.MaxInt32))},
+		{ID: AttrIDWeaponPow, Value: int64(clampPanelAttr(s.WeaponPow, math.MaxInt32))},
+		{ID: AttrIDArmorPow, Value: int64(clampPanelAttr(s.ArmorPow, math.MaxInt32))},
+		{ID: AttrIDConstitution, Value: int64(clampPanelAttr(s.Constitution, 255))},
+		{ID: AttrIDStrength, Value: int64(clampPanelAttr(s.Strength, 255))},
 	}
 	if err := c.send(cmdAttr7B, buildAttrAck7B(entries...)); err != nil {
 		return fmt.Errorf("下发装备属性刷新 0x7B: %w", err)
 	}
-	c.log.Infof("[#%d] 装备属性刷新 0x7B：胆识%d 悟性%d 神上限%d 武器强度%d 防具强度%d 根骨%d",
-		c.id, s.Courage, s.Wisdom, s.ShenMax, s.WeaponPow, s.ArmorPow, s.Constitution)
+	c.log.Infof("[#%d] 装备属性刷新 0x7B：胆识%d 悟性%d(账%d) 神上限%d 武器强度%d 防具强度%d 根骨%d 臂力%d",
+		c.id,
+		clampPanelAttr(s.Courage, 255), clampPanelAttr(s.Wisdom, 255), s.Wisdom,
+		clampPanelAttr(s.ShenMax, math.MaxInt32), s.WeaponPow, s.ArmorPow,
+		clampPanelAttr(s.Constitution, 255), clampPanelAttr(s.Strength, 255))
 	return nil
 }
 
