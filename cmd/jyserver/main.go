@@ -617,6 +617,7 @@ func main() {
 		cmdSlotFlags2A:   handleSlotFlags2A,   // 槽位开关表（13 对 0/1）→ 空操作，别回包
 		cmdInitCount1A:   handleInitCount1A,   // 初始化收尾 u32 计数（4B）→ 空操作，别回包
 		cmdClickGround07: handleClickGround07, // 界面收尾坐标上报（7B）→ 空操作，不是位置来源
+		cmdLocalIP02:     handleLocalIP02,     // 本机局域网 IP 上报（0xFF+ASCII）→ 空操作
 		cmdUI24:          handleUI24,          // 界面开关（05 01 打开 / 05 02 关闭）
 		cmdMove06:        handleMove06,        // 移动报点（u16 x,y,…）
 		cmdTeleport5D:    handleTeleport5D,    // 换地图请求（地图,x,y）
