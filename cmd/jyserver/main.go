@@ -245,6 +245,7 @@ type Conn struct {
 	uiCloseAt   time.Time // 上次收到「关闭对话框」(0x24 05 02) 的时间
 	moneyNow    int       // 服务端自己的金钱账（基准 = moneyDefault）
 	moneyInit   bool
+	newAccount  bool      // 存档里没有角色 → 走建角流程（见 newchar.go）
 	last6B      []byte    // 上一条 0x6B 的原始载荷（同载荷重发去重用）
 	last6BAt    time.Time // 上一条 0x6B 的时间
 	quickMenuAt time.Time // 上次「关框后快速点击」放行的时间（抑制连续补发用）
@@ -609,6 +610,7 @@ func main() {
 		cmdPasswd:        handlePasswd,
 		cmdAccount:       handleAccount,
 		cmdInfo20:        handleInfo20,
+		cmdRoll76:        handleRoll76, // 建角页摇属性（回 0x5A，见 newchar.go）
 		cmdClick6B:       handleClick6B,
 		cmdClick71:       handleClick71,
 		cmdDialogDone72:  handleDialogDone72,  // 关闭对话/界面 → 空操作（与私服一致）
@@ -663,7 +665,7 @@ func main() {
 		cmdDropReq0D:   handleDrop0D,
 		cmdPickupReq0F: handlePickup0F,
 	}
-	setup.replyOK, _ = parseHex("010000000008D0A1C0EEB7C9B5B608C0FDCEDED0E9B7A200000000000000")
+	// 登录成功的 0x01 应答不再用写死常量：新号/老号两条由 newchar.go 生成。
 	setup.replyFail, _ = parseHex("00 00")
 	setup.money = moneyDefault
 	setup.saveDir = saveDirName

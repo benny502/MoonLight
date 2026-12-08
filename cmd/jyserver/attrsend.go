@@ -65,7 +65,53 @@ var attrSlots = map[string]attrSlot{
 	"实战经验":          {819, 4, false},
 	"实战":            {819, 4, false},
 	"combat":        {819, 4, false},
+
+	// 七维：0x1E 里从 len-837 起连续 7 个 u8，顺序 臂力 胆识 悟性 富源 定力 机敏 根骨。
+	// 依据：官服 1493 字节新号包的 len-837..len-831 与它 0x19 建角载荷里的七维
+	// **逐字节相同**（文档 72 §33），1413 模板同位置是 [17 24 26 19 19 20 20]。
+	// 客户端把这段当角色资质显示，所以要按玩家摇出来的值写。
+	"臂力": {837, 1, false},
+	"胆识": {836, 1, false},
+	"悟性": {835, 1, false},
+	"富源": {834, 1, false},
+	"定力": {833, 1, false},
+	"机敏": {832, 1, false},
+	"根骨": {831, 1, false},
+
+	// 外观：建角页选的头像/造型/生日，必须回写进 0x1E，否则客户端一律按
+	// 模板里的默认值显示成男角色（2026-12-08 实测：选女角色，创号后仍是男）。
+	//
+	// 三份官服模板互证（1413 / 1428 / 1358，同一角色不同物品数），
+	// 两种算法算出的绝对下标完全一致：
+	//
+	//	字段    距尾    1413→下标  账号+偏移(账号=0x1F6)
+	//	头像    349     1064       562
+	//	造型    348     1065       563
+	//	性别    720     693        191
+	//	生日月  724     689        187
+	//	生日日  723     690        188
+	//
+	// 结构来源（逐段对齐验证过，中段零偏差）：
+	//
+	//	七维(7) → 自宫(1) → 学点 u16 → 00×8 → 实战 u32 → 00×12 → 武器强度 u16
+	//	→ 防具强度 u16 → 4B 常量 → 饱食(1) → 2B 常量 → 饮水(1) → 杀气 u32
+	//	→ PK(1) → 8B 常量 → 金钱 u32（=len-778，文档已钉死）→ 名声 u32 → 00×42
+	//	→ 上线时间 u32 → 月(1) → 日(1) → 2B 常量 → 性别(1) → 门派(1) → 00
+	//	→ 师承 u16 → 00×6 → 历练 u32 → 善恶 u16 → 组织 u16 → 00 00 → 门技(1)
+	//	→ 门技经验 4B → 12B 常量 → 装备武功 15×2 → 基本状态 17×6 → 0A
+	//	→ 武功数量 u16 → 已学武功 143 → 生活技能 11×5 → 头像(1) → 造型(1)
+	//
+	// 用距尾而不是「账号+偏移」：插物品（patchCharDataMarks）会把账号之后的
+	// 内容整体后移，距尾距离不变；客户端解析这一段也是按定宽块顺序走的。
+	"头像":  {349, 1, false},
+	"造型":  {348, 1, false},
+	"性别":  {720, 1, false},
+	"生日月": {724, 1, false},
+	"生日日": {723, 1, false},
 }
+
+// appearanceAttrKeys 是外观相关的 0x1E 槽位键，顺序固定（日志稳定）。
+var appearanceAttrKeys = []string{"头像", "造型", "性别", "生日月", "生日日"}
 
 // patchCharAttrs 在 0x1E 载荷上按 end-relative 偏移写属性，返回新切片。
 // 只写 attrs 里出现且已定义槽位的属性；未知属性名返回错误（防止静默漏改）。
@@ -291,13 +337,30 @@ func (c *Conn) sendAttrChange(attrs map[string]int) error {
 	c.mu.Lock()
 	name, title := c.charName, c.charTitle
 	mapID, x, y := c.lastMap, c.lastX, c.lastY
+	st := c.evState
 	c.mu.Unlock()
+
+	// 外观必须一起重发：这条 0x1E 是从模板重造的，不打外观补丁的话
+	// 客户端会把角色刷回模板默认（男角色），玩家在游戏里会看到自己变性。
+	merged := make(map[string]int, len(attrs)+len(appearanceAttrKeys))
+	for k, v := range attrs {
+		merged[k] = v
+	}
+	if st != nil {
+		for _, k := range appearanceAttrKeys {
+			if v, ok := st.Attrs[k]; ok {
+				if _, set := merged[k]; !set {
+					merged[k] = v
+				}
+			}
+		}
+	}
 
 	payload, err := buildCharPayload(name, title, mapID, x, y, setup.money)
 	if err != nil {
 		return fmt.Errorf("构造 0x1E 基包: %w", err)
 	}
-	payload, err = patchCharAttrs(payload, attrs)
+	payload, err = patchCharAttrs(payload, merged)
 	if err != nil {
 		return fmt.Errorf("打属性补丁: %w", err)
 	}

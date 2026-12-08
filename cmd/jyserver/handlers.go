@@ -984,7 +984,6 @@ type Handler func(c *Conn, args []byte)
 // serverSetup 是全局启动配置（写死的常量 + data/ 下读出来的表）。
 type serverSetup struct {
 	handlers     map[byte]Handler
-	replyOK      []byte
 	replyFail    []byte
 	saveDir      string
 	store        *jystore.Store
@@ -1023,7 +1022,7 @@ func handleLogin(c *Conn, args []byte) {
 	if calc != chk {
 		c.log.Infof("[#%d] 登录校验不符：账号=%d 包里 0x%08X 算得 0x%08X",
 			c.id, acc, chk, calc)
-		c.sendReply(false)
+		c.sendLoginFail()
 		return
 	}
 
@@ -1032,8 +1031,26 @@ func handleLogin(c *Conn, args []byte) {
 	c.account = acc
 	c.mu.Unlock()
 
+	// 存档里有角色 → 老号应答（真名/外号/七维）；没有 → 新号应答。
+	// 客户端只看这条应答决定是「直接进图」还是「进摇点建角页」（见 newchar.go）。
+	pl, hasChar := lookupCharacter(acc)
+	c.mu.Lock()
+	c.newAccount = !hasChar
+	c.mu.Unlock()
+
 	c.log.Infof("[#%d] 登录校验通过：账号=%d", c.id, acc)
-	c.sendReply(true)
+	if hasChar {
+		c.log.Infof("[#%d] 存档里有角色：名字=%s 外号=%s 七维=%v",
+			c.id, dispStr(string(pl.Name)), dispStr(string(pl.Title)), baseAttrsOf(pl.Attrs))
+		if err := c.send(jyproto.CmdLogin, buildLoginReplyExisting(pl.Name, pl.Title, baseAttrsOf(pl.Attrs))); err != nil {
+			c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
+		}
+		return
+	}
+	c.log.Infof("[#%d] 存档里没有角色 → 发新号应答，等客户端进摇点建角页", c.id)
+	if err := c.send(jyproto.CmdLogin, loginReplyNewChar); err != nil {
+		c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
+	}
 }
 
 // handleReady 处理 cmd=0x19（客户端准备就绪）。
@@ -1042,6 +1059,13 @@ func handleReady(c *Conn, args []byte) {
 	c.log.Infof("[#%d] 客户端就绪，开始下发角色数据与场景", c.id)
 
 	c.loadPlayerState() // 必须先载入，0x1E 才会用上次的位置
+	// 新号建角：0x19 带完整载荷时才走这里（老号只发 1 字节 `01`）。
+	// 顺序不能动 —— 建角值必须盖在 loadPlayerState 之后、sendCharData 之前。
+	if req, ok := parseBuildChar(args); ok {
+		c.applyBuildChar(req)
+	}
+	// (0,0) 不是出生点而是地图角落，会落在房顶卡死；有出生点数据的图就地纠正。
+	c.snapZeroPositionToBirthPoint()
 	// 标记本连接已进入游戏；存档不再靠这个标志放行，而是各变更域自行落盘。
 	c.mu.Lock()
 	c.entered = true
@@ -1086,12 +1110,11 @@ func handleReady(c *Conn, args []byte) {
 	c.sendLoginMarks()
 }
 
-func (c *Conn) sendReply(ok bool) {
-	args := setup.replyFail
-	if ok {
-		args = setup.replyOK
-	}
-	if err := c.send(jyproto.CmdLogin, args); err != nil {
+// sendLoginFail 回「登录校验不符」（`00 00`）。
+//
+// 成功路径不走这里：0x01 应答分新号/老号两种，由 newchar.go 的两个构造器生成。
+func (c *Conn) sendLoginFail() {
+	if err := c.send(jyproto.CmdLogin, setup.replyFail); err != nil {
 		c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
 	}
 }
@@ -1202,6 +1225,19 @@ func (c *Conn) sendCharData() {
 	if st != nil {
 		attrPatch := map[string]int{}
 		for _, k := range []string{"实战经验", attrStudyPoints, "杀气", "名声", "历练"} {
+			if v, ok := st.Attrs[k]; ok {
+				attrPatch[k] = v
+			}
+		}
+		// 七维：建角时客户端摇出来的资质，存在存档里（见 newchar.go applyBuildChar）。
+		for _, k := range jyproto.AttrNames {
+			if v, ok := st.Attrs[k]; ok {
+				attrPatch[k] = v
+			}
+		}
+		// 外观：头像/造型/生日/性别，同样是建角时存下来的。
+		// 不写这一段，客户端就按模板默认值显示成男角色（2026-12-08 实测问题）。
+		for _, k := range appearanceAttrKeys {
 			if v, ok := st.Attrs[k]; ok {
 				attrPatch[k] = v
 			}
