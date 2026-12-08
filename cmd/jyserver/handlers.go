@@ -833,7 +833,6 @@ func handleClick6B(c *Conn, args []byte) {
 	}
 	c.mu.Lock()
 	c.menuSentAt = time.Now()
-	c.lastDlgID = replyPage
 	c.mu.Unlock()
 }
 
@@ -1288,36 +1287,24 @@ func handleInfo20(c *Conn, args []byte) {
 	}
 }
 
-// handleDialogDone72 处理 C→S 0x72（0 字节）—— 客户端关掉对话/界面。
+// handleDialogDone72 处理 C→S 0x72（0 字节）—— 客户端关掉对话/界面。**空操作**。
 //
-// 机制（FUN_00688a90 反编译确认，2026-10-31）：
+// 私服对照（2026-12-08 查证，`窗口1程序集.ecode:880`）：
 //
-//	0x7D 只有 2 字节（N=0）时，客户端**不看 npcId**，而是把当前对话记录的行游标
-//	(obj+0x19ee4) +1，继续播下一行，直到某行要求等待（obj+0x19f01）。
-//	玩家按 ▶ → 客户端发 0x72 → 服务端必须回这条 N=0 的 0x7D，否则永远停在第一句。
+//	.判断 (分割封包[4] == “74” || “18” || “2A” || “24” || “72”)
+//	    目前未知 ()          ' = _Lib0Cmd13()，返回 HR_OK 的空操作
 //
-// 与私服的差异（2026-12-08 查证）：
-// 私服 `窗口1程序集.ecode:880` 把 0x72 和 0x74/0x18/0x2A/0x24 归成一组，
-// 统一调 `目前未知()` → `_Lib0Cmd13()`，即**空操作、不回任何帧**，也没有对话游标状态。
-// 原因是私服从不下发「2 字节 0x7D」，它每页都发带选项的完整页，客户端不走游标分支。
-// 本服走的是逐行播模式（见 逆向分析-27），所以这里必须保留回包，不能照抄私服。
+// 私服把 0x72 和 0x74/0x18/0x2A/0x24 归成一组直接丢弃，不回任何帧，
+// 也没有对话游标状态。本服与之一致。
 //
-// 这个包在**登录握手**里也会出现（官服固定序列 0x24 → 0x72 → 0x1A，
-// 见 逆向分析-00 §登录序列、逆向分析-26），那时 lastDlgID 为 0，本函数什么都不做。
-// 这种情况**不记日志**：通用的 `C->S cmd=0x72` 那行已经记过了，多打一行「对话翻页」
-// 只会误导（用户 2026-12-08 明确要求去掉）。
-func handleDialogDone72(c *Conn, args []byte) {
-	c.mu.Lock()
-	dlgID := c.lastDlgID
-	c.mu.Unlock()
-	if dlgID == 0 {
-		return
-	}
-	adv := []byte{byte(dlgID), byte(dlgID >> 8)}
-	if err := c.send(cmdMenuAck7D, adv); err != nil {
-		c.log.Errorf("[#%d] 翻页 0x7D 发送失败: %v", c.id, err)
-	}
-}
+// 历史：这里曾经回一条 2 字节 0x7D（N=0）让客户端对话游标 +1
+// （机制见 FUN_00688a90 反编译，逆向分析-27）。但那条路的前提是服务端下发
+// 「纯对话包」——本服 `sendDialogID` 零调用点、每页都发带选项的完整页
+// （`sendPage7D`），客户端根本不走游标分支，所以回包永远用不上；
+// 反而在玩家关背包/物品栏时因为残留状态误发一条 0x7D。已删除。
+//
+// 保留注册只为让这个包被认成「已知命令」，不再打「未实现 cmd=0x72」日志。
+func handleDialogDone72(c *Conn, args []byte) {}
 
 // handleUI24 处理 C→S 0x24 —— 界面开关。
 //
@@ -1382,7 +1369,6 @@ func (c *Conn) sendPage(id uint16, opts []uint16, tag string) {
 	}
 	c.mu.Lock()
 	c.menuSentAt = time.Now()
-	c.lastDlgID = id
 	c.mu.Unlock()
 	c.log.Infof("[#%d] 发对话页 0x7D（%s，id=%d，选项=%v）", c.id, tag, id, opts)
 }

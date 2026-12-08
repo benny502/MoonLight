@@ -245,7 +245,6 @@ type Conn struct {
 	uiCloseAt   time.Time // 上次收到「关闭对话框」(0x24 05 02) 的时间
 	moneyNow    int       // 服务端自己的金钱账（基准 = moneyDefault）
 	moneyInit   bool
-	lastDlgID   uint16    // 最近一次 0x7D 用的 npcId（0x72 翻页时用它回 N=0）
 	last6B      []byte    // 上一条 0x6B 的原始载荷（同载荷重发去重用）
 	last6BAt    time.Time // 上一条 0x6B 的时间
 	quickMenuAt time.Time // 上次「关框后快速点击」放行的时间（抑制连续补发用）
