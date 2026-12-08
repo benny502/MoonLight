@@ -39,6 +39,7 @@ import (
 const (
 	giftBoxHeirloom = 37682
 	giftBoxBlessed  = 37746 // 神佑套装组（0x9372），一套 13 件
+	giftBoxSkillKit = 37683 // 技能工具包（0x9333），一套 9 件生活工具
 )
 
 // heirloomGearIDs 是传家礼盒下发的 8 件传家宝，顺序照私服装备表/礼盒清单。
@@ -74,11 +75,28 @@ var blessedGearIDs = []uint32{
 	27169, // 神佑袍   防90
 }
 
+// 技能工具包 37683 的图标描述（用户按客户端录入）：
+// 「开启后可获得钓竿、锅子、线轴、梭子、斧头、锯子、打铁锤、针线包、十字镐各 1」。
+// 9 件都在 装备数据.csv 里（itemtype2=231，耐久 60），0x77 的耐久字节因此是 60。
+// 顺序照客户端描述文案，不按 itemID 排序 —— 帧序与文案一致才好对抓包。
+var skillKitIDs = []uint32{
+	45001, // 钓竿
+	45003, // 锅子
+	45005, // 线轴
+	45009, // 梭子
+	45010, // 斧头
+	45011, // 锯子
+	45013, // 打铁锤
+	45006, // 针线包
+	45007, // 十字镐
+}
+
 // giftBoxContents 是硬编码兜底表，只在 宝盒内容.csv 未加载时用（测试/老部署）。
 // 正常运行时内容全部来自 setup.tables.GiftBoxes —— 加新宝盒只改 CSV，不改代码。
 var giftBoxContents = map[int][]uint32{
 	giftBoxHeirloom: heirloomGearIDs,
 	giftBoxBlessed:  blessedGearIDs,
+	giftBoxSkillKit: skillKitIDs,
 }
 
 // giftBoxItemsOf 取宝盒的固定内容列表。

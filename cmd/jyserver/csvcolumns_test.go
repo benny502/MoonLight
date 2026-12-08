@@ -219,6 +219,9 @@ func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {
 	}{
 		{giftBoxHeirloom, heirloomGearIDs},
 		{giftBoxBlessed, blessedGearIDs},
+		// 技能工具包 37683：2026-12-08 用户按客户端描述录入，
+		// 「开启后可获得钓竿、锅子、线轴、梭子、斧头、锯子、打铁锤、针线包、十字镐各 1」。
+		{giftBoxSkillKit, []uint32{45001, 45003, 45005, 45009, 45010, 45011, 45013, 45006, 45007}},
 	}
 	for _, tc := range cases {
 		got := tables.GiftBoxes[uint32(tc.boxID)]
@@ -233,8 +236,8 @@ func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {
 		}
 	}
 	// 表里不能意外多出别的 boxID（防止手滑把备注行当数据）
-	if len(tables.GiftBoxes) != 2 {
-		t.Errorf("宝盒种类 = %d，期望 2", len(tables.GiftBoxes))
+	if len(tables.GiftBoxes) != 3 {
+		t.Errorf("宝盒种类 = %d，期望 3", len(tables.GiftBoxes))
 	}
 }
 
