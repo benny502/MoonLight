@@ -166,22 +166,22 @@ func (c *Conn) applyClickTargetTable(mapID uint16, eventID uint32, ct clickTarge
 		return
 	case clickMaster:
 		// 师傅身份只记日志。学武/消点仍走既有 dlgStage 对话链，这里不重复触发。
-		c.log.Printf("[#%d] 末级识别：地图%d @6=%d → 师傅「%s」(ID %d, 来源%s)",
+		c.log.Infof("[#%d] 末级识别：地图%d @6=%d → 师傅「%s」(ID %d, 来源%s)",
 			c.id, mapID, eventID, ct.Label, ct.TargetID, ct.Source)
 	case clickMedical, clickCleanse:
-		c.log.Printf("[#%d] 末级识别：地图%d @6=%d → %s「%s」(主编号%d)",
+		c.log.Infof("[#%d] 末级识别：地图%d @6=%d → %s「%s」(主编号%d)",
 			c.id, mapID, eventID, ct.Kind, ct.Label, ct.Master.Kind)
 		if !shouldExecuteEvent(mapID, eventID, offset16) {
-			c.log.Printf("[#%d] (地图%d,@6=%d) 未过末级/事件表/白名单三层门禁，仅识别不执行",
+			c.log.Infof("[#%d] (地图%d,@6=%d) 未过末级/事件表/白名单三层门禁，仅识别不执行",
 				c.id, mapID, eventID)
 			return
 		}
 		c.runEventOn(int(mapID), eventID)
 	case clickEvent:
-		c.log.Printf("[#%d] 末级识别：地图%d @6=%d → 事件「%s」(来源%s)",
+		c.log.Infof("[#%d] 末级识别：地图%d @6=%d → 事件「%s」(来源%s)",
 			c.id, mapID, eventID, ct.Label, ct.Source)
 		if !shouldExecuteEvent(mapID, eventID, offset16) {
-			c.log.Printf("[#%d] (地图%d,@6=%d) 未过末级/事件表/白名单三层门禁，仅识别不执行",
+			c.log.Infof("[#%d] (地图%d,@6=%d) 未过末级/事件表/白名单三层门禁，仅识别不执行",
 				c.id, mapID, eventID)
 			return
 		}

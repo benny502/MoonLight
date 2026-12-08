@@ -83,9 +83,9 @@ func (c *Conn) vitalsTick() {
 	c.mu.Unlock()
 
 	if err := c.sendVitals(v); err != nil {
-		c.log.Printf("[#%d] 定时恢复下发 0x7B 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 定时恢复下发 0x7B 失败: %v", c.id, err)
 	}
 	if n%12 == 0 {
-		c.log.Printf("[#%d] 状态tick：%s", c.id, describeVitals(v))
+		c.log.Infof("[#%d] 状态tick：%s", c.id, describeVitals(v))
 	}
 }

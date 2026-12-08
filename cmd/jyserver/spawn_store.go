@@ -8,7 +8,6 @@ package main
 //   - 解析失败（比如整表被注释掉、列数写错）就保留旧表并打日志，改错了不会把服打崩。
 
 import (
-	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -66,11 +65,11 @@ func startSpawnWatcher(dir string) {
 
 				tmp := jydata.NewTables()
 				if err := loadSpawns(tmp, path); err != nil {
-					log.Printf("[刷怪表] 重载失败，继续用旧表（%d 行）：%v", len(currentSpawns()), err)
+					systemErrorf("[刷怪表] 重载失败，继续用旧表（%d 行）：%v", len(currentSpawns()), err)
 					continue
 				}
 				setSpawns(tmp.Spawns)
-				log.Printf("[刷怪表] 已热重载：%d 行（无需重启，立即生效）", len(tmp.Spawns))
+				systemInfof("[刷怪表] 已热重载：%d 行（无需重启，立即生效）", len(tmp.Spawns))
 			}
 		}()
 	})

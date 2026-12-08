@@ -115,8 +115,8 @@ func pump(wg *sync.WaitGroup, id int64, dir string, src, dst net.Conn, lg *log.L
 
 // drain 从缓冲里切出完整帧并打印；返回剩余字节。
 func drain(id int64, dir string, b []byte, lg *log.Logger) []byte {
-	for len(b) >= 5 {
-		key, ln, cmd, ok := tryFrame(b)
+	for len(b) >= 4 {
+		key, ln, cmd, hdr, ok := tryFrame(b)
 		if !ok {
 			// 不是帧头：保留最后 3 字节（可能是半帧），其余按“未识别”打印
 			if len(b) > 3 {
@@ -130,7 +130,7 @@ func drain(id int64, dir string, b []byte, lg *log.Logger) []byte {
 		}
 		frame := b[:ln]
 		plain := xor(frame, key)
-		payload := plain[5:]
+		payload := plain[hdr:]
 		lg.Printf("[#%d] %s %-5s len=%-4d key=0x%02X payload(%d)=%s%s",
 			id, dir, fmt.Sprintf("cmd=0x%02X", cmd), ln, key, len(payload),
 			hex.EncodeToString(payload), asciiHint(payload))
@@ -139,18 +139,44 @@ func drain(id int64, dir string, b []byte, lg *log.Logger) []byte {
 	return b
 }
 
-// tryFrame 试 0x9F/0x91 两个密钥，返回能对上 F4 44 且长度合理的那个。
-func tryFrame(b []byte) (key byte, ln int, cmd byte, ok bool) {
-	for _, k := range []byte{0x9F, 0x91} {
+// tryFrame 认出下一帧，返回密钥、整帧长度、命令字与**包头长度**（载荷起点）。
+//
+// 两种帧并存（见 internal/jyproto/proto.go）：
+//
+//	短帧  F4 44 <len:u8>  <cmd> <payload>   len = 整帧长（含包头），>= 4
+//	长帧  F5 B3 <len:u16le> <cmd> <payload> len = 整帧长（含包头），>= 5
+//
+// 两个魔数不同（F4 44 / F5 B3），所以不会混淆，不需要猜是哪种。
+//
+// 密钥不再写死 0x9F/0x91：客户端登录后会自行换键（实测 0x9F → 0x94），
+// 官服开局用的也可能是别的值，这里直接暴力试 256 个单字节值。
+func tryFrame(b []byte) (key byte, ln int, cmd byte, hdr int, ok bool) {
+	if len(b) < 4 {
+		return 0, 0, 0, 0, false
+	}
+	for i := 0; i < 256; i++ {
+		k := byte(i)
 		if b[0]^k != 0xF4 || b[1]^k != 0x44 {
+			if b[0]^k != 0xF5 || b[1]^k != 0xB3 {
+				continue
+			}
+			// 长帧
+			if len(b) < 5 {
+				return 0, 0, 0, 0, false
+			}
+			total := int(b[2]^k) | int(b[3]^k)<<8
+			if total >= 5 && total <= 0x4000 {
+				return k, total, b[4] ^ k, 5, true
+			}
 			continue
 		}
-		l := int(b[2]^k) | int(b[3]^k)<<8
-		if l >= 5 && l <= 0x4000 {
-			return k, l, b[4] ^ k, true
+		// 短帧
+		total := int(b[2] ^ k)
+		if total >= 4 {
+			return k, total, b[3] ^ k, 4, true
 		}
 	}
-	return 0, 0, 0, false
+	return 0, 0, 0, 0, false
 }
 
 func xor(b []byte, k byte) []byte {

@@ -5,12 +5,12 @@ package main
 // 用法：
 //   jyserver.exe                    # 监听 6732，日志写 jyserver.log
 //   jyserver.exe -port 6731         # 端口 = 6732 + 客户端参数（loginp.exe -1 → 6731）
-//   jyserver.exe -v                 # 额外打印原始密文/明文十六进制
+//   jyserver.exe -v                 # 额外打印原始密文/明文十六进制（并临时开 debug 日志）
 //
 // 客户端连过来时：
 //   登录器(双).exe  ->  maina\loginp.exe -1  ->  端口 = 6732 + (-1) = 6731
 //
-// 除 -port / -bind / -v 之外没有任何开关：数据文件、存档、日志位置都是固定的，
+// 除 -port / -bind / -v / -config 之外没有任何开关：数据文件、存档、日志位置都是固定的，
 // 见下面的常量区与 dataDir()。数据文件放在 data/ 下：
 //
 //	商人.csv          商店 id → 商品列表
@@ -18,9 +18,10 @@ package main
 //	masters_tech.tsv  师傅的坐标/事件号/主编号
 //	事件.csv          事件表（地图 + 事件 id → 效果）
 //
-// 日志只有两类流水：每个客户端上行包一行 `C->S cmd=.. len=.. args=..`，
-// 每个服务端下行包一行 `S->C cmd=.. len=.. payload=..`；心跳/位置同步类
-// 高频包按 200 条汇总一行。此外只保留启动摘要、错误与业务结果（每件事最多一行）。
+// 日志按 [DEBUG] / [INFO] / [ERROR] 分级：协议收发与帧字段是 DEBUG，
+// 业务事件是 INFO，失败与警告是 ERROR。级别写在 config.ini 的
+// [log] log_level=debug/info/error（默认 info）；要看 `C->S cmd=..` /
+// `S->C cmd=..` 流水把它改成 debug（心跳按 200 条汇总）。
 
 import (
 	"encoding/hex"
@@ -83,14 +84,71 @@ const (
 
 // ---------- 日志 ----------
 
+// LogLevel 是日志级别。数值越大越严重，低于当前阈值的日志直接丢弃。
+type LogLevel int
+
+const (
+	LevelDebug LogLevel = iota // 协议收发、帧字段、包长度等调试流水
+	LevelInfo                  // 业务事件、启动摘要、结算结果
+	LevelError                 // 失败、异常、警告
+)
+
+func (l LogLevel) String() string {
+	switch l {
+	case LevelDebug:
+		return "DEBUG"
+	case LevelInfo:
+		return "INFO"
+	case LevelError:
+		return "ERROR"
+	default:
+		return "?"
+	}
+}
+
+// parseLogLevel 接受 debug/info/error（大小写不敏感），兼容 d/i/e 与 0/1/2。
+func parseLogLevel(s string) (LogLevel, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug", "d", "0":
+		return LevelDebug, true
+	case "info", "i", "1", "":
+		return LevelInfo, true
+	case "error", "err", "e", "2":
+		return LevelError, true
+	default:
+		return LevelInfo, false
+	}
+}
+
+// systemLog 供没有 Conn 的后台路径（配置热重载等）使用，由 main 赋值。
+// 未赋值时退回标准错误输出，保证测试与早期启动路径也能记日志。
+var systemLog *Logger
+
+func systemErrorf(format string, a ...any) {
+	if systemLog != nil {
+		systemLog.Errorf(format, a...)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s [ERROR] %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, a...))
+}
+
+func systemInfof(format string, a ...any) {
+	if systemLog != nil {
+		systemLog.Infof(format, a...)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s [INFO] %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, a...))
+}
+
 type Logger struct {
-	mu sync.Mutex
-	f  *os.File
-	v  bool
+	mu    sync.Mutex
+	f     *os.File
+	v     bool
+	level LogLevel
 }
 
 func NewLogger(path string, verbose bool) (*Logger, error) {
-	l := &Logger{v: verbose}
+	l := &Logger{v: verbose, level: LevelInfo}
 	if path != "" {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
@@ -101,16 +159,39 @@ func NewLogger(path string, verbose bool) (*Logger, error) {
 	return l, nil
 }
 
-func (l *Logger) Printf(format string, a ...any) {
-	msg := fmt.Sprintf(format, a...)
-	line := time.Now().Format("15:04:05.000") + " " + msg
+// SetLevel 设置输出阈值；-v 会把它降到 LevelDebug。
+func (l *Logger) SetLevel(level LogLevel) {
 	l.mu.Lock()
+	l.level = level
+	l.mu.Unlock()
+}
+
+func (l *Logger) logf(level LogLevel, format string, a ...any) {
+	l.mu.Lock()
+	if level < l.level {
+		l.mu.Unlock()
+		return
+	}
+	msg := fmt.Sprintf(format, a...)
+	line := time.Now().Format("15:04:05.000") + " [" + level.String() + "] " + msg
 	fmt.Println(line)
 	if l.f != nil {
 		fmt.Fprintln(l.f, line)
 	}
 	l.mu.Unlock()
 }
+
+// Debugf 记协议细节：C->S / S->C 帧、字段解析、包长度、心跳汇总。
+func (l *Logger) Debugf(format string, a ...any) { l.logf(LevelDebug, format, a...) }
+
+// Infof 记业务事件：登录、换图、战斗结算、装备变更、存档等。
+func (l *Logger) Infof(format string, a ...any) { l.logf(LevelInfo, format, a...) }
+
+// Errorf 记失败、异常与警告。
+func (l *Logger) Errorf(format string, a ...any) { l.logf(LevelError, format, a...) }
+
+// Printf 等价于 Infof，留作兼容入口。
+func (l *Logger) Printf(format string, a ...any) { l.Infof(format, a...) }
 
 func (l *Logger) Verbose() bool { return l.v }
 
@@ -241,7 +322,7 @@ const noisyEvery = 200
 func (c *Conn) countNoisy(cmd byte) {
 	n := atomic.AddInt64(&c.noisyCount, 1)
 	if n%noisyEvery == 0 {
-		c.log.Printf("[#%d] 心跳/同步包 %d 条（cmd=0x%02X 等）", c.id, n, cmd)
+		c.log.Debugf("[#%d] 心跳/同步包 %d 条（cmd=0x%02X 等）", c.id, n, cmd)
 	}
 }
 
@@ -251,7 +332,7 @@ func (c *Conn) flushNoisy() {
 	if n%noisyEvery == 0 {
 		return
 	}
-	c.log.Printf("[#%d] 心跳/同步包 %d 条（cmd=0xA9 等）", c.id, n)
+	c.log.Debugf("[#%d] 心跳/同步包 %d 条（cmd=0xA9 等）", c.id, n)
 }
 
 // s2cSharedButHandled 收集「跳转表里标成 shared、但实测客户端确实会处理」的命令字。
@@ -284,7 +365,7 @@ func (c *Conn) send(cmd byte, args []byte) error {
 	}
 	if !jyproto.S2CHasHandler(cmd) && !s2cSharedButHandled[cmd] {
 		if _, seen := s2cWarned.LoadOrStore(cmd, true); !seen {
-			c.log.Printf("[#%d] 注意：客户端对 S2C 0x%02X 没有处理函数（%s），此包会被丢弃",
+			c.log.Infof("[#%d] 注意：客户端对 S2C 0x%02X 没有处理函数（%s），此包会被丢弃",
 				c.id, cmd, jyproto.S2CDescribe(cmd))
 		}
 	}
@@ -295,7 +376,7 @@ func (c *Conn) send(cmd byte, args []byte) error {
 	if noisyCmds[cmd] {
 		c.countNoisy(cmd)
 	} else {
-		c.log.Printf("[#%d] S->C cmd=0x%02X len=%d payload=%s",
+		c.log.Debugf("[#%d] S->C cmd=0x%02X len=%d payload=%s",
 			c.id, cmd, len(args), jyproto.Hex(args))
 	}
 	c.mu.Lock()
@@ -322,10 +403,11 @@ func (c *Conn) serve() {
 		c.flushNoisy()
 		// 所有状态变更已在各自入口增量落盘，断线不再做全量覆盖。
 		c.sock.Close()
-		c.log.Printf("[#%d] 连接关闭（%s）", c.id, c.sock.RemoteAddr())
+		onlineRemove(c) // 从在线表注销，之后不再参与同图广播
+		c.log.Infof("[#%d] 连接关闭（%s）", c.id, c.sock.RemoteAddr())
 		// 兜底：任何 panic 都只结束这条连接，不能让整个服务端退出
 		if r := recover(); r != nil {
-			c.log.Printf("[#%d] !! 该连接发生 panic（已隔离，服务端继续运行）: %v", c.id, r)
+			c.log.Infof("[#%d] !! 该连接发生 panic（已隔离，服务端继续运行）: %v", c.id, r)
 		}
 	}()
 
@@ -341,7 +423,7 @@ func (c *Conn) serve() {
 				// 实证：同一时刻两个方向用的是同一个会话密钥
 				//（官服抓包里 C→S 和 S→C 的密钥始终相同），
 				// 所以换键后发送方向也必须跟着换，否则客户端收到的是乱码。
-				c.log.Printf("[#%d] *** 客户端换密钥：0x%02X → 0x%02X（收发双向都跟随）***",
+				c.log.Infof("[#%d] *** 客户端换密钥：0x%02X → 0x%02X（收发双向都跟随）***",
 					c.id, c.keyIn, k)
 				c.keyIn = k
 				c.keyOut = k
@@ -349,8 +431,8 @@ func (c *Conn) serve() {
 
 			plain := jyproto.Xor(cipher, c.keyIn)
 			if c.log.Verbose() {
-				c.log.Printf("[#%d] 收到 %d 字节  密文=%s", c.id, n, truncHex(cipher, 48))
-				c.log.Printf("[#%d]               ^%02X = %s", c.id, c.keyIn, truncHex(plain, 48))
+				c.log.Debugf("[#%d] 收到 %d 字节  密文=%s", c.id, n, truncHex(cipher, 48))
+				c.log.Infof("[#%d]               ^%02X = %s", c.id, c.keyIn, truncHex(plain, 48))
 			}
 			for _, p := range c.df.Feed(plain) {
 				if noisyCmds[p.Cmd] {
@@ -359,18 +441,18 @@ func (c *Conn) serve() {
 					c.mu.Lock()
 					mapNow, x, y := c.lastMap, c.lastX, c.lastY
 					c.mu.Unlock()
-					c.log.Printf("[#%d] C->S cmd=0x%02X len=%d args=%s   〔地图 %d (%d,%d)〕",
+					c.log.Debugf("[#%d] C->S cmd=0x%02X len=%d args=%s   〔地图 %d (%d,%d)〕",
 						c.id, p.Cmd, len(p.Payload), jyproto.Hex(p.Payload), mapNow, x, y)
 				}
 				c.handle(p)
 			}
 			if c.df.Bad > 0 {
-				c.log.Printf("[#%d] 警告：垃圾/畸形帧累计 %d 个，丢弃字节 %d", c.id, c.df.Bad, c.df.Dropped)
+				c.log.Errorf("[#%d] 警告：垃圾/畸形帧累计 %d 个，丢弃字节 %d", c.id, c.df.Bad, c.df.Dropped)
 			}
 		}
 		if err != nil {
 			if err != io.EOF {
-				c.log.Printf("[#%d] 读错误: %v", c.id, err)
+				c.log.Errorf("[#%d] 读错误: %v", c.id, err)
 			}
 			return
 		}
@@ -476,7 +558,7 @@ func logBuildStamp(log *Logger) {
 		}
 	}
 	if rev == "" {
-		log.Printf("  构建 %s（无 VCS 信息）", bi.Main.Version)
+		log.Infof("  构建 %s（无 VCS 信息）", bi.Main.Version)
 		return
 	}
 	if len(rev) > 12 {
@@ -485,13 +567,13 @@ func logBuildStamp(log *Logger) {
 	if dirty {
 		rev += "+dirty"
 	}
-	log.Printf("  构建 %s  %s", rev, when)
+	log.Infof("  构建 %s  %s", rev, when)
 }
 
 func main() {
 	port := flag.Int("port", 6732, "监听端口")
 	bind := flag.String("bind", "0.0.0.0", "绑定地址")
-	verbose := flag.Bool("v", false, "额外打印原始密文/明文十六进制")
+	verbose := flag.Bool("v", false, "额外打印原始密文/明文十六进制（同时临时开 debug 日志）")
 	configPath := flag.String("config", "", "config.ini 路径（留空则自动查找）")
 	flag.Parse()
 
@@ -508,6 +590,19 @@ func main() {
 		os.Exit(2)
 	}
 	defer log.Close()
+	systemLog = log
+
+	// 级别来自 config.ini [log] log_level；-v 只临时覆盖成 debug，方便看原始报文。
+	level, ok := parseLogLevel(cfg.LogLevel)
+	if !ok {
+		level = LevelInfo
+		fmt.Fprintf(os.Stderr, "config.ini 的 log_level=%q 无效，使用 info（可选 debug/info/error）\n", cfg.LogLevel)
+	}
+	if *verbose {
+		level = LevelDebug
+	}
+	log.SetLevel(level)
+	log.Infof("日志级别：%s", level)
 
 	setup.handlers = map[byte]Handler{
 		jyproto.CmdLogin: handleLogin,
@@ -558,6 +653,10 @@ func main() {
 		cmdUseItem0B: handleUseItem,
 		cmdUseItem0C: handleUseItem,
 		cmdUseItem0E: handleUseItem,
+		// 玩家丢弃 / 拾取（2026-12-08，照私服 扔物品.ecode，见 grounddrop.go）。
+		// 注意这与 0xE4/0x77/0xE8 的怪物掉落是两套协议。
+		cmdDropReq0D:   handleDrop0D,
+		cmdPickupReq0F: handlePickup0F,
 	}
 	setup.replyOK, _ = parseHex("010000000008D0A1C0EEB7C9B5B608C0FDCEDED0E9B7A200000000000000")
 	setup.replyFail, _ = parseHex("00 00")
@@ -589,42 +688,42 @@ func main() {
 	setup.store = st
 	players, _ := st.Count()
 
-	log.Printf("=== JY 服务端启动 ===")
+	log.Infof("=== JY 服务端启动 ===")
 	logBuildStamp(log)
-	log.Printf("  监听 %s:%d  初始密钥 0x%02X  记账金钱 %d 两", *bind, *port, serverKey, moneyDefault)
-	log.Printf("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
+	log.Infof("  监听 %s:%d  初始密钥 0x%02X  记账金钱 %d 两", *bind, *port, serverKey, moneyDefault)
+	log.Infof("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
 		dir, len(setup.shops), len(setup.masters), len(setup.masterSkills), setup.events.Len())
 	// S2：14/14 表逐表对账（固定顺序，便于人工核对私服原表行数）
 	c := setup.tables.Counts()
-	log.Printf("  静态表 14/14：装备 %d / 武学系数 %d / MOB %d / 掉落 %d / 药品 %d",
+	log.Infof("  静态表 14/14：装备 %d / 武学系数 %d / MOB %d / 掉落 %d / 药品 %d",
 		c["装备数据"], c["武学系数"], c["MOB数据"], c["NPC掉落"], c["药品"])
-	log.Printf("              标记 %d / 商城 %d / 答题 %d / 兑换 %d / 防挂验证 %d",
+	log.Infof("              标记 %d / 商城 %d / 答题 %d / 兑换 %d / 防挂验证 %d",
 		c["标记"], c["商城"], c["答题"], c["兑换"], c["防挂验证"])
-	log.Printf("              刷怪表 %d 行（本服自建分布，[battle] spawn_table=%v）",
+	log.Infof("              刷怪表 %d 行（本服自建分布，[battle] spawn_table=%v）",
 		c["刷怪表"], cfg.SpawnTableOn)
-	log.Printf("              升级阈值实测表 %d 点（[learn] need_table=%v；未命中回落 (级+1)³×系数×%d%%，文档 66）",
+	log.Infof("              升级阈值实测表 %d 点（[learn] need_table=%v；未命中回落 (级+1)³×系数×%d%%，文档 66）",
 		needRowCount(), cfg.NeedTableOn, cfg.LearnNeedPct)
-	log.Printf("              权威图 [%s]：怪由刷怪表决定；其余图按客户端 0xDA 场景怪（prefer_scene_eids=%v）",
+	log.Infof("              权威图 [%s]：怪由刷怪表决定；其余图按客户端 0xDA 场景怪（prefer_scene_eids=%v）",
 		cfg.SpawnAuthorityMaps, cfg.PreferSceneEIDs)
-	log.Printf("              开战帧 %s；D1 句柄基数 %d（官服 20:09 样本句柄 0x17，0xDD 14B）",
+	log.Debugf("              开战帧 %s；D1 句柄基数 %d（官服 20:09 样本句柄 0x17，0xDD 14B）",
 		map[bool]string{true: "0xDD 14B（官服）", false: "0xDC 23B（旧私服）"}[cfg.BattleOpenDD], cfg.BattleHandleBase)
-	log.Printf("              拜师标记载体：0x77 物品入包（付款当场）+ 0x1E 物品区（重登恢复）；itemID=50505，文档72 §34/§35")
+	log.Infof("              拜师标记载体：0x77 物品入包（付款当场）+ 0x1E 物品区（重登恢复）；itemID=50505，文档72 §34/§35")
 	absDB, _ := filepath.Abs(dbPath)
-	log.Printf("  存档 %s：现有 %d 个玩家（按变更域增量落盘，无定时兜底）", absDB, players)
-	log.Printf("  客户端请用：登录器(双).exe  →  maina\\loginp.exe -%d  →  端口 %d（端口 = 6732 − 参数）",
+	log.Infof("  存档 %s：现有 %d 个玩家（按变更域增量落盘，无定时兜底）", absDB, players)
+	log.Infof("  客户端请用：登录器(双).exe  →  maina\\loginp.exe -%d  →  端口 %d（端口 = 6732 − 参数）",
 		6732-*port, *port)
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *bind, *port))
 	if err != nil {
-		log.Printf("!! 监听失败: %v", err)
+		log.Errorf("!! 监听失败: %v", err)
 		os.Exit(1)
 	}
-	log.Printf("  已就绪，等待客户端……")
+	log.Infof("  已就绪，等待客户端……")
 
 	for {
 		sock, err := ln.Accept()
 		if err != nil {
-			log.Printf("accept 失败: %v", err)
+			log.Errorf("accept 失败: %v", err)
 			continue
 		}
 		id := int(atomic.AddInt64(&connSeq, 1))
@@ -637,7 +736,8 @@ func main() {
 			ground:  map[uint16]uint16{},
 			vipAuto: cfg.AutoPickup,
 		}
-		log.Printf("[#%d] 新连接来自 %s", id, sock.RemoteAddr())
+		log.Infof("[#%d] 新连接来自 %s", id, sock.RemoteAddr())
+		onlineAdd(c) // 登记进在线表，供同图广播（见 online.go）
 		go c.serve()
 	}
 }

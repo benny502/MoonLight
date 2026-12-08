@@ -244,7 +244,7 @@ func (c *Conn) spendVitals(cost vitalsDelta) (vitals, bool) {
 	})
 	if changed {
 		if err := c.sendVitals(v); err != nil {
-			c.log.Printf("[#%d] 操作扣精后下发 0x7B 失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 操作扣精后下发 0x7B 失败: %v", c.id, err)
 		}
 	}
 	return v, changed
@@ -273,7 +273,7 @@ func (c *Conn) spendLearnVitals(jing, shen int) (vitals, bool) {
 	v, changed := c.addVitals(d)
 	if changed && shen > 0 {
 		if err := c.sendVitals(v); err != nil {
-			c.log.Printf("[#%d] 消点扣神后下发 0x7B 失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 消点扣神后下发 0x7B 失败: %v", c.id, err)
 		}
 	}
 	return v, changed
@@ -366,7 +366,7 @@ func (c *Conn) sendVitalsBurst(v vitals) {
 	frames := vitalsBurstFrames(v)
 	for i, frame := range frames {
 		if err := c.send(cmdAttr7B, frame); err != nil {
-			c.log.Printf("[#%d] 补发精气神 0x7B 第 %d 帧失败: %v", c.id, i+1, err)
+			c.log.Errorf("[#%d] 补发精气神 0x7B 第 %d 帧失败: %v", c.id, i+1, err)
 		}
 	}
 }
@@ -374,7 +374,7 @@ func (c *Conn) sendVitalsBurst(v vitals) {
 func (c *Conn) sendLoginVitalsBurst() {
 	v := c.vSnapshot()
 	c.sendVitalsBurst(v)
-	c.log.Printf("[#%d] 登录 0x31 后补发精气神：%s（2×48B 全量 + 1×24B 当前）", c.id, describeVitals(v))
+	c.log.Debugf("[#%d] 登录 0x31 后补发精气神：%s（2×48B 全量 + 1×24B 当前）", c.id, describeVitals(v))
 }
 
 // sendLearnVitalsBurst 消点成功后回填当前值（文档 72 §21）。
@@ -391,7 +391,7 @@ func (c *Conn) sendLoginVitalsBurst() {
 func (c *Conn) sendLearnVitalsBurst() {
 	v := c.vSnapshot()
 	c.sendVitalsBurst(v)
-	c.log.Printf("[#%d] 消点上限帧后回填精气神：%s（2×48B 全量 + 1×24B 当前）", c.id, describeVitals(v))
+	c.log.Infof("[#%d] 消点上限帧后回填精气神：%s（2×48B 全量 + 1×24B 当前）", c.id, describeVitals(v))
 }
 
 // sendVitalsCaps 按真服格式下发四项上限：**每帧 0x7B 只带一个 attr（6 字节）**，共 4 帧。
@@ -455,10 +455,10 @@ func (c *Conn) applyLearnCaps(skill uint32, lvFrom, lvTo int) {
 	}
 
 	if err := c.sendVitalsCaps(v); err != nil {
-		c.log.Printf("[#%d] 消点提升上限后下发 0x7B 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 消点提升上限后下发 0x7B 失败: %v", c.id, err)
 		return
 	}
-	c.log.Printf("[#%d] 消点提升上限（%s，%d→%d 级）：精 %d 气 %d 神 %d 内力 %d，当前值不变 %s",
+	c.log.Infof("[#%d] 消点提升上限（%s，%d→%d 级）：精 %d 气 %d 神 %d 内力 %d，当前值不变 %s",
 		c.id, cfg.LearnCapSync, lvFrom, lvTo, v.JingMax, v.QiMax, v.ShenMax, v.NeiMax,
 		describeVitals(v))
 }

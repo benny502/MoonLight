@@ -61,8 +61,12 @@ const (
 
 const (
 	battleFxPlayerState = 0x23 // C1：玩家自己的 0xD7 → 0xEF ... 23
-	battleGridMin       = 4    // 四场真服 ack 的最小格坐标
-	battleGridMax       = 0x1B // 四场真服 ack 的最大格坐标 27
+	// battleFxEnemyState 是「敌方」状态码 16，对应官服真帧里 0xEF 的两个取值之一
+	// （另一档 10 是玩家自己）。私服在「空内力却用非基础武功」时发
+	// `0xEF <eid> 0x10` 并中断攻击（名门程序集.ecode:159 战斗扣内）。
+	battleFxEnemyState = 0x10
+	battleGridMin      = 4    // 四场真服 ack 的最小格坐标
+	battleGridMax      = 0x1B // 四场真服 ack 的最大格坐标 27
 )
 
 // battleGridRect 是本场合法战斗格矩形。
@@ -273,7 +277,7 @@ func (c *Conn) broadcastBattleMotion(baseX, baseY byte, primaryEID uint32) {
 		seq := c.nextBattleMotionSeq() + uint32(i)
 		x, y := motionPoint(baseX, baseY, seq)
 		if err := c.send(cmdBattleActD4, buildBattleActAck(u.EID, x, y)); err != nil {
-			c.log.Printf("[#%d] 0xD4 多怪位置广播失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 0xD4 多怪位置广播失败: %v", c.id, err)
 		}
 	}
 }
@@ -291,12 +295,12 @@ func handleBattleGridD9(c *Conn, args []byte) {
 	c.battleGridPool = pool
 	c.battleGridMaskSet = false // 换了棋盘就重新求掩码
 	c.mu.Unlock()
-	c.log.Printf("[#%d] 0xD9 战斗格坐标池：%d 组（真服不回包）", c.id, len(pool))
+	c.log.Debugf("[#%d] 0xD9 战斗格坐标池：%d 组（真服不回包）", c.id, len(pool))
 }
 
 // handleBattleInitD2 处理 C→S 0xD2（5B 初始化标记），真服无回包。
 func handleBattleInitD2(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 0xD2 战斗初始化标记 len=%d（真服不回包）", c.id, len(args))
+	c.log.Debugf("[#%d] 0xD2 战斗初始化标记 len=%d（真服不回包）", c.id, len(args))
 }
 
 // handleBattleDoneDB 处理 C→S 0xDB（1B 初始化结束），真服无回包。
@@ -315,12 +319,12 @@ func handleBattleDoneDB(c *Conn, args []byte) {
 
 	if pending && len(units) > 0 {
 		if err := c.send(cmdBattleRosterD5, buildBattleRoster(units)); err != nil {
-			c.log.Printf("[#%d] 0xDB 兜底发 0xD5 敌方名单失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 0xDB 兜底发 0xD5 敌方名单失败: %v", c.id, err)
 		} else {
-			c.log.Printf("[#%d] 0xDB 兜底：0xDA 未定稿，按刷怪表名册发 0xD5（%d 只）", c.id, len(units))
+			c.log.Debugf("[#%d] 0xDB 兜底：0xDA 未定稿，按刷怪表名册发 0xD5（%d 只）", c.id, len(units))
 		}
 	}
-	c.log.Printf("[#%d] 0xDB 战斗初始化结束 len=%d（真服不回包）", c.id, len(args))
+	c.log.Debugf("[#%d] 0xDB 战斗初始化结束 len=%d（真服不回包）", c.id, len(args))
 }
 
 // handleBattlePing83 处理 C→S 0x83：战后每 4 秒的心跳，真服无任何回包。

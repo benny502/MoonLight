@@ -82,7 +82,7 @@ const markJingchengWuguan uint32 = 50505
 // 与客户端左下角显示的坐标完全一致）。
 func handleMove06(c *Conn, args []byte) {
 	if len(args) < 8 {
-		c.log.Printf("[#%d] 移动报点 0x06 太短（%d 字节）", c.id, len(args))
+		c.log.Debugf("[#%d] 移动报点 0x06 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	x := uint16(args[0]) | uint16(args[1])<<8
@@ -215,7 +215,7 @@ func buildSkill70(skillID uint16, level uint16, exp uint32) []byte {
 // 逐项吻合，见 learn.go 顶部注释与 learn_test.go。0x5E u16@6（44→49）语义仍未定，不读、不依赖。
 func handleLearn5E(c *Conn, args []byte) {
 	if len(args) < 6 {
-		c.log.Printf("[#%d] 0x5E 消点包太短（%d 字节）", c.id, len(args))
+		c.log.Infof("[#%d] 0x5E 消点包太短（%d 字节）", c.id, len(args))
 		return
 	}
 	masterID := uint32(args[0]) | uint32(args[1])<<8
@@ -227,14 +227,14 @@ func handleLearn5E(c *Conn, args []byte) {
 	switch terr {
 	case nil:
 	case errNoSuchMaster:
-		c.log.Printf("[#%d] 0x5E 拒绝：无此师傅代码 %d（师傅.csv 查不到）", c.id, masterID)
+		c.log.Debugf("[#%d] 0x5E 拒绝：无此师傅代码 %d（师傅.csv 查不到）", c.id, masterID)
 		return
 	case errLearnWrongMap:
-		c.log.Printf("[#%d] 0x5E 拒绝：消点地图不对（师傅 %s 不在当前地图 %d）",
+		c.log.Infof("[#%d] 0x5E 拒绝：消点地图不对（师傅 %s 不在当前地图 %d）",
 			c.id, tgt.MasterName, c.lastMap)
 		return
 	default:
-		c.log.Printf("[#%d] 0x5E 拒绝：未知武功 %d（武学系数.csv 查不到，无法定上限）", c.id, skill)
+		c.log.Errorf("[#%d] 0x5E 拒绝：未知武功 %d（武学系数.csv 查不到，无法定上限）", c.id, skill)
 		return
 	}
 
@@ -253,11 +253,11 @@ func handleLearn5E(c *Conn, args []byte) {
 		pts = 1
 	}
 	if tgt.Limit > 0 && cur >= tgt.Limit {
-		c.log.Printf("[#%d] 0x5E 拒绝：%s 已达消点上限 %d 级", c.id, tgt.SkillName, tgt.Limit)
+		c.log.Infof("[#%d] 0x5E 拒绝：%s 已达消点上限 %d 级", c.id, tgt.SkillName, tgt.Limit)
 		return
 	}
 	if left < pts {
-		c.log.Printf("[#%d] 0x5E 拒绝：学习点数不足（剩 %d，要 %d）", c.id, left, pts)
+		c.log.Debugf("[#%d] 0x5E 拒绝：学习点数不足（剩 %d，要 %d）", c.id, left, pts)
 		return
 	}
 
@@ -294,14 +294,14 @@ func handleLearn5E(c *Conn, args []byte) {
 	p := buildSkill68(uint16(skill), uint16(next), uint32(expLeft), uint16(left),
 		uint16(clampInt(jing, 0, 0xFFFF)))
 	if err := c.send(0x68, p); err != nil {
-		c.log.Printf("[#%d] 回 0x68 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x68 失败: %v", c.id, err)
 		return
 	}
 	capSrc := "师傅课表"
 	if !tgt.Taught {
 		capSrc = "武学系数上限"
 	}
-	c.log.Printf("[#%d] 消点 %s（%d，上限 %d，%s）：投 %d 点 × 悟性 %d / 2 = 熟练度 +%d（系数 %.2f，%d 级需 %d）→ %d → %d 级，熟练度 %d，剩学习点数 %d",
+	c.log.Infof("[#%d] 消点 %s（%d，上限 %d，%s）：投 %d 点 × 悟性 %d / 2 = 熟练度 +%d（系数 %.2f，%d 级需 %d）→ %d → %d 级，熟练度 %d，剩学习点数 %d",
 		c.id, tgt.SkillName, skill, tgt.Limit, capSrc, pts, wis, gain, coef,
 		cur, skillNeedExpFor(skill, cur, coef), cur, next, expLeft, left)
 	if jCost == 0 && sCost == 0 {
@@ -315,10 +315,10 @@ func handleLearn5E(c *Conn, args []byte) {
 		// 21:22 真帧里当前值帧在上限帧之前发，客户端处理上限变化后把当前值清成 0，
 		// 直到 15s tick 重发才恢复。改为官服登录 #86/#87/#88 同款 2×48B 全量 + 24B 当前，
 		// 让「上限+当前」在同一帧原子到达，连发两遍做吞帧容错。
-		c.log.Printf("[#%d] 消点不扣精/神 %s（%s模型，投 %d 点）：精 %d 神 %d 不变",
+		c.log.Infof("[#%d] 消点不扣精/神 %s（%s模型，投 %d 点）：精 %d 神 %d 不变",
 			c.id, tgt.SkillName, costSrc, pts, ja.Jing, ja.Shen)
 	} else {
-		c.log.Printf("[#%d] 消点耗精 %s：精 %d → %d（-%d，%s模型，投 %d 点）神 %d → %d（-%d）",
+		c.log.Infof("[#%d] 消点耗精 %s：精 %d → %d（-%d，%s模型，投 %d 点）神 %d → %d（-%d）",
 			c.id, tgt.SkillName, jb.Jing, ja.Jing, jCost, costSrc, pts, jb.Shen, ja.Shen, sCost)
 	}
 
@@ -471,11 +471,11 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 	}
 	e, ok := setup.events.Get(mapID, int(ent))
 	if !ok {
-		c.log.Printf("[#%d] 事件表里没有 map=%d id=%d", c.id, mapID, ent)
+		c.log.Infof("[#%d] 事件表里没有 map=%d id=%d", c.id, mapID, ent)
 		return
 	}
 	if !e.Enabled {
-		c.log.Printf("[#%d] 事件 map=%d id=%d「%s」未启用，不触发", c.id, e.Key.MapID, e.Key.EventID, e.Name)
+		c.log.Infof("[#%d] 事件 map=%d id=%d「%s」未启用，不触发", c.id, e.Key.MapID, e.Key.EventID, e.Name)
 		return
 	}
 	// applyEvent 会直接写 evState 的 5 张 map（标记/物品/属性/武学），
@@ -488,11 +488,11 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 	text, changes := applyEventResult(c.evState, e)
 	c.mu.Unlock()
 	c.saveEventChanges(changes)
-	c.log.Printf("[#%d] 执行事件 map=%d id=%d「%s」→ %s", c.id, e.Key.MapID, e.Key.EventID, e.Name, text)
+	c.log.Infof("[#%d] 执行事件 map=%d id=%d「%s」→ %s", c.id, e.Key.MapID, e.Key.EventID, e.Name, text)
 
 	// 反馈走 0x14 sub=3（系统讯息，已实测可显示）
 	if err := c.sendPossessionChange(jyproto.DialogSubSystem, text); err != nil {
-		c.log.Printf("[#%d] 事件反馈发送失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 事件反馈发送失败: %v", c.id, err)
 	}
 }
 
@@ -521,7 +521,7 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	pos := buildSetPos08(mapID, x, y, flag)
 	_ = c.send(cmdSceneMark, []byte{0x02}) // 89(02) 场景切换开始
 	if err := c.send(cmdSetPos08, pos); err != nil {
-		c.log.Printf("[#%d] 回 0x08 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x08 失败: %v", c.id, err)
 		return
 	}
 	_ = c.send(0x3D, nil)
@@ -541,8 +541,15 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 		c.saveMap(mapID)
 		c.savePosition(mapID, x, y)
 	}
-	c.log.Printf("[#%d] 已下发落地序列：地图 %d (%d,%d) flag=0x%02X",
+	c.log.Debugf("[#%d] 已下发落地序列：地图 %d (%d,%d) flag=0x%02X",
 		c.id, mapID, x, y, flag)
+
+	// 进地图补发地上物品（私服 `进地图发地上物品封包`）：
+	// 落地序列（0x31 场景就绪）之后才能画地面物件，所以放最后。
+	// 顺序上 0x31 仍是「就绪」的收尾信号，这里发的都是同图物件，不改变其语义。
+	if n := c.sendGroundDrops(mapID); n > 0 {
+		c.log.Debugf("[#%d] 补发地上丢弃物 %d 件（地图 %d）", c.id, n, mapID)
+	}
 }
 
 // bounceBlocked 判断这次换图请求是不是「刚落地就想弹回上一张图」的振荡。
@@ -566,7 +573,7 @@ func (c *Conn) bounceBlocked(mp uint16) bool {
 // 选传送目的地后客户端就发它（例如古墓派：地图 4000，坐标 4872,1656）。
 func handleEnter08(c *Conn, args []byte) {
 	if len(args) < 11 {
-		c.log.Printf("[#%d] 落地请求 0x08 太短（%d 字节）", c.id, len(args))
+		c.log.Debugf("[#%d] 落地请求 0x08 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	mp := uint16(args[4]) | uint16(args[5])<<8
@@ -586,7 +593,7 @@ func handleEnter08(c *Conn, args []byte) {
 // 这条链路同时覆盖"走路到地图边界"和"点传送员"两种情况。
 func handleTeleport5D(c *Conn, args []byte) {
 	if len(args) < 6 {
-		c.log.Printf("[#%d] 换地图请求 0x5D 太短（%d 字节）", c.id, len(args))
+		c.log.Debugf("[#%d] 换地图请求 0x5D 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	mp := uint16(args[0]) | uint16(args[1])<<8
@@ -597,7 +604,7 @@ func handleTeleport5D(c *Conn, args []byte) {
 		flag = args[6] // 官服实测：0x08 的末字节就是这个
 	}
 	if c.bounceBlocked(mp) {
-		c.log.Printf("[#%d] 换图请求 0x5D → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
+		c.log.Infof("[#%d] 换图请求 0x5D → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
 		return
 	}
 	// 客户端会把同一个换图请求连发两次（实测间隔 120ms）。两次都回整串落地序列
@@ -610,7 +617,7 @@ func handleTeleport5D(c *Conn, args []byte) {
 	}
 	c.mu.Unlock()
 	if dup {
-		c.log.Printf("[#%d] 换图请求 0x5D → 地图 %d (%d,%d) 800ms 内重复，忽略", c.id, mp, x, y)
+		c.log.Infof("[#%d] 换图请求 0x5D → 地图 %d (%d,%d) 800ms 内重复，忽略", c.id, mp, x, y)
 		return
 	}
 	// 关菜单兜底：下发 NPC 菜单后 2 秒内，客户端可能因为「離開」而顺手发一次换图
@@ -619,7 +626,7 @@ func handleTeleport5D(c *Conn, args []byte) {
 	menuAgo := time.Since(c.menuSentAt)
 	c.mu.Unlock()
 	if !c.menuSentAt.IsZero() && menuAgo < 2*time.Second {
-		c.log.Printf("[#%d] 换图请求 0x5D → 地图 %d 被拦下（刚下发菜单 %v 前，疑似關菜單副作用）",
+		c.log.Infof("[#%d] 换图请求 0x5D → 地图 %d 被拦下（刚下发菜单 %v 前，疑似關菜單副作用）",
 			c.id, mp, menuAgo.Round(time.Millisecond))
 		return
 	}
@@ -641,7 +648,7 @@ func handleTeleport5D(c *Conn, args []byte) {
 // 结构 = u32 ? │ u16 地图 │ u16 x │ u16 y │ 尾……（地图/x/y 偏移与 0x08 一致）。
 func handleBoundary6F(c *Conn, args []byte) {
 	if len(args) < 10 {
-		c.log.Printf("[#%d] 换图请求 0x6F 太短（%d 字节）", c.id, len(args))
+		c.log.Infof("[#%d] 换图请求 0x6F 太短（%d 字节）", c.id, len(args))
 		return
 	}
 	mp := uint16(args[4]) | uint16(args[5])<<8
@@ -663,13 +670,13 @@ func handleBoundary6F(c *Conn, args []byte) {
 		c.mu.Lock()
 		c.battleFrom6F = true
 		c.mu.Unlock()
-		c.log.Printf("[#%d] 同图 0x6F（事件 %d，地图 %d 点 %d）：不回 0x08，等 0x30 进战斗",
+		c.log.Debugf("[#%d] 同图 0x6F（事件 %d，地图 %d 点 %d）：不回 0x08，等 0x30 进战斗",
 			c.id, ev, mp, x)
 		return
 	}
 
 	if c.bounceBlocked(mp) {
-		c.log.Printf("[#%d] 换图请求 0x6F → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
+		c.log.Infof("[#%d] 换图请求 0x6F → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
 		return
 	}
 	c.sendSceneEntry(mp, x, y, 0x01)
@@ -683,7 +690,7 @@ func handleBoundary6F(c *Conn, args []byte) {
 //   - 对话框正文由客户端本地按 id 查表渲染
 func handleClick71(c *Conn, args []byte) {
 	if err := c.send(cmdReply88, []byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00}); err != nil {
-		c.log.Printf("[#%d] 回 0x88 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x88 失败: %v", c.id, err)
 		return
 	}
 	// 载荷里带 4 字节实体 id 时，顺手查一次事件表（0x71 通常只有 2 字节）
@@ -793,7 +800,7 @@ func handleClick6B(c *Conn, args []byte) {
 	}
 	c.mu.Unlock()
 	if dup {
-		c.log.Printf("[#%d] 0x6B 载荷重复，忽略（页 %d）", c.id, req.PageID)
+		c.log.Debugf("[#%d] 0x6B 载荷重复，忽略（页 %d）", c.id, req.PageID)
 		return
 	}
 
@@ -808,7 +815,7 @@ func handleClick6B(c *Conn, args []byte) {
 	//   C→S 0x6B 页31(49) 层级0 列表=[] → S→C 0x7D len=2 payload=31 00
 	// 客户端收到零选项就**关闭对话框**。旧代码兜底成 [1,1]，客户端把这两个
 	// 假选项渲染成菜单，跳回拜师页（用户 18:24 实测截图）。选项数必须如实回显。
-	c.log.Printf("[#%d] 0x6B 选页：map=%d 页=%d 层级=%d 已走=%d 列表=%v → 选项 %v（原样回显，文档72 §34/§36）",
+	c.log.Debugf("[#%d] 0x6B 选页：map=%d 页=%d 层级=%d 已走=%d 列表=%v → 选项 %v（原样回显，文档72 §34/§36）",
 		c.id, req.MapID, req.PageID, req.Depth, req.PathN, req.List, opts)
 
 	// 官服在 0x6B 之后、0x7D 之前先发一条 0x82 状态=9。
@@ -821,7 +828,7 @@ func handleClick6B(c *Conn, args []byte) {
 	}
 
 	if err := c.send(cmdMenuAck7D, buildPage7D(replyPage, opts)); err != nil {
-		c.log.Printf("[#%d] 回 0x7D 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x7D 失败: %v", c.id, err)
 		return
 	}
 	c.mu.Lock()
@@ -874,11 +881,11 @@ func paidMarkOf(e *jyevents.Event) (uint32, bool) {
 func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	e, ok := eventByID(mapID, uint32(pageID))
 	if !ok {
-		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：事件表无此项，只回页面", c.id, mapID, pageID)
+		c.log.Infof("[#%d] 末级点击 map=%d 页=%d：事件表无此项，只回页面", c.id, mapID, pageID)
 		return
 	}
 	if !e.Enabled {
-		c.log.Printf("[#%d] 末级点击 map=%d 页=%d「%s」未启用", c.id, mapID, pageID, e.Name)
+		c.log.Infof("[#%d] 末级点击 map=%d 页=%d「%s」未启用", c.id, mapID, pageID, e.Name)
 		return
 	}
 
@@ -901,7 +908,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 
 	// 需要条件（拜师 = "无门派"、收费 = "金钱>=300"）在事件表里，逐条求值。
 	if ok, why := e.Check(jyevents.CondCtx{Money: int64(money), Marks: marks}); !ok {
-		c.log.Printf("[#%d] 末级点击 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
+		c.log.Infof("[#%d] 末级点击 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
 		// 排斥条件（"需要有某个标记才能进"）**不向客户端发滚动消息**。
 		// 客户端本来就会按标记翻对话树、自己给出对应提示；服务端再推一条
 		// 0x1A 只会多出一行与官服不同的系统消息（2026-12-06 用户要求）。
@@ -920,7 +927,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 旧版发的「已繳費，無需重複繳納。」是自造文本，官服没有，已删除。
 	// 本分支只作为账本侧的最后一道保险：即使客户端因状态不同步误发付款页，也只跳过扣款。
 	if markID, ok := paidMarkOf(e); ok && marks[markID] != 0 {
-		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：标记 %d 已存在，跳过重复收费（不发提示）",
+		c.log.Infof("[#%d] 末级点击 map=%d 页=%d：标记 %d 已存在，跳过重复收费（不发提示）",
 			c.id, mapID, pageID, markID)
 		return
 	}
@@ -928,7 +935,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 收费类事件（属:金钱:-300）原表没写条件，这里补一道：钱不够就不执行，
 	// 免得服务端账被扣成负数（客户端余额不会变，两边就对不上了）。
 	if need := moneyCost(e); need > 0 && money < need {
-		c.log.Printf("[#%d] 末级点击 map=%d 页=%d：需要 %d 两，现有 %d，拒绝",
+		c.log.Infof("[#%d] 末级点击 map=%d 页=%d：需要 %d 两，现有 %d，拒绝",
 			c.id, mapID, pageID, need, money)
 		c.sendSysText("【" + e.Name + "】需要 " + strconv.Itoa(need) + " 兩，你的銀兩不夠。")
 		return
@@ -955,7 +962,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 同一次事件里的标记/物品/属性分别落到各自保存入口，不做全量覆盖。
 	c.saveEventChanges(changes)
 
-	c.log.Printf("[#%d] 执行事件 map=%d 页=%d → %s（余 %d 两）", c.id, mapID, pageID, text, money)
+	c.log.Infof("[#%d] 执行事件 map=%d 页=%d → %s（余 %d 两）", c.id, mapID, pageID, text, money)
 	// 私服真机顺序：末级点击先来一条 0x7B（客户端靠它刷新金钱显示），
 	// 再走 0x14 sub=08 的持有物变更（金钱/标记），最后是事件文本。
 	_ = c.sendAttrRefresh(map[string]int{"金钱": money})
@@ -1002,20 +1009,20 @@ func (c *Conn) handle(p jyproto.Packet) {
 	if noisyCmds[p.Cmd] {
 		return // 心跳/同步包只进汇总，不再逐包打「未实现」
 	}
-	c.log.Printf("[#%d] 未实现 cmd=0x%02X（%d 字节）", c.id, p.Cmd, len(p.Payload))
+	c.log.Debugf("[#%d] 未实现 cmd=0x%02X（%d 字节）", c.id, p.Cmd, len(p.Payload))
 }
 
 // handleLogin 处理 cmd=0x01：账号 u32 LE + 校验 u32 LE + 口令 ASCII
 func handleLogin(c *Conn, args []byte) {
 	acc, chk, pw, err := jyproto.ParseLogin(args)
 	if err != nil {
-		c.log.Printf("[#%d] 登录包异常: %v", c.id, err)
+		c.log.Errorf("[#%d] 登录包异常: %v", c.id, err)
 		return
 	}
 
 	calc := jyproto.LoginChecksum(acc, []byte(pw))
 	if calc != chk {
-		c.log.Printf("[#%d] 登录校验不符：账号=%d 包里 0x%08X 算得 0x%08X",
+		c.log.Infof("[#%d] 登录校验不符：账号=%d 包里 0x%08X 算得 0x%08X",
 			c.id, acc, chk, calc)
 		c.sendReply(false)
 		return
@@ -1026,14 +1033,14 @@ func handleLogin(c *Conn, args []byte) {
 	c.account = acc
 	c.mu.Unlock()
 
-	c.log.Printf("[#%d] 登录校验通过：账号=%d", c.id, acc)
+	c.log.Infof("[#%d] 登录校验通过：账号=%d", c.id, acc)
 	c.sendReply(true)
 }
 
 // handleReady 处理 cmd=0x19（客户端准备就绪）。
 // 真实服务端的顺序：收到 0x19 之后才开始下发角色数据与场景初始化。
 func handleReady(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 客户端就绪，开始下发角色数据与场景", c.id)
+	c.log.Infof("[#%d] 客户端就绪，开始下发角色数据与场景", c.id)
 
 	c.loadPlayerState() // 必须先载入，0x1E 才会用上次的位置
 	// 标记本连接已进入游戏；存档不再靠这个标志放行，而是各变更域自行落盘。
@@ -1045,7 +1052,7 @@ func handleReady(c *Conn, args []byte) {
 	// 精气神/内力：0x1E 里是模板值，存档里的真实值要用 0x7B 追一次（vitals.go）
 	v := c.initVitals()
 	if err := c.sendVitals(v); err != nil {
-		c.log.Printf("[#%d] 登录下发精气神 0x7B 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 登录下发精气神 0x7B 失败: %v", c.id, err)
 	}
 	// 定时恢复（饱食度 → 精气神），见 regen.go
 	c.startVitalsTick()
@@ -1055,17 +1062,17 @@ func handleReady(c *Conn, args []byte) {
 
 	// 0x02 空载荷：客户端 handler 的循环立刻退出，等价于无操作
 	if err := c.send(cmdEntityStat, nil); err != nil {
-		c.log.Printf("[#%d] 发 0x02 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0x02 失败: %v", c.id, err)
 		return
 	}
 	// 0x89 sub=1 + u32（实证样本 F4 44 09 89 01 49 B2 01 00 → u32 = 0x1B249）
 	if err := c.send(cmdSceneMark, []byte{0x01, 0x49, 0xB2, 0x01, 0x00}); err != nil {
-		c.log.Printf("[#%d] 发 0x89 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0x89 失败: %v", c.id, err)
 		return
 	}
 	// 实证：F4 44 04 31（空参数）
 	if err := c.send(cmdSceneOK, nil); err != nil {
-		c.log.Printf("[#%d] 发 0x31 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0x31 失败: %v", c.id, err)
 	}
 	// 官服 17:49 登录抓包定案：S→C 0x31（场景就绪）后 32ms 连发两帧 48B 八项全量
 	// + 一帧 24B 当前值（#86/#87/#88），客户端 C→S 0x31 回包还要晚 424ms。
@@ -1086,7 +1093,7 @@ func (c *Conn) sendReply(ok bool) {
 		args = setup.replyOK
 	}
 	if err := c.send(jyproto.CmdLogin, args); err != nil {
-		c.log.Printf("[#%d] 回登录响应失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
 	}
 }
 
@@ -1102,7 +1109,7 @@ func handleClientInit(c *Conn, args []byte) {
 			ip = string(args[2 : 2+n])
 		}
 	}
-	c.log.Printf("[#%d] 客户端初始化完成 ip=%q", c.id, ip)
+	c.log.Infof("[#%d] 客户端初始化完成 ip=%q", c.id, ip)
 
 	// 强制落点：客户端有时不采纳 0x1E 里的坐标（用本地缓存的旧位置），
 	// 登录流程走完后再用 0x08 明确告诉它"你在哪"。
@@ -1113,7 +1120,7 @@ func handleClientInit(c *Conn, args []byte) {
 		c.sendSceneEntry(mp, px, py, 0x01)
 	} else {
 		// 存档没加载出来 → 客户端会停在本地缓存的 (0,0) 空地图上。
-		c.log.Printf("[#%d] 警告：存档位置是 0（未加载？），无法强制落点", c.id)
+		c.log.Errorf("[#%d] 警告：存档位置是 0（未加载？），无法强制落点", c.id)
 	}
 
 	// 灯笼装备表登录回填（文档 51 §1.6）：0x19 下发的 0x1E 已经解析完、
@@ -1185,7 +1192,7 @@ func (c *Conn) sendCharData() {
 
 	payload, err := buildCharPayload(name, title, mapID, x, y, money)
 	if err != nil {
-		c.log.Printf("[#%d] 构造角色数据失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 构造角色数据失败: %v", c.id, err)
 		return
 	}
 	// 学点/实战/杀气/名声/历练按存档绝对值写进 0x1E —— 私服就是这么做的
@@ -1202,10 +1209,10 @@ func (c *Conn) sendCharData() {
 		}
 		if len(attrPatch) > 0 {
 			if patched, err := patchCharAttrs(payload, attrPatch); err != nil {
-				c.log.Printf("[#%d] 0x1E 写入属性失败: %v", c.id, err)
+				c.log.Errorf("[#%d] 0x1E 写入属性失败: %v", c.id, err)
 			} else {
 				payload = patched
-				c.log.Printf("[#%d] 0x1E 写入属性：%s", c.id, describeAttrs(attrPatch))
+				c.log.Debugf("[#%d] 0x1E 写入属性：%s", c.id, describeAttrs(attrPatch))
 			}
 		}
 	}
@@ -1215,26 +1222,26 @@ func (c *Conn) sendCharData() {
 	// 官服模板物品区是写满的（1413 样本 90/90），所以这里是「插记录 + 加条数」，
 	// 载荷会变长 5 字节/条；其后所有字段都是距尾定位，插入安全。
 	if patched, n, err := patchCharDataMarks(payload, st); err != nil {
-		c.log.Printf("[#%d] 0x1E 写入标记失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 0x1E 写入标记失败: %v", c.id, err)
 	} else {
 		payload = patched
 		if n > 0 {
-			c.log.Printf("[#%d] 0x1E 物品区插入 %d 个存档标记（重登后客户端据此翻对话树，文档72 §35）", c.id, n)
+			c.log.Infof("[#%d] 0x1E 物品区插入 %d 个存档标记（重登后客户端据此翻对话树，文档72 §35）", c.id, n)
 		}
 	}
 	// 装备区：私服 0x1E 里本来就带这段，客户端装备栏吃它。
 	// 不写的话重登后「纸娃娃穿着、装备栏空着」，见 equipment.go 的 patchCharDataItemEquip。
 	// 必须放在标记之后——标记会撑长物品区，装备区起点随之后移。
 	if n, err := patchCharDataItemEquip(payload, st); err != nil {
-		c.log.Printf("[#%d] 0x1E 写入装备区失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 0x1E 写入装备区失败: %v", c.id, err)
 	} else if n > 0 {
-		c.log.Printf("[#%d] 0x1E 装备区写入 %d 件物品装备", c.id, n)
+		c.log.Debugf("[#%d] 0x1E 装备区写入 %d 件物品装备", c.id, n)
 	}
 	if err := c.send(cmdCharData, payload); err != nil {
-		c.log.Printf("[#%d] 发角色数据失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发角色数据失败: %v", c.id, err)
 		return
 	}
-	c.log.Printf("[#%d] 已下发角色数据：模板=%d字节 名称=%s 称号=%s 地图=%d 坐标=(%d,%d) 钱=%d（偏移0x27B）",
+	c.log.Debugf("[#%d] 已下发角色数据：模板=%d字节 名称=%s 称号=%s 地图=%d 坐标=(%d,%d) 钱=%d（偏移0x27B）",
 		c.id, len(payload), dispStr(string(name)), dispStr(string(title)), mapID, x, y, money)
 }
 
@@ -1259,7 +1266,7 @@ func dispStr(s string) string {
 // 我们照抄。参数（新密码）本身不校验，单机版随便填。
 func handlePasswd(c *Conn, args []byte) {
 	if err := c.send(cmdAck16, []byte{0x02}); err != nil {
-		c.log.Printf("[#%d] 回 0x16 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x16 失败: %v", c.id, err)
 	}
 }
 
@@ -1267,17 +1274,17 @@ func handlePasswd(c *Conn, args []byte) {
 // 官方时序：收到 0x14 后回第二个 0x16(01)。
 func handleAccount(c *Conn, args []byte) {
 	if err := c.send(cmdAck16, []byte{0x01}); err != nil {
-		c.log.Printf("[#%d] 回 0x16 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x16 失败: %v", c.id, err)
 		return
 	}
-	c.log.Printf("[#%d] 改密流程完成", c.id)
+	c.log.Infof("[#%d] 改密流程完成", c.id)
 }
 
 // handleInfo20 处理 cmd=0x20（客户端信息上报）。
 // 实证：官服回一个 0x25，参数 00。
 func handleInfo20(c *Conn, args []byte) {
 	if err := c.send(cmdAck25, []byte{0x00}); err != nil {
-		c.log.Printf("[#%d] 回 0x25 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x25 失败: %v", c.id, err)
 	}
 }
 
@@ -1288,17 +1295,27 @@ func handleInfo20(c *Conn, args []byte) {
 //	0x7D 只有 2 字节（N=0）时，客户端**不看 npcId**，而是把当前对话记录的行游标
 //	(obj+0x19ee4) +1，继续播下一行，直到某行要求等待（obj+0x19f01）。
 //	玩家按 ▶ → 客户端发 0x72 → 服务端必须回这条 N=0 的 0x7D，否则永远停在第一句。
+//
+// 与私服的差异（2026-12-08 查证）：
+// 私服 `窗口1程序集.ecode:880` 把 0x72 和 0x74/0x18/0x2A/0x24 归成一组，
+// 统一调 `目前未知()` → `_Lib0Cmd13()`，即**空操作、不回任何帧**，也没有对话游标状态。
+// 原因是私服从不下发「2 字节 0x7D」，它每页都发带选项的完整页，客户端不走游标分支。
+// 本服走的是逐行播模式（见 逆向分析-27），所以这里必须保留回包，不能照抄私服。
+//
+// 这个包在**登录握手**里也会出现（官服固定序列 0x24 → 0x72 → 0x1A，
+// 见 逆向分析-00 §登录序列、逆向分析-26），那时 lastDlgID 为 0，本函数什么都不做。
+// 这种情况**不记日志**：通用的 `C->S cmd=0x72` 那行已经记过了，多打一行「对话翻页」
+// 只会误导（用户 2026-12-08 明确要求去掉）。
 func handleDialogDone72(c *Conn, args []byte) {
 	c.mu.Lock()
 	dlgID := c.lastDlgID
 	c.mu.Unlock()
 	if dlgID == 0 {
-		c.log.Printf("[#%d] 0x72 对话翻页：没有待推进的对话", c.id)
 		return
 	}
 	adv := []byte{byte(dlgID), byte(dlgID >> 8)}
 	if err := c.send(cmdMenuAck7D, adv); err != nil {
-		c.log.Printf("[#%d] 翻页 0x7D 发送失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 翻页 0x7D 发送失败: %v", c.id, err)
 	}
 }
 
@@ -1349,7 +1366,7 @@ func (c *Conn) sendAck82(flag uint16) {
 	p[0], p[1], p[2], p[3] = byte(e), byte(e>>8), byte(e>>16), byte(e>>24)
 	p[4], p[5] = byte(flag), byte(flag>>8)
 	if err := c.send(cmdAck82, p); err != nil {
-		c.log.Printf("[#%d] 发 0x82 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0x82 失败: %v", c.id, err)
 	}
 }
 
@@ -1360,14 +1377,14 @@ func (c *Conn) sendPage(id uint16, opts []uint16, tag string) {
 		pkt = append(pkt, byte(o), byte(o>>8))
 	}
 	if err := c.send(cmdMenuAck7D, pkt); err != nil {
-		c.log.Printf("[#%d] 发页面 id=%d 失败: %v", c.id, id, err)
+		c.log.Errorf("[#%d] 发页面 id=%d 失败: %v", c.id, id, err)
 		return
 	}
 	c.mu.Lock()
 	c.menuSentAt = time.Now()
 	c.lastDlgID = id
 	c.mu.Unlock()
-	c.log.Printf("[#%d] 发对话页 0x7D（%s，id=%d，选项=%v）", c.id, tag, id, opts)
+	c.log.Infof("[#%d] 发对话页 0x7D（%s，id=%d，选项=%v）", c.id, tag, id, opts)
 }
 
 // sendDialogID 发「纯对话包」0x7D [id]（只有 2 字节，N=0）——
@@ -1375,13 +1392,13 @@ func (c *Conn) sendPage(id uint16, opts []uint16, tag string) {
 func (c *Conn) sendDialogID(id uint16, tag string) {
 	pkt := []byte{byte(id), byte(id >> 8)}
 	if err := c.send(cmdMenuAck7D, pkt); err != nil {
-		c.log.Printf("[#%d] 发对话 id=%d 失败: %v", c.id, id, err)
+		c.log.Errorf("[#%d] 发对话 id=%d 失败: %v", c.id, id, err)
 		return
 	}
 	c.mu.Lock()
 	c.menuSentAt = time.Now()
 	c.mu.Unlock()
-	c.log.Printf("[#%d] 发对话 0x7D（%s，id=%d，无选项）", c.id, tag, id)
+	c.log.Infof("[#%d] 发对话 0x7D（%s，id=%d，无选项）", c.id, tag, id)
 }
 
 // sendSysMsg 发一条系统讯息（0x14 副通道），自动做 Big5 规范化。
@@ -1412,11 +1429,11 @@ func (c *Conn) sendMarkGain(markID uint32) {
 	}
 	m := setup.tables.Marks[markID]
 	if m == nil || m.Name == "" {
-		c.log.Printf("[#%d] 标记 %d 在标记表里无名字，跳过 0x14 同步", c.id, markID)
+		c.log.Debugf("[#%d] 标记 %d 在标记表里无名字，跳过 0x14 同步", c.id, markID)
 		return
 	}
 	if err := c.sendPossessionChange(jyproto.DialogSubItemChange, "得到標記﹕"+m.Name); err != nil {
-		c.log.Printf("[#%d] 标记 %d 同步失败: %v", c.id, markID, err)
+		c.log.Errorf("[#%d] 标记 %d 同步失败: %v", c.id, markID, err)
 	}
 }
 
@@ -1449,7 +1466,7 @@ func (c *Conn) sendLoginMarks() {
 		c.sendMarkGain(id)
 	}
 	if len(ids) > 0 {
-		c.log.Printf("[#%d] 登录标记同步：遍历 %d 个已有标记（0x14 sub=08；无名字的表项会跳过）", c.id, len(ids))
+		c.log.Debugf("[#%d] 登录标记同步：遍历 %d 个已有标记（0x14 sub=08；无名字的表项会跳过）", c.id, len(ids))
 	}
 }
 

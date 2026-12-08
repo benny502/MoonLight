@@ -14,7 +14,6 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -143,11 +142,11 @@ func startNeedWatcher(dir string) {
 
 				rows, err := loadNeedTable(path)
 				if err != nil {
-					log.Printf("[升级阈值] 重载失败，继续用旧表（%d 行）：%v", needRowCount(), err)
+					systemErrorf("[升级阈值] 重载失败，继续用旧表（%d 行）：%v", needRowCount(), err)
 					continue
 				}
 				setNeeds(rows)
-				log.Printf("[升级阈值] 已热重载：%d 个实测点（无需重启，立即生效）", len(rows))
+				systemInfof("[升级阈值] 已热重载：%d 个实测点（无需重启，立即生效）", len(rows))
 			}
 		}()
 	})

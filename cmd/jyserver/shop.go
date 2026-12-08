@@ -68,9 +68,9 @@ func handleShop09(c *Conn, args []byte) {
 	if who == "" {
 		who = "内置默认"
 	}
-	c.log.Printf("[#%d] 商店 %d（%s）→ %d 件商品", c.id, shopID, who, len(list))
+	c.log.Infof("[#%d] 商店 %d（%s）→ %d 件商品", c.id, shopID, who, len(list))
 	if err := c.send(0x09, buildShopList09(list)); err != nil {
-		c.log.Printf("[#%d] 回 0x09 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x09 失败: %v", c.id, err)
 		return
 	}
 	_ = c.send(0x1B, nil) // 列表结束标记
@@ -81,7 +81,7 @@ func handleShop09(c *Conn, args []byte) {
 // handleBuy0A 处理 C→S 0x0A —— 购买。
 func handleBuy0A(c *Conn, args []byte) {
 	if len(args) < 8 {
-		c.log.Printf("[#%d] 购买 0x0A 太短: %s", c.id, jyproto.Hex(args))
+		c.log.Infof("[#%d] 购买 0x0A 太短: %s", c.id, jyproto.Hex(args))
 		return
 	}
 	itemID := binary.LittleEndian.Uint32(args)
@@ -96,7 +96,7 @@ func handleBuy0A(c *Conn, args []byte) {
 			break
 		}
 	}
-	c.log.Printf("[#%d] 购买请求 0x0A 物品=%d 数量=%d（标价 %d，在售=%v）",
+	c.log.Infof("[#%d] 购买请求 0x0A 物品=%d 数量=%d（标价 %d，在售=%v）",
 		c.id, itemID, want, price, found)
 
 	// 记账：写进事件状态（存档会持久化）
@@ -114,9 +114,9 @@ func handleBuy0A(c *Conn, args []byte) {
 	ack[0] = 0x03
 	binary.LittleEndian.PutUint32(ack[1:], itemID)
 	if err := c.send(0x0A, ack); err != nil {
-		c.log.Printf("[#%d] 回 0x0A 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x0A 失败: %v", c.id, err)
 		return
 	}
 	_ = c.send(0xB9, []byte{0x02, 0x94, 0x01, 0x08})
-	c.log.Printf("[#%d] 已回购买成功：物品 %d ×%d", c.id, itemID, want)
+	c.log.Infof("[#%d] 已回购买成功：物品 %d ×%d", c.id, itemID, want)
 }

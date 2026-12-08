@@ -162,32 +162,32 @@ func (c *Conn) sendSkillList() {
 	basics, advanced, skipped := splitSkillRows(skills, expOf, valid)
 
 	if len(advanced) > maxAdvancedSlots {
-		c.log.Printf("[#%d] 进阶武学 %d 门超过客户端 %d 槽，只下发前 %d 门（按等级降序）",
+		c.log.Infof("[#%d] 进阶武学 %d 门超过客户端 %d 槽，只下发前 %d 门（按等级降序）",
 			c.id, len(advanced), maxAdvancedSlots, maxAdvancedSlots)
 		advanced = advanced[:maxAdvancedSlots]
 	}
 	if len(basics) > maxBasicSlots {
-		c.log.Printf("[#%d] 基本武学 %d 门超过客户端 %d 槽，只下发前 %d 门",
+		c.log.Infof("[#%d] 基本武学 %d 门超过客户端 %d 槽，只下发前 %d 门",
 			c.id, len(basics), maxBasicSlots, maxBasicSlots)
 		basics = basics[:maxBasicSlots]
 	}
 
 	if len(advanced) > 0 {
 		if err := c.send(cmdSkillListAA, buildSkillListAA(advanced)); err != nil {
-			c.log.Printf("[#%d] 发 0xAA 武学列表失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 发 0xAA 武学列表失败: %v", c.id, err)
 		}
 	}
 	for _, r := range basics {
 		if err := c.send(0x70, buildSkill70(r.ID, r.Level, r.Exp)); err != nil {
-			c.log.Printf("[#%d] 发 0x70 技能 %d 失败: %v", c.id, r.ID, err)
+			c.log.Errorf("[#%d] 发 0x70 技能 %d 失败: %v", c.id, r.ID, err)
 			break
 		}
 	}
 	if len(advanced) > 0 || len(basics) > 0 {
-		c.log.Printf("[#%d] 已下发已学武学：进阶 %d 门（0xAA，%d 字节）、基本 %d 门（0x70）",
+		c.log.Debugf("[#%d] 已下发已学武学：进阶 %d 门（0xAA，%d 字节）、基本 %d 门（0x70）",
 			c.id, len(advanced), len(buildSkillListAA(advanced)), len(basics))
 	}
 	if len(skipped) > 0 {
-		c.log.Printf("[#%d] 武学列表跳过 %d 个非武学键：%v", c.id, len(skipped), skipped)
+		c.log.Infof("[#%d] 武学列表跳过 %d 个非武学键：%v", c.id, len(skipped), skipped)
 	}
 }

@@ -41,10 +41,10 @@ func (c *Conn) sendMarkItemIn(markID uint32) bool {
 	// 京城武馆标记 durability=200（L1 真帧第 5 字节 C8）。
 	// 与地面拾取共用 0x77 入口；stateDelta=0，标记状态由事件引擎按 mark 域落盘。
 	if err := c.sendItemIn(itemID, 200, 1, 0); err != nil {
-		c.log.Printf("[#%d] 标记 %d 入包 0x77 下发失败: %v", c.id, markID, err)
+		c.log.Errorf("[#%d] 标记 %d 入包 0x77 下发失败: %v", c.id, markID, err)
 		return false
 	}
-	c.log.Printf("[#%d] 标记 %d → 0x77 物品入包（itemID=%d 耐久=200 数量=1，文档72 §34）", c.id, markID, itemID)
+	c.log.Infof("[#%d] 标记 %d → 0x77 物品入包（itemID=%d 耐久=200 数量=1，文档72 §34）", c.id, markID, itemID)
 	return true
 }
 

@@ -191,7 +191,7 @@ func recomputeItemEquipStrengthLocked(c *Conn) {
 func handleEquipItem15(c *Conn, args []byte) {
 	pos, itemID, durability, ok := parseEquipItemArgs(args)
 	if !ok {
-		c.log.Printf("[#%d] 0x15 穿装备帧格式不对：%s", c.id, jyproto.Hex(args))
+		c.log.Errorf("[#%d] 0x15 穿装备帧格式不对：%s", c.id, jyproto.Hex(args))
 		return
 	}
 
@@ -207,7 +207,7 @@ func handleEquipItem15(c *Conn, args []byte) {
 
 	name := itemEquipSlotName(pos)
 	if have <= 0 {
-		c.log.Printf("[#%d] 拒绝穿装备：背包没有 %d（%s pos=%02X）", c.id, itemID, name, pos)
+		c.log.Infof("[#%d] 拒绝穿装备：背包没有 %d（%s pos=%02X）", c.id, itemID, name, pos)
 		return
 	}
 	// 同一件物品重穿：幂等处理，重发 0x17 而不是拒绝。
@@ -219,19 +219,19 @@ func handleEquipItem15(c *Conn, args []byte) {
 	// 重新走一次穿装备分支。
 	if occupied == itemID {
 		if err := c.send(cmdEquipAck17, buildEquipAck17(account, pos, itemID, durability)); err != nil {
-			c.log.Printf("[#%d] 重发 0x17（同物品幂等）失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 重发 0x17（同物品幂等）失败: %v", c.id, err)
 			return
 		}
-		c.log.Printf("[#%d] 穿装备幂等：%s %d 已在槽内，重发 0x17 让客户端重新渲染", c.id, name, itemID)
+		c.log.Infof("[#%d] 穿装备幂等：%s %d 已在槽内，重发 0x17 让客户端重新渲染", c.id, name, itemID)
 		return
 	}
 	if occupied != 0 {
-		c.log.Printf("[#%d] 拒绝穿装备：%s已有 %d，先脱再换（请求 %d）", c.id, name, occupied, itemID)
+		c.log.Infof("[#%d] 拒绝穿装备：%s已有 %d，先脱再换（请求 %d）", c.id, name, occupied, itemID)
 		return
 	}
 
 	if err := c.send(cmdEquipAck17, buildEquipAck17(account, pos, itemID, durability)); err != nil {
-		c.log.Printf("[#%d] 穿装备 0x17 应答失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 穿装备 0x17 应答失败: %v", c.id, err)
 		return
 	}
 
@@ -241,7 +241,7 @@ func handleEquipItem15(c *Conn, args []byte) {
 	}
 	if equippedItemIDLocked(c, pos) != 0 {
 		c.mu.Unlock()
-		c.log.Printf("[#%d] 穿装备并发冲突：%s已被占用", c.id, name)
+		c.log.Infof("[#%d] 穿装备并发冲突：%s已被占用", c.id, name)
 		return
 	}
 	c.evState.Attrs[itemEquipAttrKey(pos)] = int(itemID)
@@ -258,7 +258,7 @@ func handleEquipItem15(c *Conn, args []byte) {
 	c.mu.Unlock()
 	c.saveAttrs(changes)
 
-	c.log.Printf("[#%d] 穿装备：%s %d 耐久%d → 总武器强度 %d / 总防具强度 %d",
+	c.log.Infof("[#%d] 穿装备：%s %d 耐久%d → 总武器强度 %d / 总防具强度 %d",
 		c.id, name, itemID, durability, weapon, armor)
 }
 
@@ -269,7 +269,7 @@ func handleEquipItem15(c *Conn, args []byte) {
 // 避免把前导 01 当成头盔槽。
 func handleUnequipItem16(c *Conn, args []byte) {
 	if len(args) == 0 {
-		c.log.Printf("[#%d] 0x16 脱装备空包", c.id)
+		c.log.Infof("[#%d] 0x16 脱装备空包", c.id)
 		return
 	}
 
@@ -296,12 +296,12 @@ func handleUnequipItem16(c *Conn, args []byte) {
 	c.mu.Unlock()
 
 	if pos == 0 || itemID == 0 {
-		c.log.Printf("[#%d] 0x16 未找到已穿装备的槽：%s", c.id, jyproto.Hex(args))
+		c.log.Infof("[#%d] 0x16 未找到已穿装备的槽：%s", c.id, jyproto.Hex(args))
 		return
 	}
 
 	if err := c.send(cmdUnequipAck18, buildUnequipAck18(account, pos)); err != nil {
-		c.log.Printf("[#%d] 脱装备 0x18 应答失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 脱装备 0x18 应答失败: %v", c.id, err)
 		return
 	}
 
@@ -327,7 +327,7 @@ func handleUnequipItem16(c *Conn, args []byte) {
 	c.mu.Unlock()
 	c.saveAttrs(changes)
 
-	c.log.Printf("[#%d] 脱装备：%s %d → 总武器强度 %d / 总防具强度 %d",
+	c.log.Infof("[#%d] 脱装备：%s %d → 总武器强度 %d / 总防具强度 %d",
 		c.id, itemEquipSlotName(pos), itemID, weapon, armor)
 }
 
@@ -401,11 +401,11 @@ func (c *Conn) sendItemEquipOnLogin() {
 
 	for _, s := range slots {
 		if err := c.send(cmdEquipAck17, buildEquipAck17(account, s.pos, s.id, s.dur)); err != nil {
-			c.log.Printf("[#%d] 登录回填装备槽 %02X 物品 %d 失败: %v", c.id, s.pos, s.id, err)
+			c.log.Errorf("[#%d] 登录回填装备槽 %02X 物品 %d 失败: %v", c.id, s.pos, s.id, err)
 		}
 	}
 	if len(slots) > 0 {
-		c.log.Printf("[#%d] 登录回填物品装备：%d 槽（%s）", c.id, len(slots), formatItemEquipSlots(slots))
+		c.log.Infof("[#%d] 登录回填物品装备：%d 槽（%s）", c.id, len(slots), formatItemEquipSlots(slots))
 	}
 }
 

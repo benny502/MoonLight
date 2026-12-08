@@ -123,7 +123,7 @@ func (c *Conn) loadPlayerState() {
 	if setup.store != nil {
 		pl, ok, err := setup.store.Load(c.account)
 		if err != nil {
-			c.log.Printf("[#%d] 读 SQLite 失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 读 SQLite 失败: %v", c.id, err)
 		} else if ok {
 			_, hadLegacyStudy := pl.Attrs[attrStudyLegacy]
 			c.mu.Lock()
@@ -140,14 +140,14 @@ func (c *Conn) loadPlayerState() {
 				c.charTitle = pl.Title
 			}
 			c.mu.Unlock()
-			c.log.Printf("[#%d] 载入 SQLite 存档：地图 %d 坐标 (%d,%d) 标记 %d 物品 %d 武学 %d",
+			c.log.Infof("[#%d] 载入 SQLite 存档：地图 %d 坐标 (%d,%d) 标记 %d 物品 %d 武学 %d",
 				c.id, pl.Map, pl.X, pl.Y, len(pl.Marks), len(pl.Items), len(pl.Skills))
 			if hadLegacyStudy {
 				// 旧档两账合并：写回权威值 + 合并标记，再删旧键。标记保证删键失败时
 				// 下次登录也不会把旧值重复加一遍。
 				c.saveAttrs(map[string]int{attrStudyPoints: studyTotal, attrStudyMerged: 1})
 				c.saveError("学点旧键迁移", setup.store.DeleteKV(c.account, "attr", attrStudyLegacy))
-				c.log.Printf("[#%d] 学点旧账已合并到学习点数：%d", c.id, studyTotal)
+				c.log.Infof("[#%d] 学点旧账已合并到学习点数：%d", c.id, studyTotal)
 			}
 			return
 		}
@@ -155,7 +155,7 @@ func (c *Conn) loadPlayerState() {
 	// 退回旧 JSON
 	if sv, ok := loadSave(setup.saveDir, c.account); ok {
 		_, hadLegacyStudy := sv.Attrs[attrStudyLegacy]
-		c.log.Printf("[#%d] 载入 JSON 存档（旧格式）：地图 %d 坐标 (%d,%d)", c.id, sv.Map, sv.X, sv.Y)
+		c.log.Infof("[#%d] 载入 JSON 存档（旧格式）：地图 %d 坐标 (%d,%d)", c.id, sv.Map, sv.X, sv.Y)
 		var migratedState *jyevents.State
 		c.mu.Lock()
 		c.evState = sv.toState()
@@ -178,9 +178,9 @@ func (c *Conn) loadPlayerState() {
 		// 之后的变更全部走 SQLite 的增量入口，不再回写 JSON。
 		if setup.store != nil {
 			if err := setup.store.Save(stateToPlayer(c)); err != nil {
-				c.log.Printf("[#%d] JSON 存档迁移到 SQLite 失败: %v", c.id, err)
+				c.log.Errorf("[#%d] JSON 存档迁移到 SQLite 失败: %v", c.id, err)
 			} else {
-				c.log.Printf("[#%d] 旧 JSON 存档已迁移到 SQLite（之后不再写 JSON）", c.id)
+				c.log.Infof("[#%d] 旧 JSON 存档已迁移到 SQLite（之后不再写 JSON）", c.id)
 			}
 		}
 	}
@@ -200,6 +200,6 @@ func (c *Conn) persistPos(mapID, x, y uint16) {
 	c.lastPosSave = now
 	c.mu.Unlock()
 	if err := setup.store.SavePos(c.account, uint32(mapID), uint32(x), uint32(y)); err != nil {
-		c.log.Printf("[#%d] 实时存位置失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 实时存位置失败: %v", c.id, err)
 	}
 }

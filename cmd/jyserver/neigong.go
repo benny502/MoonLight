@@ -197,7 +197,7 @@ func (c *Conn) sendNeigongReply(v vitals, skill uint16, level int, exp int) erro
 func handleNeigong62(c *Conn, args []byte) {
 	req, ok := parseNeigong62(args)
 	if !ok {
-		c.log.Printf("[#%d] 0x62 修炼内功包太短（%d 字节，官服样本 6）", c.id, len(args))
+		c.log.Debugf("[#%d] 0x62 修炼内功包太短（%d 字节，官服样本 6）", c.id, len(args))
 		return
 	}
 
@@ -205,13 +205,13 @@ func handleNeigong62(c *Conn, args []byte) {
 	if !has {
 		// 官服在「没有指定内功」时是否静默还没抓到样本（文档 64 §五 待验），
 		// 先按「不猜」处理：只记日志，一帧不发，行为与旧版一致。
-		c.log.Printf("[#%d] 0x62 修炼内功：type=%d 内功=%d，但灯笼里没有「心」类装备 → 静默（待验）",
+		c.log.Debugf("[#%d] 0x62 修炼内功：type=%d 内功=%d，但灯笼里没有「心」类装备 → 静默（待验）",
 			c.id, req.Type, req.Inner)
 		return
 	}
 	name := skillNameOf(uint32(skill))
 	if cfg.NeigongReply == "off" {
-		c.log.Printf("[#%d] 0x62 修炼内功：%s（%d），neigong_reply=off → 不回包", c.id, name, skill)
+		c.log.Debugf("[#%d] 0x62 修炼内功：%s（%d），neigong_reply=off → 不回包", c.id, name, skill)
 		return
 	}
 
@@ -247,11 +247,11 @@ func handleNeigong62(c *Conn, args []byte) {
 
 	v := c.vSnapshot()
 	if err := c.sendNeigongReply(v, skill, next, expLeft); err != nil {
-		c.log.Printf("[#%d] 0x62 修炼内功回包失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 0x62 修炼内功回包失败: %v", c.id, err)
 		return
 	}
 
-	c.log.Printf("[#%d] 0x62 修炼内功：type=%d 内功编号=%d → %s（%d）%d 级 熟练度 %d/%d（系数 %.2f）；"+
+	c.log.Debugf("[#%d] 0x62 修炼内功：type=%d 内功编号=%d → %s（%d）%d 级 熟练度 %d/%d（系数 %.2f）；"+
 		"回 0x7B气→0x76(%d/0)→0x7B四项→0x6F(气%d 内力%d/%d)→0x80；精%d 气%d 神%d",
 		c.id, req.Type, req.Inner, name, skill, next, expLeft, skillNeedExpFor(uint32(skill), next, coef), coef,
 		neigong76First(v.NeiMax), v.Qi, v.Nei, v.NeiMax, v.Jing, v.Qi, v.Shen)

@@ -208,15 +208,15 @@ func (c *Conn) spawnBattleUnits() []battleUnit {
 	if cfg.SpawnTableOn && len(currentSpawns()) > 0 {
 		if mob, n, ok := pickSpawn(mapID, point); ok {
 			if cfg.PreferSceneEIDs && !isSpawnAuthorityMap(mapID) {
-				c.log.Printf("[#%d] 预置刷怪表候选 map=%d point=%d → mob=%d ×%d（%s）；非权威图，等 0xDA 按场景怪 eid 定稿",
+				c.log.Infof("[#%d] 预置刷怪表候选 map=%d point=%d → mob=%d ×%d（%s）；非权威图，等 0xDA 按场景怪 eid 定稿",
 					c.id, mapID, point, mob, n, spawnMobName(mob))
 			} else {
-				c.log.Printf("[#%d] 刷怪表命中 map=%d point=%d → mob=%d ×%d（%s）",
+				c.log.Infof("[#%d] 刷怪表命中 map=%d point=%d → mob=%d ×%d（%s）",
 					c.id, mapID, point, mob, n, spawnMobName(mob))
 			}
 			return c.makeBattleUnits(mob, n)
 		}
-		c.log.Printf("[#%d] 刷怪表未覆盖 map=%d point=%d（from6F=%v），回落默认怪",
+		c.log.Infof("[#%d] 刷怪表未覆盖 map=%d point=%d（from6F=%v），回落默认怪",
 			c.id, mapID, point, from6F)
 	}
 
@@ -368,7 +368,7 @@ func handleBattleStart30(c *Conn, args []byte) {
 		return
 	}
 	if len(args) < 22 {
-		c.log.Printf("[#%d] 0x30 进战斗长度异常 %d（需 ≥22），忽略", c.id, len(args))
+		c.log.Errorf("[#%d] 0x30 进战斗长度异常 %d（需 ≥22），忽略", c.id, len(args))
 		return
 	}
 	target := binary.LittleEndian.Uint32(args[0:4])
@@ -391,22 +391,22 @@ func handleBattleStart30(c *Conn, args []byte) {
 	}
 	c.mu.Unlock()
 	if len(args) < 18 || len(args) > 32 {
-		c.log.Printf("[#%d] 0x30 长度 %d 非真战斗形态（27B），不取 arandseed；本场 0xD4 走矩形兜底",
+		c.log.Debugf("[#%d] 0x30 长度 %d 非真战斗形态（27B），不取 arandseed；本场 0xD4 走矩形兜底",
 			c.id, len(args))
 	}
 
 	if err := c.send(cmdBattleStartAckD1, buildBattleStartAckD1(handle, target, args[4:22])); err != nil {
-		c.log.Printf("[#%d] 回 0xD1 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0xD1 失败: %v", c.id, err)
 	}
 	if err := c.send(cmdAck82, buildStatus82(c.account, battleStatusFighting)); err != nil {
-		c.log.Printf("[#%d] 回 0x82(战斗中) 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x82(战斗中) 失败: %v", c.id, err)
 	}
 	if cfg.BattleOpenDD {
 		if err := c.send(cmdBattleOpenDD, buildBattleOpenDD(c.account, uint32(v.Qi))); err != nil {
-			c.log.Printf("[#%d] 回 0xDD 失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 回 0xDD 失败: %v", c.id, err)
 		}
 	} else if err := c.send(cmdBattleOpenDC, buildBattleOpenDC(c.account, uint32(v.Qi))); err != nil {
-		c.log.Printf("[#%d] 回 0xDC 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0xDC 失败: %v", c.id, err)
 	}
 
 	mapx := binary.LittleEndian.Uint32(args[10:14])
@@ -445,7 +445,7 @@ func handleBattleStart30(c *Conn, args []byte) {
 	if from6F {
 		path = "NPC 对话式切磋（前置 0x6F）"
 	}
-	c.log.Printf("[#%d] 进入战斗（%s）：目标 eid=0x%08X 当前气血 %d 地图 %d（不换图）",
+	c.log.Infof("[#%d] 进入战斗（%s）：目标 eid=0x%08X 当前气血 %d 地图 %d（不换图）",
 		c.id, path, target, v.Qi, mapAtBattle)
 }
 
@@ -455,12 +455,12 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 		return
 	}
 	if !c.battleIsActive() {
-		c.log.Printf("[#%d] 0xE3 但本连接不在战斗态，忽略", c.id)
+		c.log.Debugf("[#%d] 0xE3 但本连接不在战斗态，忽略", c.id)
 		return
 	}
 	ally := []battleUnit{{EID: c.account, Tag: battleTagAlly}}
 	if err := c.send(cmdBattleRosterD5, buildBattleRoster(ally)); err != nil {
-		c.log.Printf("[#%d] 回 0xD5 我方名单失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0xD5 我方名单失败: %v", c.id, err)
 	}
 	units := c.spawnBattleUnits()
 
@@ -489,19 +489,19 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 		c.mu.Lock()
 		c.battleEnemyD5Pend = true
 		c.mu.Unlock()
-		c.log.Printf("[#%d] 参战名单：我方 1 / 敌方延后（非权威图 map=%d，等 0xDA 定稿后只发一次；预置刷怪表 %d 只 eid=%s）",
+		c.log.Debugf("[#%d] 参战名单：我方 1 / 敌方延后（非权威图 map=%d，等 0xDA 定稿后只发一次；预置刷怪表 %d 只 eid=%s）",
 			c.id, mapID, len(units), formatEIDs(eids))
 		return
 	}
 
 	if err := c.send(cmdBattleRosterD5, buildBattleRoster(units)); err != nil {
-		c.log.Printf("[#%d] 回 0xD5 敌方名单失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0xD5 敌方名单失败: %v", c.id, err)
 	}
 	c.mu.Lock()
 	c.battleEnemyD5Pend = false
 	c.mu.Unlock()
 
-	c.log.Printf("[#%d] 参战名单：我方 1 / 敌方 %d（mob=%d，eid=%s）",
+	c.log.Infof("[#%d] 参战名单：我方 1 / 敌方 %d（mob=%d，eid=%s）",
 		c.id, len(units), units[0].MobID, formatEIDs(eids))
 }
 
@@ -519,7 +519,7 @@ func handleBattleActD4(c *Conn, args []byte) {
 		return
 	}
 	if len(args) < 6 {
-		c.log.Printf("[#%d] 0xD4 攻击长度异常 %d，忽略", c.id, len(args))
+		c.log.Errorf("[#%d] 0xD4 攻击长度异常 %d，忽略", c.id, len(args))
 		return
 	}
 	eid := binary.LittleEndian.Uint32(args[0:4])
@@ -558,15 +558,15 @@ func handleBattleActD4(c *Conn, args []byte) {
 	// 强行夹进去会把正确坐标改错，怪就贴到地图边上。只有显式开 battle_grid_rect_clamp 才钳。
 	if cfg.BattleGridRectClamp {
 		if cx, cy := rect.clamp(x, true), rect.clamp(y, false); cx != x || cy != y {
-			c.log.Printf("[#%d] 0xD4 ack 格越出 0xD9 矩形 x%d..%d/y%d..%d，按配置钳位 (%d,%d)→(%d,%d)",
+			c.log.Debugf("[#%d] 0xD4 ack 格越出 0xD9 矩形 x%d..%d/y%d..%d，按配置钳位 (%d,%d)→(%d,%d)",
 				c.id, rect.loX, rect.hiX, rect.loY, rect.hiY, x, y, cx, cy)
 			x, y = cx, cy
 		}
 	}
 	if err := c.send(cmdBattleActD4, buildBattleActAck(eid, x, y)); err != nil {
-		c.log.Printf("[#%d] 回 0xD4 ack 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0xD4 ack 失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) XOR 掩码 %d(%s) → ack 格(%d,%d)",
+	c.log.Debugf("[#%d] 0xD4 攻击：目标 eid=0x%08X 请求格(%d,%d) XOR 掩码 %d(%s) → ack 格(%d,%d)",
 		c.id, eid, args[4], args[5], mask, source, x, y)
 	c.broadcastBattleMotion(x, y, eid)
 }
@@ -576,7 +576,7 @@ func handleBattleActD4(c *Conn, args []byte) {
 // 四场真服样本对 0xD3 **无任何 S→C 回包**（含 10:11 单怪场的 2 条）。
 // 11-30 首版借 0xD3 驱动位置广播属误判，已撤回；这里只记诊断日志。
 func handleBattleMiscD3(c *Conn, args []byte) {
-	c.log.Printf("[#%d] 0xD3 len=%d（格坐标上报，真服不回包）", c.id, len(args))
+	c.log.Debugf("[#%d] 0xD3 len=%d（格坐标上报，真服不回包）", c.id, len(args))
 }
 
 // handleBattleFleeF9 处理 C→S 0xF9：主动认输。回 01 并标记离场结果码 02。
@@ -588,9 +588,9 @@ func handleBattleFleeF9(c *Conn, args []byte) {
 	c.battleSurrendered = true
 	c.mu.Unlock()
 	if err := c.send(cmdBattleFleeF9, []byte{0x01}); err != nil {
-		c.log.Printf("[#%d] 回 0xF9 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0xF9 失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 战斗认输（0xF9）", c.id)
+	c.log.Infof("[#%d] 战斗认输（0xF9）", c.id)
 }
 
 // handleBattleLeaveE5 处理 C→S 0xE5：离场四连。
@@ -628,17 +628,17 @@ func handleBattleLeaveE5(c *Conn, args []byte) {
 		code = 0x02
 	}
 	if err := c.send(cmdBattleResult81, []byte{code}); err != nil {
-		c.log.Printf("[#%d] 回 0x81 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x81 失败: %v", c.id, err)
 	}
 	if err := c.send(cmdAck82, buildStatus82(c.account, battleStatusNormal)); err != nil {
-		c.log.Printf("[#%d] 回 0x82(常态) 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0x82(常态) 失败: %v", c.id, err)
 	}
 	if err := c.send(cmdBattleLeaveE6, buildBattleLeaveE6(c.account)); err != nil {
-		c.log.Printf("[#%d] 回 0xE6 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 回 0xE6 失败: %v", c.id, err)
 	}
 	v := c.vSnapshot()
 	if err := c.send(cmdAttr7B, buildAttrAck7B(AttrEntry{ID: AttrIDQi, Value: int64(v.Qi)})); err != nil {
-		c.log.Printf("[#%d] 离场下发 0x7B 气血失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 离场下发 0x7B 气血失败: %v", c.id, err)
 	}
-	c.log.Printf("[#%d] 离开战斗：结果码 0x%02X，当前气血 %d（地图未变）", c.id, code, v.Qi)
+	c.log.Infof("[#%d] 离开战斗：结果码 0x%02X，当前气血 %d（地图未变）", c.id, code, v.Qi)
 }

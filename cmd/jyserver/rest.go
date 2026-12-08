@@ -50,7 +50,7 @@ func restStage5F(stage byte, money int) []byte {
 // handleRest57 处理 C→S 0x57 —— 客栈住店的三步请求。
 func handleRest57(c *Conn, args []byte) {
 	if len(args) < 1 {
-		c.log.Printf("[#%d] 0x57 空包，忽略", c.id)
+		c.log.Debugf("[#%d] 0x57 空包，忽略", c.id)
 		return
 	}
 	switch args[0] {
@@ -63,19 +63,19 @@ func handleRest57(c *Conn, args []byte) {
 	default:
 		// 不当成询价兜底：0x57 大概是个通用的「NPC 服务请求」，
 		// 未知步骤乱回 0x8B 会让客户端弹错误的对话框，只记日志。
-		c.log.Printf("[#%d] 0x57 未知步骤 %02X（%d 字节），忽略", c.id, args[0], len(args))
+		c.log.Debugf("[#%d] 0x57 未知步骤 %02X（%d 字节），忽略", c.id, args[0], len(args))
 	}
 }
 
 // restAsk 第一步：回 0x8B，客户端据此弹出「要住店吗」。
 func (c *Conn) restAsk() {
-	c.log.Printf("[#%d] 客栈询价：房钱 %d，现有 %d", c.id, cfg.RestFee, c.curMoney())
+	c.log.Infof("[#%d] 客栈询价：房钱 %d，现有 %d", c.id, cfg.RestFee, c.curMoney())
 	_ = c.send(cmdRestAsk8B, []byte{0x01, 0x00, 0x00, 0x00})
 }
 
 // restBegin 第二步：回 0x5F 01，客户端据此放黑幕过场。
 func (c *Conn) restBegin() {
-	c.log.Printf("[#%d] 客栈开始过夜（房钱 %d）", c.id, cfg.RestFee)
+	c.log.Infof("[#%d] 客栈开始过夜（房钱 %d）", c.id, cfg.RestFee)
 	_ = c.send(cmdRestNight5F, restStage5F(1, cfg.RestFee))
 }
 
@@ -96,7 +96,7 @@ func (c *Conn) restSettle() {
 	if !cfg.RestEnabled {
 		_ = c.send(cmdRestNight5F, restStage5F(2, left))
 		c.sendSysMsg("客栈还没开门，改日再来。")
-		c.log.Printf("[#%d] 客栈休息被拒：配置未开启", c.id)
+		c.log.Infof("[#%d] 客栈休息被拒：配置未开启", c.id)
 		return
 	}
 
@@ -104,7 +104,7 @@ func (c *Conn) restSettle() {
 		if left < cfg.RestFee {
 			_ = c.send(cmdRestNight5F, restStage5F(2, left))
 			c.sendSysMsg(fmt.Sprintf("住一晚要 %d 两，你的钱不够。", cfg.RestFee))
-			c.log.Printf("[#%d] 客栈休息被拒：钱不足（%d < %d）", c.id, left, cfg.RestFee)
+			c.log.Infof("[#%d] 客栈休息被拒：钱不足（%d < %d）", c.id, left, cfg.RestFee)
 			return
 		}
 		left = c.spendMoney(cfg.RestFee)
@@ -115,10 +115,10 @@ func (c *Conn) restSettle() {
 	c.refillFoodWater()
 	nv, _ := c.setVitalsFull()
 	if err := c.sendVitals(nv); err != nil {
-		c.log.Printf("[#%d] 客栈休息下发 0x7B 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 客栈休息下发 0x7B 失败: %v", c.id, err)
 	}
 	_ = c.send(cmdRestNight5F, restStage5F(2, left))
 
 	c.sendSysMsg("你在客栈歇了一晚，精神全恢复了。")
-	c.log.Printf("[#%d] 客栈休息：房钱 %d，余 %d，%s", c.id, cfg.RestFee, left, describeVitals(nv))
+	c.log.Infof("[#%d] 客栈休息：房钱 %d，余 %d，%s", c.id, cfg.RestFee, left, describeVitals(nv))
 }

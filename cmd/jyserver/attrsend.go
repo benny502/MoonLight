@@ -225,7 +225,7 @@ const cmdAttr7B = 0x7B
 func (c *Conn) sendAttrRefresh(attrs map[string]int) error {
 	entries, unknown := attrsTo7B(attrs)
 	if len(unknown) > 0 {
-		c.log.Printf("[#%d] 0x7B 跳过未定义 attr id 的属性：%s", c.id, strings.Join(unknown, ","))
+		c.log.Debugf("[#%d] 0x7B 跳过未定义 attr id 的属性：%s", c.id, strings.Join(unknown, ","))
 	}
 	if len(entries) == 0 {
 		return nil
@@ -233,7 +233,7 @@ func (c *Conn) sendAttrRefresh(attrs map[string]int) error {
 	if err := c.send(cmdAttr7B, buildAttrAck7B(entries...)); err != nil {
 		return fmt.Errorf("下发 0x7B: %w", err)
 	}
-	c.log.Printf("[#%d] 属性刷新 0x7B（%d 条）：%s", c.id, len(entries), describeAttrs(attrs))
+	c.log.Infof("[#%d] 属性刷新 0x7B（%d 条）：%s", c.id, len(entries), describeAttrs(attrs))
 	return nil
 }
 
@@ -268,10 +268,10 @@ func (c *Conn) sendLoginScoreBurst() {
 		return
 	}
 	if err := c.sendAttrRefresh(attrs); err != nil {
-		c.log.Printf("[#%d] 登录补发成绩 0x7B 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 登录补发成绩 0x7B 失败: %v", c.id, err)
 		return
 	}
-	c.log.Printf("[#%d] 登录补发成绩（客户端「得到」弹窗的基准值）：%s", c.id, describeAttrs(attrs))
+	c.log.Infof("[#%d] 登录补发成绩（客户端「得到」弹窗的基准值）：%s", c.id, describeAttrs(attrs))
 }
 
 // sendAttrChange 把 evState.Attrs 中的属性写进 0x1E 载荷并整包重发。
@@ -304,7 +304,7 @@ func (c *Conn) sendAttrChange(attrs map[string]int) error {
 	if err := c.send(cmdCharData, payload); err != nil {
 		return fmt.Errorf("下发 0x1E: %w", err)
 	}
-	c.log.Printf("[#%d] 属性变更下发 0x1E（%d 字节）：%s", c.id, len(payload), describeAttrs(attrs))
+	c.log.Debugf("[#%d] 属性变更下发 0x1E（%d 字节）：%s", c.id, len(payload), describeAttrs(attrs))
 	return nil
 }
 
@@ -406,7 +406,7 @@ func (c *Conn) sendItemChange(items map[int]int, tables *jydata.Tables) error {
 	if err := c.sendPossessionChange(jyproto.DialogSubSystem, text); err != nil {
 		return err
 	}
-	c.log.Printf("[#%d] 物品变更反馈: %s", c.id, text)
+	c.log.Infof("[#%d] 物品变更反馈: %s", c.id, text)
 	return nil
 }
 

@@ -152,7 +152,7 @@ func (c *Conn) saveError(domain string, err error) {
 	if err == nil || c.log == nil {
 		return
 	}
-	c.log.Printf("[#%d] 增量存档失败（%s）: %v", c.id, domain, err)
+	c.log.Errorf("[#%d] 增量存档失败（%s）: %v", c.id, domain, err)
 }
 
 // intKVChanges 把 int 键的状态变更转成存储层变更；val<=0 视为删除。

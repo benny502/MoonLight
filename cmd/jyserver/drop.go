@@ -53,7 +53,7 @@ func (c *Conn) dropForKills(eids []uint32) {
 		mobID := c.mobForEID(eid)
 		d := setup.tables.Drops[mobID]
 		if d == nil {
-			c.log.Printf("[#%d] 掉落：eid=0x%08x 未找到 mob=%d 的掉落表，跳过", c.id, eid, mobID)
+			c.log.Debugf("[#%d] 掉落：eid=0x%08x 未找到 mob=%d 的掉落表，跳过", c.id, eid, mobID)
 			continue
 		}
 		for _, item := range d.Slots {
@@ -169,7 +169,7 @@ func (c *Conn) groundGet(x, y byte) (uint16, bool) {
 // sendDropShow 发 S→C 0xE4：物品出现在地面（x, y, itemID:u16）。
 func (c *Conn) sendDropShow(x, y byte, itemID uint16) {
 	if err := c.send(cmdDropShowE4, buildDropShow(x, y, itemID)); err != nil {
-		c.log.Printf("[#%d] 发 0xE4 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0xE4 失败: %v", c.id, err)
 	}
 }
 
@@ -239,18 +239,18 @@ func (c *Conn) pickUp(itemID uint16, x, y byte, auto bool) {
 
 	dura := itemDurability(itemID)
 	if err := c.sendItemIn(itemID, dura, 1, 1); err != nil {
-		c.log.Printf("[#%d] 发 0x77 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0x77 失败: %v", c.id, err)
 	}
 	if err := c.send(cmdDropGoneE8, buildDropGone(jyid, x, y)); err != nil {
-		c.log.Printf("[#%d] 发 0xE8 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0xE8 失败: %v", c.id, err)
 	}
 	if auto && !cfg.PickupSilent {
 		c.sendSysText("VIP自動撿寶﹗")
 	}
 	if auto {
-		c.log.Printf("[#%d] 拾取（自动）：item=%d (%d,%d) 耐久=%d", c.id, itemID, x, y, dura)
+		c.log.Infof("[#%d] 拾取（自动）：item=%d (%d,%d) 耐久=%d", c.id, itemID, x, y, dura)
 	} else {
-		c.log.Printf("[#%d] 拾取（手动）：item=%d (%d,%d) 耐久=%d", c.id, itemID, x, y, dura)
+		c.log.Infof("[#%d] 拾取（手动）：item=%d (%d,%d) 耐久=%d", c.id, itemID, x, y, dura)
 	}
 }
 
@@ -277,14 +277,14 @@ func (c *Conn) sendSysText(s string) {
 	// 这里必须先简→繁，否则整条 0x1A 系统提示会被丢弃（21:23 实测报错）。
 	b, err := jyproto.ToBig5(jyproto.SanitizeForBig5(s))
 	if err != nil {
-		c.log.Printf("[#%d] 0x1A 文本转 Big5 失败：%v", c.id, err)
+		c.log.Errorf("[#%d] 0x1A 文本转 Big5 失败：%v", c.id, err)
 		return
 	}
 	p := make([]byte, 0, len(b)+1)
 	p = append(p, sysTextPrefix)
 	p = append(p, b...)
 	if err := c.send(cmdSysText1A, p); err != nil {
-		c.log.Printf("[#%d] 发 0x1A 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 发 0x1A 失败: %v", c.id, err)
 	}
 }
 
@@ -294,13 +294,13 @@ func (c *Conn) sendSysText(s string) {
 // 所以长度不是 2 的一律忽略（S→C 同号但方向不同，不会走到这里）。
 func handlePickupE4(c *Conn, args []byte) {
 	if len(args) != 2 {
-		c.log.Printf("[#%d] 0xE4 上行长度 %d 非拾取请求，忽略", c.id, len(args))
+		c.log.Debugf("[#%d] 0xE4 上行长度 %d 非拾取请求，忽略", c.id, len(args))
 		return
 	}
 	x, y := args[0], args[1]
 	itemID, ok := c.groundGet(x, y)
 	if !ok {
-		c.log.Printf("[#%d] 拾取 (%d,%d)：该格没有物品", c.id, x, y)
+		c.log.Infof("[#%d] 拾取 (%d,%d)：该格没有物品", c.id, x, y)
 		return
 	}
 	c.pickUp(itemID, x, y, false)
@@ -317,11 +317,11 @@ func handleVipToggleC7(c *Conn, args []byte) {
 	on := c.vipAuto
 	c.mu.Unlock()
 	if on {
-		c.log.Printf("[#%d] 自动拾取：开启", c.id)
+		c.log.Infof("[#%d] 自动拾取：开启", c.id)
 		c.sendSysText("開啟VIP功能﹗")
 		return
 	}
-	c.log.Printf("[#%d] 自动拾取：暂停", c.id)
+	c.log.Infof("[#%d] 自动拾取：暂停", c.id)
 	c.sendSysText("暫停VIP功能﹗")
 }
 

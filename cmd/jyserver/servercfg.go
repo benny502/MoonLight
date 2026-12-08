@@ -40,6 +40,7 @@ func (m pickupMode) String() string {
 
 // serverConfig 汇总服务端可调参数。
 type serverConfig struct {
+	LogLevel      string          // 日志级别：debug / info / error（默认 info）
 	HitMultiplier int             // 打点倍数：单杀实战 = 60 × 倍数（文档 43 §十二）
 	GateRatio     float64         // 收益门槛：怪实战 / 玩家实战 低于此值 → 无经验三件套
 	AutoPickup    bool            // 上线即开自动拾取
@@ -217,8 +218,9 @@ type serverConfig struct {
 // defaultServerConfig 是官方/私服现状对应的默认值。
 func defaultServerConfig() serverConfig {
 	return serverConfig{
-		HitMultiplier: 10,   // 私服 config.ini 现值，必须与实测 600 = 60×10 对齐
-		GateRatio:     0.05, // 观测边界 0.0041(零) ~ 0.682(满额) 之间，待实测校准
+		LogLevel:      "INFO", // 默认只看 INFO/ERROR，协议收发要把 config.ini 改成 debug 才打
+		HitMultiplier: 10,     // 私服 config.ini 现值，必须与实测 600 = 60×10 对齐
+		GateRatio:     0.05,   // 观测边界 0.0041(零) ~ 0.682(满额) 之间，待实测校准
 		AutoPickup:    false,
 		PickupMode:    pickupAll,
 		PickupItems:   map[uint32]bool{},
@@ -380,6 +382,11 @@ func applyConfig(data []byte) {
 		val := strings.TrimSpace(string(line[eq+1:]))
 
 		switch {
+		case strings.EqualFold(string(key), "log_level"):
+			// 无效值保持默认，别因为写错一个字就让日志全开或全关。
+			if lv, ok := parseLogLevel(val); ok {
+				cfg.LogLevel = lv.String()
+			}
 		case bytes.Equal(key, gbkHitMultiplier) || strings.EqualFold(string(key), "hit_multiplier"):
 			if n, err := strconv.Atoi(val); err == nil && n > 0 {
 				cfg.HitMultiplier = n
@@ -841,13 +848,13 @@ func describeConfig() string {
 	for id := range cfg.PickupItems {
 		items = append(items, strconv.FormatUint(uint64(id), 10))
 	}
-	return fmt.Sprintf("伤害公式 实战压制(基准10击/占优√R/劣势R²) / 打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
+	return fmt.Sprintf("日志 %s / 伤害公式 绝对伤害(普攻加算 P×0.44 / 特技乘算 P×0.44×W×gL×gC / 压制封顶1 / 劣势R^0.2) / 打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
 		" / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d，阈值 %d%% 实测表 %v）"+
 		" / 修炼内功 %s（每次 +%d 熟练度，-%d 内力）"+
 		" / 主动进战斗 %v（刷怪表 %v，场景eid优先 %v，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s，敌人受击 hp %d/%d击） / 来源 %s",
-		cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
+		cfg.LogLevel, cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
 		len(items), cfg.PickupSilent, cfg.DefaultMobID,
 		cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,

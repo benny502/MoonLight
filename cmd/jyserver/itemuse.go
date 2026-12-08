@@ -90,12 +90,15 @@ func giftItemDurability(itemID uint32) byte {
 	return 1
 }
 
-// handleGiftBoxUse 处理礼盒：先回声 0x0B，再逐件发 0x77，最后把物品写进账本。
+// handleGiftBoxUse 处理礼盒：先回声 0x0B，再逐件发 0x77。
 // 顺序照官服抓包，不能把 0x77 排在 0x0B 前面。
+//
+// 物品入账在 sendItemIn 里完成（第 4 个参数 stateDelta=1），本函数不再单独写
+// evState.Items —— 否则会重复记两遍。
 func handleGiftBoxUse(c *Conn, args []byte, boxID int) {
 	if len(args) >= 6 {
 		if err := c.send(cmdUseItem0B, args[:6]); err != nil {
-			c.log.Printf("[#%d] 礼盒 %d 回 0x0B 确认失败: %v", c.id, boxID, err)
+			c.log.Errorf("[#%d] 礼盒 %d 回 0x0B 确认失败: %v", c.id, boxID, err)
 			return
 		}
 	}
@@ -103,12 +106,12 @@ func handleGiftBoxUse(c *Conn, args []byte, boxID int) {
 	items := giftBoxContents[boxID]
 	for _, itemID := range items {
 		if err := c.sendItemIn(uint16(itemID), giftItemDurability(itemID), 1, 1); err != nil {
-			c.log.Printf("[#%d] 礼盒 %d 下发物品 %d 失败: %v", c.id, boxID, itemID, err)
+			c.log.Errorf("[#%d] 礼盒 %d 下发物品 %d 失败: %v", c.id, boxID, itemID, err)
 			return
 		}
 	}
 	c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。", len(items)))
-	c.log.Printf("[#%d] 使用礼盒 %d：下发 %d 件物品", c.id, boxID, len(items))
+	c.log.Infof("[#%d] 使用礼盒 %d：下发 %d 件物品", c.id, boxID, len(items))
 }
 
 // findMedicine 在请求载荷里找出一个药品。
@@ -155,7 +158,7 @@ func handleUseItem(c *Conn, args []byte) {
 	// 只收短包：使用物品的载荷就是「物品 id + 数量」这种量级。
 	// 长包多半是别的命令借用了同号，别乱吃药。
 	if len(args) == 0 || len(args) > 16 {
-		c.log.Printf("[#%d] 0x0B/0x0C/0x0E 长包（%d 字节），不当使用物品处理", c.id, len(args))
+		c.log.Debugf("[#%d] 0x0B/0x0C/0x0E 长包（%d 字节），不当使用物品处理", c.id, len(args))
 		return
 	}
 	// 礼盒分支要在药品之前：它的载荷里可能夹着能被药品解析命中的字节。
@@ -166,7 +169,7 @@ func handleUseItem(c *Conn, args []byte) {
 
 	med, id, count := findMedicine(args)
 	if med == nil {
-		c.log.Printf("[#%d] 使用物品请求（未匹配到药品）：%s", c.id, jyproto.Hex(args))
+		c.log.Infof("[#%d] 使用物品请求（未匹配到药品）：%s", c.id, jyproto.Hex(args))
 		return
 	}
 	if count <= 0 {
@@ -184,7 +187,7 @@ func handleUseItem(c *Conn, args []byte) {
 		}
 		c.mu.Unlock()
 		if have < count {
-			c.log.Printf("[#%d] 使用 %s：背包只有 %d 个，拒绝", c.id, med.Name, have)
+			c.log.Infof("[#%d] 使用 %s：背包只有 %d 个，拒绝", c.id, med.Name, have)
 			c.sendSysMsg("你身上没有" + med.Name + "。")
 			return
 		}
@@ -211,7 +214,7 @@ func handleUseItem(c *Conn, args []byte) {
 		Food: int(med.Food) * count, Water: int(med.Water) * count,
 	}
 	v, vChanged := c.addVitals(d)
-	c.log.Printf("[#%d] 吃药按回复量结算：精 %d→%d、气 %d→%d、神 %d→%d、内 %d→%d、饱食 %d→%d、饮水 %d→%d",
+	c.log.Infof("[#%d] 吃药按回复量结算：精 %d→%d、气 %d→%d、神 %d→%d、内 %d→%d、饱食 %d→%d、饮水 %d→%d",
 		c.id, before.Jing, v.Jing, before.Qi, v.Qi, before.Shen, v.Shen,
 		before.Nei, v.Nei, before.Food, v.Food, before.Water, v.Water)
 
@@ -249,14 +252,14 @@ func handleUseItem(c *Conn, args []byte) {
 	// 早期这里用 if vChanged 守着，满值吃药被 clamp 成无变化 → 一帧不发，
 	// 客户端面板就一直停在扣过精的旧值上，看起来像「吃药没恢复」。
 	if err := c.sendVitals(v); err != nil {
-		c.log.Printf("[#%d] 吃药后下发 0x7B 失败: %v", c.id, err)
+		c.log.Errorf("[#%d] 吃药后下发 0x7B 失败: %v", c.id, err)
 	} else {
-		c.log.Printf("[#%d] 吃药后强制同步 0x7B（账本%s变化）：%s",
+		c.log.Infof("[#%d] 吃药后强制同步 0x7B（账本%s变化）：%s",
 			c.id, map[bool]string{true: "有", false: "无"}[vChanged], describeVitals(v))
 	}
 	if len(extra) > 0 {
 		if err := c.sendAttrRefresh(extra); err != nil {
-			c.log.Printf("[#%d] 吃药后属性刷新失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 吃药后属性刷新失败: %v", c.id, err)
 		}
 	}
 
@@ -270,12 +273,12 @@ func handleUseItem(c *Conn, args []byte) {
 	// 后面的 456(0x01C8) 语义未定，所以不自己编，直接把客户端报的 6 字节抄回去。
 	if len(args) >= 6 {
 		if err := c.send(cmdUseItem0B, args[:6]); err != nil {
-			c.log.Printf("[#%d] 吃药回 0x0B 确认失败: %v", c.id, err)
+			c.log.Errorf("[#%d] 吃药回 0x0B 确认失败: %v", c.id, err)
 		}
 	}
 
 	c.sendSysMsg(fmt.Sprintf("你服下 %s%s。", med.Name, text))
-	c.log.Printf("[#%d] 使用物品 %d（%s）×%d%s → %s",
+	c.log.Infof("[#%d] 使用物品 %d（%s）×%d%s → %s",
 		c.id, id, med.Name, count, text, describeVitals(v))
 }
 
