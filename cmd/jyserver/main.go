@@ -611,22 +611,23 @@ func main() {
 		cmdInfo20:        handleInfo20,
 		cmdClick6B:       handleClick6B,
 		cmdClick71:       handleClick71,
-		cmdDialogDone72:  handleDialogDone72, // 关闭对话/界面 → 空操作（与私服一致）
-		cmdEnvInfo74:     handleEnvInfo74,    // 客户端环境信息上报（61B×2）→ 空操作，别回包
-		cmdEnv18:         handleEnv18,        // 客户端版本/环境（13B）→ 空操作，别回包
-		cmdSlotFlags2A:   handleSlotFlags2A,  // 槽位开关表（13 对 0/1）→ 空操作，别回包
-		cmdInitCount1A:   handleInitCount1A,  // 初始化收尾 u32 计数（4B）→ 空操作，别回包
-		cmdUI24:          handleUI24,         // 界面开关（05 01 打开 / 05 02 关闭）
-		cmdMove06:        handleMove06,       // 移动报点（u16 x,y,…）
-		cmdTeleport5D:    handleTeleport5D,   // 换地图请求（地图,x,y）
-		cmdBoundary6F:    handleBoundary6F,   // 走到地图边界换图（地图,x,y）
-		cmdEnter08:       handleEnter08,      // 落地/进入地图请求（选传送目的地后发）
-		cmdShop09:        handleShop09,       // 请求商品列表
-		cmdBuy0A:         handleBuy0A,        // 购买
-		cmdLearn5E:       handleLearn5E,      // 消点（向师傅投入学习点数）
-		cmdNeigong62:     handleNeigong62,    // 修炼内功（官服五帧回包，文档 64）
-		cmdRestReq57:     handleRest57,       // 客栈住店三步握手（03/01/02）
-		cmdEquip61:       handleEquip61,      // 武功灯笼：指定使用/切换武功（文档 51，回 0x6E 确认帧）
+		cmdDialogDone72:  handleDialogDone72,  // 关闭对话/界面 → 空操作（与私服一致）
+		cmdEnvInfo74:     handleEnvInfo74,     // 客户端环境信息上报（61B×2）→ 空操作，别回包
+		cmdEnv18:         handleEnv18,         // 客户端版本/环境（13B）→ 空操作，别回包
+		cmdSlotFlags2A:   handleSlotFlags2A,   // 槽位开关表（13 对 0/1）→ 空操作，别回包
+		cmdInitCount1A:   handleInitCount1A,   // 初始化收尾 u32 计数（4B）→ 空操作，别回包
+		cmdClickGround07: handleClickGround07, // 界面收尾坐标上报（7B）→ 空操作，不是位置来源
+		cmdUI24:          handleUI24,          // 界面开关（05 01 打开 / 05 02 关闭）
+		cmdMove06:        handleMove06,        // 移动报点（u16 x,y,…）
+		cmdTeleport5D:    handleTeleport5D,    // 换地图请求（地图,x,y）
+		cmdBoundary6F:    handleBoundary6F,    // 走到地图边界换图（地图,x,y）
+		cmdEnter08:       handleEnter08,       // 落地/进入地图请求（选传送目的地后发）
+		cmdShop09:        handleShop09,        // 请求商品列表
+		cmdBuy0A:         handleBuy0A,         // 购买
+		cmdLearn5E:       handleLearn5E,       // 消点（向师傅投入学习点数）
+		cmdNeigong62:     handleNeigong62,     // 修炼内功（官服五帧回包，文档 64）
+		cmdRestReq57:     handleRest57,        // 客栈住店三步握手（03/01/02）
+		cmdEquip61:       handleEquip61,       // 武功灯笼：指定使用/切换武功（文档 51，回 0x6E 确认帧）
 		// C->S 0x31：客户端场景初始化完成（与 S2C 0x31 同号，实测带本机 IP + 服务器名）
 		cmdSceneOK: handleClientInit,
 		// C1 战斗/掉落/拾取（逆向分析-42/43/44）
