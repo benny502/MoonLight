@@ -614,6 +614,7 @@ func main() {
 		cmdDialogDone72:  handleDialogDone72, // 关闭对话/界面 → 空操作（与私服一致）
 		cmdEnvInfo74:     handleEnvInfo74,    // 客户端环境信息上报（61B×2）→ 空操作，别回包
 		cmdEnv18:         handleEnv18,        // 客户端版本/环境（13B）→ 空操作，别回包
+		cmdSlotFlags2A:   handleSlotFlags2A,  // 槽位开关表（13 对 0/1）→ 空操作，别回包
 		cmdUI24:          handleUI24,         // 界面开关（05 01 打开 / 05 02 关闭）
 		cmdMove06:        handleMove06,       // 移动报点（u16 x,y,…）
 		cmdTeleport5D:    handleTeleport5D,   // 换地图请求（地图,x,y）
