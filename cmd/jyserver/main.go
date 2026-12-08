@@ -611,7 +611,7 @@ func main() {
 		cmdInfo20:        handleInfo20,
 		cmdClick6B:       handleClick6B,
 		cmdClick71:       handleClick71,
-		cmdDialogDone72:  handleDialogDone72, // 关闭对话 → 推进对话记录
+		cmdDialogDone72:  handleDialogDone72, // 关闭对话/界面 → 空操作（与私服一致）
 		cmdUI24:          handleUI24,         // 界面开关（05 01 打开 / 05 02 关闭）
 		cmdMove06:        handleMove06,       // 移动报点（u16 x,y,…）
 		cmdTeleport5D:    handleTeleport5D,   // 换地图请求（地图,x,y）
