@@ -93,6 +93,61 @@ func TestUseItemAlwaysSends7B(t *testing.T) {
 	}
 }
 
+// TestUseItemBlessedSetBox 回归：2026-12-08 20:35 真机帧打开神佑套装组 37746。
+// 用户实测确认「神佑武器」是 6 把各一把（刀剑杖枪鞭爪），加 7 件防具共 13 件全发。
+func TestUseItemBlessedSetBox(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+
+	cfg = defaultServerConfig()
+	setup.tables = jydata.NewTables()
+	for _, id := range blessedGearIDs {
+		setup.tables.Equipment[id] = &jydata.Equipment{ItemID: id, Durability: 100}
+	}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+
+	// 真机日志：72 93 00 00 C8 01 04 00 00 00 4E（37746，耐久200，数量1）
+	args := []byte{0x72, 0x93, 0x00, 0x00, 0xC8, 0x01, 0x04, 0x00, 0x00, 0x00, 0x4E}
+	if got := findGiftBoxID(args); got != giftBoxBlessed {
+		t.Fatalf("真机帧没识别出神佑套装组：got %d want %d", got, giftBoxBlessed)
+	}
+	handleUseItem(c, args)
+
+	echo := framesByCmd(sock, cmdUseItem0B)
+	if len(echo) != 1 || len(echo[0]) != 6 {
+		t.Fatalf("0x0B 回声应恰好一帧 6 字节，得到 %+v", echo)
+	}
+	for i := 0; i < 6; i++ {
+		if echo[0][i] != args[i] {
+			t.Fatalf("0x0B 回声第 %d 字节不一致：% X", i, echo[0])
+		}
+	}
+
+	want := blessedGearIDs
+	items := framesByCmd(sock, cmdItemIn77)
+	if len(items) != len(want) {
+		t.Fatalf("应下发 %d 个 0x77，得到 %d", len(want), len(items))
+	}
+	for i, p := range items {
+		if len(p) != 6 {
+			t.Fatalf("第 %d 个 0x77 长度应为 6，得到 %d", i+1, len(p))
+		}
+		gotID := uint32(p[0]) | uint32(p[1])<<8
+		if gotID != want[i] {
+			t.Fatalf("第 %d 个 0x77 物品 ID：want %d got %d", i+1, want[i], gotID)
+		}
+		if p[2] != 0 || p[3] != 0 || p[4] != 100 || p[5] != 1 {
+			t.Fatalf("第 %d 个 0x77 应为 <00 00><耐久100><数量1>，得到 % X", i+1, p)
+		}
+		if c.evState.Items[int(want[i])] != 1 {
+			t.Fatalf("物品 %d 未写进账本：%+v", want[i], c.evState.Items)
+		}
+	}
+}
+
 // TestUseItemHeirloomBox 回归：传家礼盒 37682 必须先回 0x0B 前 6 字节，
 // 再按礼盒清单逐件发 0x77 <u16 id><00 00><耐久><数量1>，并写进 Items 账本。
 // 耐久取装备数据.csv（传家宝 20）；不能照搬生活工具宝盒的 `3C 01`。

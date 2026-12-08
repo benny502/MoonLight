@@ -7,6 +7,11 @@
 package jydata
 
 // Equipment 装备数据.csv（24 列，17442 条）。
+//
+// 八项人物属性是「增减量」而不是绝对值：原表里有 66 条负数，例如
+// 「(精九)噬天战甲」臂力 -2、「大锅盖」悟性 -24、「强效护手」流血 -4。
+// 这些是设计上的减益，必须用有符号读取，不能当 0 丢掉。
+// 与 Medicine 的同类字段保持一致，都用 int32。
 type Equipment struct {
 	ItemID         uint32
 	Type1, Type2   uint32
@@ -18,14 +23,14 @@ type Equipment struct {
 	Defense        uint32
 	Durability     uint32
 	Price          uint32
-	Bleed          uint32
-	Strength       uint32 // 臂力
-	Courage        uint32 // 胆识
-	Comprehension  uint32 // 悟性
-	Fortune        uint32 // 富源
-	Constancy      uint32 // 定力
-	Agility        uint32 // 机敏
-	Constitution   uint32 // 根骨
+	Bleed          int32  // 流血
+	Strength       int32  // 臂力
+	Courage        int32  // 胆识
+	Comprehension  int32  // 悟性
+	Fortune        int32  // 富源
+	Constancy      int32  // 定力
+	Agility        int32  // 机敏
+	Constitution   int32  // 根骨
 	Commodity      uint32 // 商品
 	Broadcast      uint32 // 是否广播
 	Trade          uint32 // 交易

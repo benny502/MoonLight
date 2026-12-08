@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"strings"
 
+	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
 )
@@ -184,6 +185,103 @@ func recomputeItemEquipStrengthLocked(c *Conn) {
 	c.evState.Attrs[attrTotalArmorStrength] = armor
 }
 
+// equipSevenAttrTable 是装备 CSV 八项人物属性里能落到玩家七维的七项。
+// 「流血」没有 0x1E 槽位也没有公式消费，先不接进玩家属性，只保留在 Equipment 里。
+var equipSevenAttrTable = []struct {
+	name string
+	get  func(*jydata.Equipment) int32
+}{
+	{"臂力", func(e *jydata.Equipment) int32 { return e.Strength }},
+	{"胆识", func(e *jydata.Equipment) int32 { return e.Courage }},
+	{"悟性", func(e *jydata.Equipment) int32 { return e.Comprehension }},
+	{"富源", func(e *jydata.Equipment) int32 { return e.Fortune }},
+	{"定力", func(e *jydata.Equipment) int32 { return e.Constancy }},
+	{"机敏", func(e *jydata.Equipment) int32 { return e.Agility }},
+	{"根骨", func(e *jydata.Equipment) int32 { return e.Constitution }},
+}
+
+// applyEquipSevenAttrsLocked 把一件装备的七维增减量加到玩家属性上。
+// sign=+1 穿、-1 脱。装备表里的负值是设计上的减益（重甲臂力 -2、
+// 粗糙武器悟性 -2），所以带符号累加，不能取绝对值。
+//
+// 七维只在建角时写入，药品系统的七维列也还没接进来，没有第二个写入方，
+// 因此直接用「穿加脱减」即可，不需要底值重算；存档里存的就是增减后的当前值，
+// 重登时由 sendCharData 原样写进 0x1E 面板。
+// 调用方必须持有 c.mu；返回的变化量直接并进 changes 落盘。
+func applyEquipSevenAttrsLocked(c *Conn, eq *jydata.Equipment, sign int) map[string]int {
+	if c == nil || c.evState == nil || eq == nil {
+		return nil
+	}
+	out := make(map[string]int, len(equipSevenAttrTable))
+	for _, a := range equipSevenAttrTable {
+		mod := int(a.get(eq))
+		if mod == 0 {
+			continue
+		}
+		c.evState.Attrs[a.name] += sign * mod
+		out[a.name] = c.evState.Attrs[a.name]
+	}
+	return out
+}
+
+// itemEquipSevenAttrChanges 读已穿装备，算出需要落盘的七维变化。
+// setup.tables 可能未初始化，此时返回 nil（不改动玩家属性）。
+func itemEquipSevenAttrChanges(c *Conn, itemID uint32, sign int) map[string]int {
+	if setup.tables == nil {
+		return nil
+	}
+	return applyEquipSevenAttrsLocked(c, setup.tables.Equipment[itemID], sign)
+}
+
+// equipAttrSnapshotLocked 在持有 c.mu 时采集官服穿/脱装备后下发的六项面板值。
+//
+// 胆识/悟性/根骨直接读 evState.Attrs（已是装备增减后的当前值）；
+// 武器/防具强度读汇总键；神上限按官服「每点悟性 +8 神」的边际，
+// 用存档基线神上限 + 当前装备悟性增量×8 推出 —— 本地存档是固定上限模型，
+// 不去改账本，只在下发的帧里反映装备带来的变化。
+func equipAttrSnapshotLocked(c *Conn) equipAttrSnapshot {
+	wisdom := c.evState.Attrs["悟性"]
+	// 当前装备贡献的悟性增量 = 已穿装备悟性列之和
+	var equipWisdom int
+	for pos := range itemEquipSlotNames {
+		id := uint32(c.evState.Attrs[itemEquipAttrKey(pos)])
+		if id == 0 || setup.tables == nil || setup.tables.Equipment == nil {
+			continue
+		}
+		if eq := setup.tables.Equipment[id]; eq != nil {
+			equipWisdom += int(eq.Comprehension)
+		}
+	}
+	shenMax := c.evState.Attrs["神上限"] + equipWisdom*8
+	if shenMax <= 0 {
+		shenMax = 308 // 新号可能没有神上限键，用存档基线
+	}
+	return equipAttrSnapshot{
+		Courage:      c.evState.Attrs["胆识"],
+		Wisdom:       wisdom,
+		ShenMax:      shenMax,
+		WeaponPow:    c.evState.Attrs[attrTotalWeaponStrength],
+		ArmorPow:     c.evState.Attrs[attrTotalArmorStrength],
+		Constitution: c.evState.Attrs["根骨"],
+	}
+}
+
+// sendEquipAttrRefreshNow 在穿/脱装备成功后下发官服的六项面板刷新。
+//
+// 必须在 c.mu 之外调用：Conn.send 内部会加 c.mu（见 main.go 的 send），
+// 持锁调用会自己锁死自己。所以这里先加锁取快照，放锁后再发送。
+func sendEquipAttrRefreshNow(c *Conn) {
+	if c == nil || c.evState == nil {
+		return
+	}
+	c.mu.Lock()
+	s := equipAttrSnapshotLocked(c)
+	c.mu.Unlock()
+	if err := c.sendEquipAttrRefresh(s); err != nil {
+		c.log.Errorf("[#%d] 装备属性刷新失败: %v", c.id, err)
+	}
+}
+
 // handleEquipItem15 穿装备。
 //
 // 顺序照源码：先校验（背包有、槽为空），再发 0x17 应答，最后改状态并存档。
@@ -223,6 +321,9 @@ func handleEquipItem15(c *Conn, args []byte) {
 			return
 		}
 		c.log.Infof("[#%d] 穿装备幂等：%s %d 已在槽内，重发 0x17 让客户端重新渲染", c.id, name, itemID)
+		// 重穿也要把面板值推一遍：客户端可能刚从别处拿到旧属性，
+		// 官服每次穿装备都跟一条 0x7B，这里对齐帧序。
+		sendEquipAttrRefreshNow(c)
 		return
 	}
 	if occupied != 0 {
@@ -253,10 +354,18 @@ func handleEquipItem15(c *Conn, args []byte) {
 		attrTotalWeaponStrength:   c.evState.Attrs[attrTotalWeaponStrength],
 		attrTotalArmorStrength:    c.evState.Attrs[attrTotalArmorStrength],
 	}
+	// 装备的七维增减量（含负数减益）直接影响玩家资质与学点公式。
+	for k, v := range itemEquipSevenAttrChanges(c, itemID, +1) {
+		changes[k] = v
+	}
 	weapon := c.evState.Attrs[attrTotalWeaponStrength]
 	armor := c.evState.Attrs[attrTotalArmorStrength]
 	c.mu.Unlock()
 	c.saveAttrs(changes)
+
+	// 官服穿装备的真帧序：0x76 应答 → 0x7B 六项面板刷新。
+	// 本服用 0x17 应答，但 0x7B 这一步不能省，否则悟性/强度直到重登才变。
+	sendEquipAttrRefreshNow(c)
 
 	c.log.Infof("[#%d] 穿装备：%s %d 耐久%d → 总武器强度 %d / 总防具强度 %d",
 		c.id, name, itemID, durability, weapon, armor)
@@ -318,6 +427,10 @@ func handleUnequipItem16(c *Conn, args []byte) {
 	if c.evState != nil {
 		changes[attrTotalWeaponStrength] = c.evState.Attrs[attrTotalWeaponStrength]
 		changes[attrTotalArmorStrength] = c.evState.Attrs[attrTotalArmorStrength]
+		// 脱下时把这件装备的增减量原样扣回去，包括负数减益。
+		for k, v := range itemEquipSevenAttrChanges(c, itemID, -1) {
+			changes[k] = v
+		}
 	}
 	weapon, armor := 0, 0
 	if c.evState != nil {
@@ -326,6 +439,9 @@ func handleUnequipItem16(c *Conn, args []byte) {
 	}
 	c.mu.Unlock()
 	c.saveAttrs(changes)
+
+	// 脱装备同样要刷新面板，否则悟性/强度会停在穿上时的值。
+	sendEquipAttrRefreshNow(c)
 
 	c.log.Infof("[#%d] 脱装备：%s %d → 总武器强度 %d / 总防具强度 %d",
 		c.id, itemEquipSlotName(pos), itemID, weapon, armor)

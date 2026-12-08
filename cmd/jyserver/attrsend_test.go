@@ -192,6 +192,22 @@ func TestPatchCharAttrsUnknown(t *testing.T) {
 	}
 }
 
+// 装备的负数减益可能把七维打到 0 以下；0x1E 里七维是 u8 无符号，
+// 不夹取会写成补码让客户端显示成 247。有符号槽（杀气/名声）仍允许负数。
+func TestPatchCharAttrsUnsignedByteClamp(t *testing.T) {
+	base := jyproto.CharTemplateNew()
+	out, err := patchCharAttrs(base, map[string]int{"悟性": -9, "臂力": 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out[len(out)-835]; got != 0 {
+		t.Errorf("悟性 -9 应夹到 0，实际字节 %d", got)
+	}
+	if got := out[len(out)-837]; got != 255 {
+		t.Errorf("臂力 300 应夹到 255，实际字节 %d", got)
+	}
+}
+
 // 0x14 反馈文本走 Big5，再验证大5文转换不丢字（繁体化由 SanitizeForBig5 负责）。
 func TestItemChangeFeedbackBig5(t *testing.T) {
 	p, err := jyproto.BuildDialog14(jyproto.DialogSubSystem, jyproto.SanitizeForBig5("获得 金創藥 ×3"))

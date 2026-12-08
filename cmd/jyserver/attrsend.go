@@ -130,6 +130,16 @@ func patchCharAttrs(raw []byte, attrs map[string]int) ([]byte, error) {
 		if off < 0 || off+slot.Width > len(out) {
 			return nil, fmt.Errorf("属性 %q 槽位越界（载荷 %d 字节）", name, len(out))
 		}
+		// 七维是 u8 无符号槽。装备的负数减益（如「大锅盖」悟性 -24）可能把
+		// 资质打到 0 以下，直接写补码会让客户端显示成 247 这种荒唐值。
+		// 只在这里夹到合法范围；evState.Attrs 保留真值，学点等公式照常使用。
+		if slot.Width == 1 && !slot.Signed {
+			if val < 0 {
+				val = 0
+			} else if val > 255 {
+				val = 255
+			}
+		}
 		writeAttrLE(out[off:], val, slot.Width)
 	}
 	return out, nil
@@ -183,6 +193,30 @@ const (
 	AttrIDMoney  byte = 0x3C // jy_money
 )
 
+// 装备变更时官服下发的六个 attrID（2026-12-08 官服真帧定案，equip2.pcap）。
+//
+// 脱神佑刀 → 穿神佑刀的同一条 0x7B：
+//
+//	attrID  脱    穿    含义
+//	0x1F    24    24    胆识
+//	0x20    27    28    悟性 ← 装备「悟性+1」真正刷新的字段
+//	0x19   367   375    神上限（悟性×8 的派生值）
+//	0x2F     0   110    武器强度
+//	0x30     0     0    防具强度
+//	0x24    20    20    根骨
+//
+// 与用户官服属性窗口截图逐项吻合（悟性28 / 武器强度110 / 胆识24）。
+// 这六个 id 不进 attrIDByName —— 那套是击杀/吃药结算用的六项，
+// 装备变更走专门的 sendEquipAttrRefresh，避免两条路径互相覆盖。
+const (
+	AttrIDCourage      byte = 0x1F // 胆识
+	AttrIDWisdom       byte = 0x20 // 悟性（面板七维之一）
+	AttrIDWeaponPow    byte = 0x2F // 武器强度
+	AttrIDArmorPow     byte = 0x30 // 防具强度
+	AttrIDConstitution byte = 0x24 // 根骨
+	// 神上限 0x19 复用 vitals.go 的 AttrIDShenMax（值相同，别重复定义）。
+)
+
 // attrFlagSet 是每条记录第 2 字节的固定值（抓包 39 条 0x7B 全为 0x01）。
 const attrFlagSet = 0x01
 
@@ -208,6 +242,37 @@ var attrIDByName = map[string]byte{
 	// 但「精/气/神」成对维护，统一由 vitals.go 的 sendVitals / sendVitalsCaps 发，
 	// 所以这里不再映射，免得两条路径打架。全字段速查见文档 53。
 	"内力": AttrIDNei,
+}
+
+// equipAttrSnapshot 是穿/脱装备后官服下发的六项面板值。
+type equipAttrSnapshot struct {
+	Courage      int // 胆识
+	Wisdom       int // 悟性（含装备增减）
+	ShenMax      int // 神上限（悟性派生）
+	WeaponPow    int // 武器强度
+	ArmorPow     int // 防具强度
+	Constitution int // 根骨
+}
+
+// sendEquipAttrRefresh 按官服真帧发装备变更后的属性刷新（0x7B 六条）。
+//
+// 官服顺序固定：1F 胆识 / 20 悟性 / 19 神上限 / 2F 武器强度 / 30 防具强度 / 24 根骨。
+// 顺序照抓包，不要改成 sort —— 客户端按条目覆盖，顺序本身不影响结果，但对齐真帧好排查。
+func (c *Conn) sendEquipAttrRefresh(s equipAttrSnapshot) error {
+	entries := []AttrEntry{
+		{ID: AttrIDCourage, Value: int64(s.Courage)},
+		{ID: AttrIDWisdom, Value: int64(s.Wisdom)},
+		{ID: AttrIDShenMax, Value: int64(s.ShenMax)},
+		{ID: AttrIDWeaponPow, Value: int64(s.WeaponPow)},
+		{ID: AttrIDArmorPow, Value: int64(s.ArmorPow)},
+		{ID: AttrIDConstitution, Value: int64(s.Constitution)},
+	}
+	if err := c.send(cmdAttr7B, buildAttrAck7B(entries...)); err != nil {
+		return fmt.Errorf("下发装备属性刷新 0x7B: %w", err)
+	}
+	c.log.Infof("[#%d] 装备属性刷新 0x7B：胆识%d 悟性%d 神上限%d 武器强度%d 防具强度%d 根骨%d",
+		c.id, s.Courage, s.Wisdom, s.ShenMax, s.WeaponPow, s.ArmorPow, s.Constitution)
+	return nil
 }
 
 // buildAttrAck7B 构造 0x7B 属性刷新包（属性绝对值批量下发）。
