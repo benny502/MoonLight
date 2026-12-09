@@ -28,7 +28,7 @@ package main
 //   - 辅助.ecode:4052 `物品保存加发封包` 只发 `F5 B3 0B 00 77 <u32 id><耐久> 01`，**不带 0x1B**；
 //   - 窗口1程序集.ecode 批量购买分支里留着注释「批量购买，需重登后显示！」。
 //
-// 所以批量入包后只能靠文本提示玩家关窗重开，见 itemuse.go 的 bagReopenHint。
+// 所以批量入包后服务端不做补救，只在日志里留一句说明（itemuse.go 的 bagReopenHint）。
 //
 // 仍然保留本帧的原因：它把刚发的几件标成「新」，玩家重开窗口时能一眼看出哪些是新拿的；
 // 且与私服购买成功后的行为一致（窗口1程序集.ecode:4430 / 4511）：
@@ -102,7 +102,7 @@ func parseItemRefreshPayload(p []byte) []itemRefreshEntry {
 // sendItemRefresh 发一帧 0x1B，把刚入包的记录标成「新物品」。
 //
 // 注意它**不会**让已打开的物品窗口重排格子（见文件头定案），
-// 想让玩家看见新物品只能靠 bagReopenHint 那句文本提示。
+// 玩家想看见新物品只能自己关窗重开，服务端这边只写日志（bagReopenHint）。
 //
 // 条目超过 maxItemRefreshRecords 时拆成多帧，每帧之间不插延迟：
 // 0x77 的连发实测没有问题（早期「丢帧」是内存扫描步长写错造成的误判），

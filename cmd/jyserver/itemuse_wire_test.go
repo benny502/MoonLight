@@ -205,15 +205,17 @@ func TestUseItemHeirloomBox(t *testing.T) {
 	}
 }
 
-// TestGiftBoxSendsBagReopenHint 回归：批量入包后必须补一句「请关窗重开」的文本提示。
+// TestGiftBoxDoesNotSendBagReopenHint 回归：批量入包后**不许**给客户端发「关窗重开」文本。
 //
 // 背景（2026-12-09 反汇编定案，见 itemrefresh.go 文件头）：
 // 客户端物品窗口的格子只在开窗那一刻按当时的物品条数建出来，
 // 0x77 只写记录数组、0x1B 只给已有记录打「新物品」位，
-// 两者都不会让已打开的窗口重排。所以服务端唯一能做的是让玩家自己关窗重开。
+// 两者都不会让已打开的窗口重排 —— 这层客户端没给服务端任何入口。
 //
-// 这条断言保护的是「别再有人把提示删掉，以为补帧就能刷新界面」。
-func TestGiftBoxSendsBagReopenHint(t *testing.T) {
+// 用户实测私服同样如此，并定案：**只在日志里 info 提醒，不要往游戏里塞文本**。
+// 这条断言守的就是这个决定：谁要是又把 bagReopenHint 拼进 sendSysMsg，
+// 这里会立刻红。
+func TestGiftBoxDoesNotSendBagReopenHint(t *testing.T) {
 	oldCfg, oldTables := cfg, setup.tables
 	defer func() { cfg, setup.tables = oldCfg, oldTables }()
 	cfg = defaultServerConfig()
@@ -229,27 +231,40 @@ func TestGiftBoxSendsBagReopenHint(t *testing.T) {
 	args := []byte{0x32, 0x93, 0x00, 0x00, 0xC8, 0x01, 0x04, 0x00, 0x00, 0x00, 0x48}
 	handleUseItem(c, args)
 
-	// 传家礼盒 8 件 ≥ bagReopenHintMinItems，必须带提示。
+	// 传家礼盒 8 件 ≥ bagReopenHintMinItems，正好是会被误拼进文本的量级。
+	if len(heirloomGearIDs) < bagReopenHintMinItems {
+		t.Fatalf("传家礼盒件数 %d 应 ≥ 门槛 %d，否则本测试覆盖不到", len(heirloomGearIDs), bagReopenHintMinItems)
+	}
 	want, err := jyproto.ToBig5(jyproto.SanitizeForBig5(bagReopenHint))
 	if err != nil {
 		t.Fatalf("提示文本无法转 Big5: %v", err)
 	}
-	found := false
-	for _, f := range sock.frames {
+	for i, f := range sock.frames {
 		if bytes.Contains(f, want) {
-			found = true
+			t.Fatalf("第 %d 帧把「关窗重开」文本发给了客户端：% X", i+1, f)
+		}
+	}
+
+	// 但原来的「获得 N 件物品」提示必须还在（那是礼盒的正当反馈）。
+	gain, err := jyproto.ToBig5(jyproto.SanitizeForBig5("你打开了礼盒，获得"))
+	if err != nil {
+		t.Fatalf("礼盒反馈文本无法转 Big5: %v", err)
+	}
+	ok := false
+	for _, f := range sock.frames {
+		if bytes.Contains(f, gain) {
+			ok = true
 			break
 		}
 	}
-	if !found {
-		t.Fatalf("礼盒下发 %d 件后应发「关窗重开」提示，共 %d 帧都没有该文本",
-			len(heirloomGearIDs), len(sock.frames))
+	if !ok {
+		t.Fatal("礼盒仍应发「你打开了礼盒，获得 N 件物品。」系统讯息")
 	}
 }
 
-// TestBagReopenHintMinItems 钉住门槛：件数不到 bagReopenHintMinItems 时不要刷屏。
+// TestBagReopenHintMinItems 钉住门槛：件数不到 bagReopenHintMinItems 时日志里不追加说明。
 func TestBagReopenHintMinItems(t *testing.T) {
 	if bagReopenHintMinItems < 2 {
-		t.Fatalf("bagReopenHintMinItems 至少为 2，否则单件入包也会刷屏，实际 %d", bagReopenHintMinItems)
+		t.Fatalf("bagReopenHintMinItems 至少为 2，否则单件入包也会刷日志，实际 %d", bagReopenHintMinItems)
 	}
 }

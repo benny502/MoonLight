@@ -122,12 +122,16 @@ func handleBuy0A(c *Conn, args []byte) {
 	// 0x0A 回执已经让客户端把物品写进背包数组，但不会重画物品窗口
 	// （私服购买成功后紧跟着发的就是 0x1B，见 itemrefresh.go）。
 	// 注意 0x1B 只是给这几件打「新物品」位，不会让已打开的窗口重排格子；
-	// 想让玩家立刻看见只能提示关窗重开（bagReopenHint）。
+	// 客户端这一层没给服务端任何入口，所以只在日志里留一句提醒。
 	// 耐久按物品表取：客户端在 0x0A 里入包用的也是物品表的值，两边同源才对得上。
 	if n := int(want); n > 0 && n <= maxItemRefreshRecords {
 		if err := c.sendItemRefresh(itemRefreshEntries(itemID, loginItemDurability(itemID), n)); err != nil {
 			c.log.Errorf("[#%d] 购买后发 0x1B 新物品标记失败: %v", c.id, err)
 		}
 	}
-	c.log.Infof("[#%d] 已回购买成功：物品 %d ×%d", c.id, itemID, want)
+	if int(want) >= bagReopenHintMinItems {
+		c.log.Infof("[#%d] 已回购买成功：物品 %d ×%d —— %s", c.id, itemID, want, bagReopenHint)
+	} else {
+		c.log.Infof("[#%d] 已回购买成功：物品 %d ×%d", c.id, itemID, want)
+	}
 }

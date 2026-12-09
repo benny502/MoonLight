@@ -283,11 +283,10 @@ func giveWebItem(account uint32, itemID uint32, count int) error {
 		if err := c.sendItemRefresh(itemRefreshEntries(itemID, byte(dura), count)); err != nil {
 			return fmt.Errorf("物品已入包，但打新物品标记失败: %w", err)
 		}
-		msg := fmt.Sprintf("获得 %s ×%d", it.Name, count)
+		c.sendSysMsg(fmt.Sprintf("获得 %s ×%d", it.Name, count))
 		if count >= bagReopenHintMinItems {
-			msg += bagReopenHint
+			c.log.Infof("[#%d] Web 派发 %s ×%d —— %s", c.id, it.Name, count, bagReopenHint)
 		}
-		c.sendSysMsg(msg)
 		return nil
 	}
 
