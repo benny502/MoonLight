@@ -1151,6 +1151,9 @@ func handleClientInit(c *Conn, args []byte) {
 	c.sendEquipSlotsOnLogin()
 	// 物品装备 8 槽：真服在 0x1E 里带，Go 服模板无可靠槽位，用 0x17 逐槽补发。
 	c.sendItemEquipOnLogin()
+	// 官服登录 20:45:39 #91 在装备回填后发一帧 0x7B（1F/2F/30/24），
+	// 2F/30 带上装备后的功防。没这帧，客户端装备界面只认 0x1E 模板里的 0。
+	sendEquipAttrRefreshNow(c)
 
 	// 背包物品：0x1E 物品区只写标记，普通物品不写（sendCharData 里没有）。
 	// 所以存档里的物品不主动 0x77 补发，客户端背包就是空的 —— 2026-12-08 实测
@@ -1239,6 +1242,15 @@ func (c *Conn) sendCharData() {
 			if v, ok := st.Attrs[k]; ok {
 				attrPatch[k] = v
 			}
+		}
+		// 装备界面的「功/防」读 0x1E 里的武器强度/防具强度。私服登录包也是
+		// 直接写「总共武器强度 / 总共防具强度」（窗口1程序集.ecode:3132/3136）。
+		// 不写这两处，带装备重登后功防面板一直是 0，直到下次穿脱才被 0x7B 刷新。
+		if v, ok := st.Attrs[attrTotalWeaponStrength]; ok {
+			attrPatch["武器强度"] = v
+		}
+		if v, ok := st.Attrs[attrTotalArmorStrength]; ok {
+			attrPatch["防具强度"] = v
 		}
 		// 外观：头像/造型/生日/性别，同样是建角时存下来的。
 		// 不写这一段，客户端就按模板默认值显示成男角色（2026-12-08 实测问题）。

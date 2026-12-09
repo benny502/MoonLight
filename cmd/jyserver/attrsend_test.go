@@ -8,6 +8,7 @@ package main
 //   - 0x14 系统讯息（已实测可显示，事件反馈在用）
 
 import (
+	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -205,6 +206,31 @@ func TestPatchCharAttrsUnsignedByteClamp(t *testing.T) {
 	}
 	if got := out[len(out)-837]; got != 255 {
 		t.Errorf("臂力 300 应夹到 255，实际字节 %d", got)
+	}
+}
+
+// 装备界面的功/防读 0x1E 的武器强度/防具强度两个 u16。
+// 模板里都是 0，不写就一直显示 0（2026-12-09 用户实测）。
+func TestPatchCharAttrsEquipStrength(t *testing.T) {
+	out, err := patchCharAttrs(jyproto.CharTemplateNew(), map[string]int{
+		"武器强度": 110,
+		"防具强度": 85,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := int(binary.LittleEndian.Uint16(out[len(out)-803:])); w != 110 {
+		t.Errorf("0x1E 武器强度 = %d，期望 110", w)
+	}
+	if a := int(binary.LittleEndian.Uint16(out[len(out)-801:])); a != 85 {
+		t.Errorf("0x1E 防具强度 = %d，期望 85", a)
+	}
+	// 写强度不能碰相邻的实战/杀气锚点。
+	if st := binary.LittleEndian.Uint32(out[len(out)-819:]); st != 0 {
+		t.Errorf("实战被强度写入污染：%d", st)
+	}
+	if q := binary.LittleEndian.Uint32(out[len(out)-791:]); q != 1 {
+		t.Errorf("杀气被强度写入污染：%d", q)
 	}
 }
 
