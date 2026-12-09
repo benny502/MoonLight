@@ -193,7 +193,13 @@ func webItemCatalog() []webItem {
 			addTag(id, "宝盒")
 			it := byID[id]
 			if it.Name == "" {
-				it.Name = fmt.Sprintf("宝盒 %d", id)
+				// 宝盒名优先取 宝盒内容.csv 的「宝盒名称」列（传家礼盒/技能工具包）；
+				// 没填才退回「宝盒 <id>」。37746 在装备表里已有「神佑套装组」，
+				// 走装备表那条分支，不会被这里覆盖。
+				it.Name = t.GiftBoxNames[id]
+				if it.Name == "" {
+					it.Name = fmt.Sprintf("宝盒 %d", id)
+				}
 				it.Durability = 200
 			}
 		}

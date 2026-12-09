@@ -191,6 +191,10 @@ type Tables struct {
 	// 私服用 89 个 itemID 硬编码分支，这里把「100% 固定物品」那一类提出来配置化；
 	// 随机/几率类以后单独适配，不塞进这张表。
 	GiftBoxes map[uint32][]GiftBoxItem
+
+	// 宝盒名称：宝盒内容.csv 的「宝盒名称」列，供管理工具展示。
+	// 和 GiftBoxes 一样按 boxID 索引；没填名字时界面退回「宝盒 <id>」。
+	GiftBoxNames map[uint32]string
 }
 
 // GiftBoxItem 是宝盒里的一件固定物品。
@@ -203,17 +207,18 @@ type GiftBoxItem struct {
 // NewTables 建空索引。
 func NewTables() *Tables {
 	return &Tables{
-		Equipment:  map[uint32]*Equipment{},
-		Skills:     map[uint32]*SkillCoef{},
-		Mobs:       map[uint32]*Mob{},
-		Drops:      map[uint32]*Drop{},
-		Medicine:   map[uint32]*Medicine{},
-		Marks:      map[uint32]*Mark{},
-		Mall:       map[uint32]*MallItem{},
-		Quizzes:    map[uint32]*Quiz{},
-		Exchanges:  map[uint32]*Exchange{},
-		AntiCheats: map[uint32]*AntiCheat{},
-		GiftBoxes:  map[uint32][]GiftBoxItem{},
+		Equipment:    map[uint32]*Equipment{},
+		Skills:       map[uint32]*SkillCoef{},
+		Mobs:         map[uint32]*Mob{},
+		Drops:        map[uint32]*Drop{},
+		Medicine:     map[uint32]*Medicine{},
+		Marks:        map[uint32]*Mark{},
+		Mall:         map[uint32]*MallItem{},
+		Quizzes:      map[uint32]*Quiz{},
+		Exchanges:    map[uint32]*Exchange{},
+		AntiCheats:   map[uint32]*AntiCheat{},
+		GiftBoxes:    map[uint32][]GiftBoxItem{},
+		GiftBoxNames: map[uint32]string{},
 	}
 }
 
@@ -235,6 +240,7 @@ func (t *Tables) Counts() map[string]int {
 		"防挂验证":  len(t.AntiCheats),
 		"刷怪表":   len(t.Spawns),
 		"宝盒内容":  len(t.GiftBoxes),
+		"宝盒名称":  len(t.GiftBoxNames),
 	}
 }
 

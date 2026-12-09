@@ -126,6 +126,10 @@ func TestWebAdminAPI(t *testing.T) {
 	both := false
 	medCount := 0
 	boxCount := 0
+	boxNames := map[uint32]string{}
+	wantBoxNames := map[uint32]string{
+		37682: "传家礼盒", 37683: "技能工具包", 37746: "神佑套装组",
+	}
 	for _, v := range out["data"].([]any) {
 		it := v.(map[string]any)
 		id := uint32(it["id"].(float64))
@@ -151,6 +155,7 @@ func TestWebAdminAPI(t *testing.T) {
 			}
 			if s == "宝盒" {
 				boxCount++
+				boxNames[id], _ = it["name"].(string)
 			}
 		}
 	}
@@ -159,6 +164,11 @@ func TestWebAdminAPI(t *testing.T) {
 	}
 	if !both || medCount != 936 || boxCount != 3 {
 		t.Fatalf("目录标签统计错误：31167 双标签=%v 药品=%d 宝盒=%d（期望 936/3）", both, medCount, boxCount)
+	}
+	for id, want := range wantBoxNames {
+		if got := boxNames[id]; got != want {
+			t.Errorf("宝盒 %d 显示名 = %q，期望 %q", id, got, want)
+		}
 	}
 
 	code, out = post("/api/items/give", `{"itemID":11047,"count":2}`)

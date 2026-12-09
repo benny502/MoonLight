@@ -462,6 +462,9 @@ func loadGiftBoxes(t *jydata.Tables, path string) error {
 		if c := r.u32("count"); c > 0 && c < 255 {
 			count = int(c)
 		}
+		if name := r.str("宝盒名称"); name != "" && t.GiftBoxNames[boxID] == "" {
+			t.GiftBoxNames[boxID] = name
+		}
 		t.GiftBoxes[boxID] = append(t.GiftBoxes[boxID], jydata.GiftBoxItem{ItemID: itemID, Count: count})
 		n++
 	}
