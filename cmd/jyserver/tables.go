@@ -41,6 +41,7 @@ const (
 	anticheatCSVName = "防挂验证.csv"
 	spawnCSVName     = "刷怪表.csv"  // 本服自建（原版无表可抄，见逆向分析 62）
 	giftBoxCSVName   = "宝盒内容.csv" // 本服自建：固定内容宝盒，替代私服 89 个 itemID 硬编码分支
+	feitianCSVName   = "飞天行空.csv" // 从客户端 cityportals.dat 导出，序号 1-based（官服 0x99 真帧定案）
 )
 
 func readRows(path string) ([][]string, error) {
@@ -635,6 +636,51 @@ func loadSpawns(t *jydata.Tables, path string) error {
 	return tab.finish(n)
 }
 
+// loadFeitianTargets 加载飞天行空目标表。
+//
+// 列：序号 / 前缀 / 名称 / 地图 / x / y / 尾字段。后三列里只有「地图/x/y」
+// 参与协议；「前缀」「尾字段」语义未定案（尾字段恒等于 序号+1），
+// 原样导出仅供排查，不要当分类用。
+// 序号必须连续且与客户端 cityportals.dat 的记录顺序一一对应 —— 官服
+// `0x99 2D <u32 n>` 只发序号，坐标由服务端查表下发（2026-12-09 真帧）。
+func loadFeitianTargets(t *jydata.Tables, path string) error {
+	tab, err := openTable(path)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for i := 1; i < len(tab.rows); i++ {
+		r := tab.row(i)
+		if isHeader(r.data) {
+			continue
+		}
+		seq := r.u32("序号")
+		if seq == 0 {
+			continue
+		}
+		mp := r.u32("地图")
+		x := r.u32("x")
+		y := r.u32("y")
+		if mp == 0 || mp > 0xFFFF || x > 0xFFFF || y > 0xFFFF {
+			tab.bad(r.line, "地图/x/y", "超出 u16 范围或地图为 0")
+			continue
+		}
+		if _, dup := t.FeitianTargets[seq]; dup {
+			tab.bad(r.line, "序号", "重复序号 %d", seq)
+			continue
+		}
+		t.FeitianTargets[seq] = &jydata.FeitianTarget{
+			Seq:   seq,
+			Name:  r.str("名称"),
+			MapID: uint16(mp),
+			X:     uint16(x),
+			Y:     uint16(y),
+		}
+		n++
+	}
+	return tab.finish(n)
+}
+
 // loadTables 依次加载 10 张新表，任一失败即返回错误。
 func loadTables(dir string) (*jydata.Tables, error) {
 	t := jydata.NewTables()
@@ -654,6 +700,7 @@ func loadTables(dir string) (*jydata.Tables, error) {
 		{anticheatCSVName, loadAntiCheats},
 		{spawnCSVName, loadSpawns},
 		{giftBoxCSVName, loadGiftBoxes},
+		{feitianCSVName, loadFeitianTargets},
 	}
 	for _, j := range jobs {
 		p := filepath.Join(dir, j.name)

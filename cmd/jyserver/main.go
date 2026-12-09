@@ -643,6 +643,7 @@ func main() {
 		cmdUI24:          handleUI24,          // 界面开关（05 01 打开 / 05 02 关闭）
 		cmdMove06:        handleMove06,        // 移动报点（u16 x,y,…）
 		cmdTeleport5D:    handleTeleport5D,    // 换地图请求（地图,x,y）
+		cmdFeitian99:     handleFeitian99,     // 飞天行空（22 04 开窗 / 2D <u32 序号> 传送）
 		cmdBoundary6F:    handleBoundary6F,    // 走到地图边界换图（地图,x,y）
 		cmdEnter08:       handleEnter08,       // 落地/进入地图请求（选传送目的地后发）
 		cmdShop09:        handleShop09,        // 请求商品列表

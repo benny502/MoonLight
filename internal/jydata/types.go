@@ -195,6 +195,22 @@ type Tables struct {
 	// 宝盒名称：宝盒内容.csv 的「宝盒名称」列，供管理工具展示。
 	// 和 GiftBoxes 一样按 boxID 索引；没填名字时界面退回「宝盒 <id>」。
 	GiftBoxNames map[uint32]string
+
+	// 飞天行空目标表：官服 C→S 0x99 2D <u32 序号> 里的序号（1-based）
+	// → 目标地图/落点。候选清单本身在客户端 cityportals.dat 本地，
+	// 服务端只需按序号查出坐标并下发 0x08（官服真帧定案，2026-12-09）。
+	FeitianTargets map[uint32]*FeitianTarget
+}
+
+// FeitianTarget 是飞天行空列表里的一条传送目标。
+// Seq 从 1 开始，与客户端「飞天行空」窗口里的顺序一致。
+// 名称来自 cityportals.dat 的 Big5 字段，只用于日志/排查，不下发。
+type FeitianTarget struct {
+	Seq   uint32
+	Name  string
+	MapID uint16
+	X     uint16
+	Y     uint16
 }
 
 // GiftBoxItem 是宝盒里的一件固定物品。
@@ -207,18 +223,19 @@ type GiftBoxItem struct {
 // NewTables 建空索引。
 func NewTables() *Tables {
 	return &Tables{
-		Equipment:    map[uint32]*Equipment{},
-		Skills:       map[uint32]*SkillCoef{},
-		Mobs:         map[uint32]*Mob{},
-		Drops:        map[uint32]*Drop{},
-		Medicine:     map[uint32]*Medicine{},
-		Marks:        map[uint32]*Mark{},
-		Mall:         map[uint32]*MallItem{},
-		Quizzes:      map[uint32]*Quiz{},
-		Exchanges:    map[uint32]*Exchange{},
-		AntiCheats:   map[uint32]*AntiCheat{},
-		GiftBoxes:    map[uint32][]GiftBoxItem{},
-		GiftBoxNames: map[uint32]string{},
+		Equipment:      map[uint32]*Equipment{},
+		Skills:         map[uint32]*SkillCoef{},
+		Mobs:           map[uint32]*Mob{},
+		Drops:          map[uint32]*Drop{},
+		Medicine:       map[uint32]*Medicine{},
+		Marks:          map[uint32]*Mark{},
+		Mall:           map[uint32]*MallItem{},
+		Quizzes:        map[uint32]*Quiz{},
+		Exchanges:      map[uint32]*Exchange{},
+		AntiCheats:     map[uint32]*AntiCheat{},
+		GiftBoxes:      map[uint32][]GiftBoxItem{},
+		GiftBoxNames:   map[uint32]string{},
+		FeitianTargets: map[uint32]*FeitianTarget{},
 	}
 }
 
@@ -241,6 +258,7 @@ func (t *Tables) Counts() map[string]int {
 		"刷怪表":   len(t.Spawns),
 		"宝盒内容":  len(t.GiftBoxes),
 		"宝盒名称":  len(t.GiftBoxNames),
+		"飞天行空":  len(t.FeitianTargets),
 	}
 }
 
