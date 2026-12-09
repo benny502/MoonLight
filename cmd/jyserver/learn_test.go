@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
 )
 
@@ -97,11 +98,39 @@ func TestSkillNeedExpFallbackCoef(t *testing.T) {
 func TestLearnGain(t *testing.T) {
 	cases := []struct{ pts, wis, want int }{
 		{1, 18, 9}, {1, 26, 13}, {2, 26, 26}, {0, 26, 0}, {1, 0, 0}, {3, 25, 37},
+		// 2026-12-09：负悟性必须钳到 0，不能倒扣熟练度。
+		{1, -1, 0}, {1, -15, 0}, {10, -24, 0},
 	}
 	for _, c := range cases {
 		if got := learnGain(c.pts, c.wis); got != c.want {
 			t.Fatalf("learnGain(%d,%d) = %d，应为 %d", c.pts, c.wis, got, c.want)
 		}
+	}
+}
+
+// TestWisdomKeepsNonPositiveStoredValue 回归：账本里的 0 / 负悟性是真值，
+// 不能被当成「字段缺失」回退到 0x1E 模板 26。
+// 多件减悟性装备可以把账本打到 -15（面板夹到 0，账本保留真值以便脱下还原），
+// 若这里回退成 26，投点会照常 +13 熟练度 —— 比倒扣还离谱。
+func TestWisdomKeepsNonPositiveStoredValue(t *testing.T) {
+	c := &Conn{evState: jyevents.NewState()}
+	c.evState.Attrs["悟性"] = -15
+	if got := c.wisdom(); got != -15 {
+		t.Fatalf("账本悟性 -15，wisdom() = %d（不能被模板 26 覆盖）", got)
+	}
+	if got := learnGain(1, c.wisdom()); got != 0 {
+		t.Fatalf("悟性 -15 投 1 点熟练度 = %d，期望 0", got)
+	}
+
+	c.evState.Attrs["悟性"] = 0
+	if got := c.wisdom(); got != 0 {
+		t.Fatalf("账本悟性 0，wisdom() = %d，期望 0（不应回退模板）", got)
+	}
+
+	// 键不存在才走模板兜底，保持老号/测试 Conn 的行为不变。
+	delete(c.evState.Attrs, "悟性")
+	if got := c.wisdom(); got != 26 {
+		t.Fatalf("悟性键缺失应回退 0x1E 模板 26，实际 %d", got)
 	}
 }
 

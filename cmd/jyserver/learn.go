@@ -101,14 +101,17 @@ func skillCoefOf(skill uint32) float64 {
 // wisdom 取玩家悟性。
 //
 // 优先用存档里的「悟性」（事件/道具加过悟性时以它为准）；
-// 没有则读 0x1E 模板的属性区。新布局七维在**包尾 −837**（jyproto.OffAttrsFromEnd），
-// 顺序 臂力 胆识 悟性 富源 定力 机敏 根骨，悟性是第 3 个 → 偏移 +2。
-// 1413 字节模板对应 @0x242，值 26；用相对偏移是为了兼容不同长度的 0x1E（文档 71 §2.1）。
-// 模板也读不到时退回 20，保证不会因为缺字段变成「投点不加熟练度」。
+// **键存在就原样返回，包括 0 和负数** —— 装备减益可以把账本悟性打到负数，
+// 那是个真实值，不能被当成「字段缺失」回退到模板 26（否则悟性 −15 反而按
+// 26/2 加熟练度）。钳制只发生在消费端 learnGain（max(0,悟性)）与 learnCost。
+// 只有键不存在才读 0x1E 模板的属性区。新布局七维在**包尾 −837**
+// （jyproto.OffAttrsFromEnd），顺序 臂力 胆识 悟性 富源 定力 机敏 根骨，
+// 悟性是第 3 个 → 偏移 +2。1413 字节模板对应 @0x242，值 26；用相对偏移是为了
+// 兼容不同长度的 0x1E（文档 71 §2.1）。模板也读不到时退回 20。
 func (c *Conn) wisdom() int {
 	c.mu.Lock()
 	if c.evState != nil {
-		if w := c.evState.Attrs["悟性"]; w > 0 {
+		if w, ok := c.evState.Attrs["悟性"]; ok {
 			c.mu.Unlock()
 			return w
 		}
@@ -124,10 +127,17 @@ func (c *Conn) wisdom() int {
 	return 20
 }
 
-// learnGain 返回本次投入 pts 点学习点数换来的熟练度（悟性/2 每点，向下取整）。
+// learnGain 返回本次投入 pts 点学习点数换来的熟练度（max(0,悟性)/2 每点，向下取整）。
+//
+// 2026-12-09 用户定案：账本悟性可以为负（面板只在下发层夹到 0，账本保留真值
+// 以便脱装备还原），但负悟性绝不能变成倒扣熟练度。这里显式钳到 0：
+// 悟性 −15 投 1 点 → +0，而不是 −7。
 func learnGain(pts, wisdom int) int {
-	if pts <= 0 || wisdom <= 0 {
+	if pts <= 0 {
 		return 0
+	}
+	if wisdom < 0 {
+		wisdom = 0
 	}
 	return pts * wisdom / 2
 }
