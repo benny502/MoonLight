@@ -97,9 +97,10 @@ func TestSkillNeedExpFallbackCoef(t *testing.T) {
 
 func TestLearnGain(t *testing.T) {
 	cases := []struct{ pts, wis, want int }{
-		{1, 18, 9}, {1, 26, 13}, {2, 26, 26}, {0, 26, 0}, {1, 0, 0}, {3, 25, 37},
-		// 2026-12-09：负悟性必须钳到 0，不能倒扣熟练度。
-		{1, -1, 0}, {1, -15, 0}, {10, -24, 0},
+		{1, 18, 9}, {1, 26, 13}, {2, 26, 26}, {0, 26, 0}, {3, 25, 37},
+		// 2026-12-09：悟性低于 2 一律按 2 算（2/2 = 每点 1 熟练度），
+		// 既不能倒扣，也不能因为 /2 取整变成「投点白投」。
+		{1, 2, 1}, {1, 1, 1}, {1, 0, 1}, {1, -1, 1}, {1, -15, 1}, {10, -24, 10},
 	}
 	for _, c := range cases {
 		if got := learnGain(c.pts, c.wis); got != c.want {
@@ -118,8 +119,8 @@ func TestWisdomKeepsNonPositiveStoredValue(t *testing.T) {
 	if got := c.wisdom(); got != -15 {
 		t.Fatalf("账本悟性 -15，wisdom() = %d（不能被模板 26 覆盖）", got)
 	}
-	if got := learnGain(1, c.wisdom()); got != 0 {
-		t.Fatalf("悟性 -15 投 1 点熟练度 = %d，期望 0", got)
+	if got := learnGain(1, c.wisdom()); got != 1 {
+		t.Fatalf("悟性 -15 按 2 兜底投 1 点熟练度 = %d，期望 1", got)
 	}
 
 	c.evState.Attrs["悟性"] = 0
