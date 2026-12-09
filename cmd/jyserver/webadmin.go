@@ -136,48 +136,77 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // ── 物品目录 ─────────────────────────────────────────────────────────
 
 type webItem struct {
-	ID         uint32 `json:"id"`
-	Name       string `json:"name"`
-	Source     string `json:"source"`
-	Durability int    `json:"durability"`
+	ID         uint32   `json:"id"`
+	Name       string   `json:"name"`
+	Source     string   `json:"source"`  // 展示用：可同时属于多张表，如「装备/药品」
+	Sources    []string `json:"sources"` // 分类筛选用的标签列表
+	Durability int      `json:"durability"`
 }
 
-// webItemCatalog 汇总三张表：装备、药品、宝盒。同 ID 只保留一次，优先级装备 > 药品 > 宝盒。
+// webItemCatalog 汇总装备、药品、宝盒三张表。
+//
+// 关键：三张表的 ID **大量重叠** —— 药品.csv 936 件里有 929 件也在 装备数据.csv
+// 里（装备表记基础属性，药品表记食用效果），宝盒 37746 也同时在装备表。
+// 所以同 ID 只保留一条记录，但要把它出现过的表名都记进 Sources，
+// 否则「药品」页签只剩 7 件独有 ID、「宝盒」只剩 2 个（2026-12-09 用户实测）。
+//
+// 展示名/耐久优先取装备表（信息更全），药品表只在装备表没有该 ID 时提供。
 func webItemCatalog() []webItem {
-	byID := map[uint32]webItem{}
+	byID := map[uint32]*webItem{}
+	addTag := func(id uint32, tag string) {
+		it, ok := byID[id]
+		if !ok {
+			it = &webItem{ID: id}
+			byID[id] = it
+		}
+		for _, s := range it.Sources {
+			if s == tag {
+				return
+			}
+		}
+		it.Sources = append(it.Sources, tag)
+	}
 	if t := setup.tables; t != nil {
 		for id, eq := range t.Equipment {
 			if eq == nil || id == 0 {
 				continue
 			}
-			byID[id] = webItem{ID: id, Name: eq.Name, Source: "装备", Durability: int(eq.Durability)}
+			addTag(id, "装备")
+			byID[id].Name = eq.Name
+			byID[id].Durability = int(eq.Durability)
 		}
 		for id, med := range t.Medicine {
 			if med == nil || id == 0 {
 				continue
 			}
-			if _, exists := byID[id]; exists {
-				continue
+			addTag(id, "药品")
+			it := byID[id]
+			if it.Name == "" {
+				it.Name = med.Name
+				it.Durability = int(med.Durability)
 			}
-			byID[id] = webItem{ID: id, Name: med.Name, Source: "药品", Durability: int(med.Durability)}
 		}
 		for id := range t.GiftBoxes {
 			if id == 0 {
 				continue
 			}
-			if _, exists := byID[id]; exists {
-				continue
+			addTag(id, "宝盒")
+			it := byID[id]
+			if it.Name == "" {
+				it.Name = fmt.Sprintf("宝盒 %d", id)
+				it.Durability = 200
 			}
-			name := fmt.Sprintf("宝盒 %d", id)
-			if eq := t.Equipment[id]; eq != nil && eq.Name != "" {
-				name = eq.Name
-			}
-			byID[id] = webItem{ID: id, Name: name, Source: "宝盒", Durability: 200}
 		}
+	}
+	// 固定展示顺序，保证三条标签的文案稳定。
+	order := map[string]int{"装备": 0, "药品": 1, "宝盒": 2}
+	for _, it := range byID {
+		sort.Slice(it.Sources, func(i, j int) bool { return order[it.Sources[i]] < order[it.Sources[j]] })
+		it.Source = strings.Join(it.Sources, "/")
 	}
 	out := make([]webItem, 0, len(byID))
 	for _, it := range byID {
-		out = append(out, it)
+		out = append(out, *it)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out

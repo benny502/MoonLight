@@ -123,15 +123,42 @@ func TestWebAdminAPI(t *testing.T) {
 		t.Fatalf("物品目录失败：%d / %v", code, out)
 	}
 	found := false
+	both := false
+	medCount := 0
+	boxCount := 0
 	for _, v := range out["data"].([]any) {
 		it := v.(map[string]any)
-		if uint32(it["id"].(float64)) == 11047 {
+		id := uint32(it["id"].(float64))
+		if id == 11047 {
 			found = true
-			break
+		}
+		// 药品表 936 件里 929 件与装备表同 ID，必须两条标签都在。
+		if id == 31167 {
+			hasEquip, hasMed := false, false
+			for _, s := range it["sources"].([]any) {
+				if s == "装备" {
+					hasEquip = true
+				}
+				if s == "药品" {
+					hasMed = true
+				}
+			}
+			both = hasEquip && hasMed
+		}
+		for _, s := range it["sources"].([]any) {
+			if s == "药品" {
+				medCount++
+			}
+			if s == "宝盒" {
+				boxCount++
+			}
 		}
 	}
 	if !found {
 		t.Fatal("物品目录里没有传家宝刀 11047")
+	}
+	if !both || medCount != 936 || boxCount != 3 {
+		t.Fatalf("目录标签统计错误：31167 双标签=%v 药品=%d 宝盒=%d（期望 936/3）", both, medCount, boxCount)
 	}
 
 	code, out = post("/api/items/give", `{"itemID":11047,"count":2}`)

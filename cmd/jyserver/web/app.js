@@ -26,7 +26,9 @@ createApp({
     sourceCounts() {
       const out = { 全部: this.items.length, 装备: 0, 药品: 0, 宝盒: 0 };
       for (const it of this.items) {
-        if (out[it.source] !== undefined) out[it.source]++;
+        for (const tag of it.sources || []) {
+          if (out[tag] !== undefined) out[tag]++;
+        }
       }
       return out;
     },
@@ -34,7 +36,7 @@ createApp({
       const q = this.itemQuery.trim().toLowerCase();
       let list = this.items;
       if (this.activeSource !== '全部') {
-        list = list.filter(it => it.source === this.activeSource);
+        list = list.filter(it => (it.sources || []).includes(this.activeSource));
       }
       if (q) {
         list = list.filter(it =>
