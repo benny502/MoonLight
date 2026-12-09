@@ -97,7 +97,7 @@ func BuildFrame(cmd byte, args []byte, key byte) ([]byte, error) {
 // BuildFrameMode 是 BuildFrame 的显式版本。
 //
 // forceLong=true 时即使参数很短也走长包（F5 B3），用来逐字节对齐
-// 那些私服明确用长包的命令（如 0x1B 物品刷新：9 字节载荷也套 F5）。
+// 那些私服明确用长包的命令（如 0x1B 新物品标记：9 字节载荷也套 F5）。
 // 客户端分帧器两种包头都认，强制长包不影响解析，只是让字节序与参考样本一致。
 func BuildFrameMode(cmd byte, args []byte, key byte, forceLong bool) ([]byte, error) {
 	n := len(args)

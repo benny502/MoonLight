@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
+	"jyserver/internal/jyproto"
 )
 
 // captureSock 把 send() 写出的整帧收下来，供单测检查命令字与载荷。
@@ -200,5 +202,54 @@ func TestUseItemHeirloomBox(t *testing.T) {
 		if c.evState.Items[int(wantID)] != 1 {
 			t.Fatalf("物品 %d 未写进账本：%+v", wantID, c.evState.Items)
 		}
+	}
+}
+
+// TestGiftBoxSendsBagReopenHint 回归：批量入包后必须补一句「请关窗重开」的文本提示。
+//
+// 背景（2026-12-09 反汇编定案，见 itemrefresh.go 文件头）：
+// 客户端物品窗口的格子只在开窗那一刻按当时的物品条数建出来，
+// 0x77 只写记录数组、0x1B 只给已有记录打「新物品」位，
+// 两者都不会让已打开的窗口重排。所以服务端唯一能做的是让玩家自己关窗重开。
+//
+// 这条断言保护的是「别再有人把提示删掉，以为补帧就能刷新界面」。
+func TestGiftBoxSendsBagReopenHint(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	cfg = defaultServerConfig()
+	setup.tables = jydata.NewTables()
+	for _, id := range heirloomGearIDs {
+		setup.tables.Equipment[id] = &jydata.Equipment{ItemID: id, Durability: 20}
+	}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+
+	args := []byte{0x32, 0x93, 0x00, 0x00, 0xC8, 0x01, 0x04, 0x00, 0x00, 0x00, 0x48}
+	handleUseItem(c, args)
+
+	// 传家礼盒 8 件 ≥ bagReopenHintMinItems，必须带提示。
+	want, err := jyproto.ToBig5(jyproto.SanitizeForBig5(bagReopenHint))
+	if err != nil {
+		t.Fatalf("提示文本无法转 Big5: %v", err)
+	}
+	found := false
+	for _, f := range sock.frames {
+		if bytes.Contains(f, want) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("礼盒下发 %d 件后应发「关窗重开」提示，共 %d 帧都没有该文本",
+			len(heirloomGearIDs), len(sock.frames))
+	}
+}
+
+// TestBagReopenHintMinItems 钉住门槛：件数不到 bagReopenHintMinItems 时不要刷屏。
+func TestBagReopenHintMinItems(t *testing.T) {
+	if bagReopenHintMinItems < 2 {
+		t.Fatalf("bagReopenHintMinItems 至少为 2，否则单件入包也会刷屏，实际 %d", bagReopenHintMinItems)
 	}
 }

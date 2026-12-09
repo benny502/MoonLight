@@ -43,6 +43,25 @@ const (
 	giftBoxMartialSecret = 37132 // 武学秘宝（0x910C），20 本武学秘本(满)
 )
 
+// bagReopenHint 是「物品栏不会自己重排」的提示尾巴，批量入包后拼在系统文本后面。
+//
+// 为什么必须有这句（2026-12-09 反汇编定案，详见 itemrefresh.go 文件头）：
+// 客户端物品窗口的格子是**开窗那一刻**按当时的物品条数建出来的，
+// 之后没有任何服务端帧能让已打开的窗口重排：
+//   - 0x77 的 FUN_0080c34c 只写记录数组，函数体内零界面调用；
+//   - 0x1B 的 FUN_00668b9c 只给已有记录打「新物品」位（rec+6 |= 0x80），
+//     不新建记录也不重画。
+//
+// 私服同样无解：辅助.ecode:4052 的 `物品保存加发封包` 只发 0x77 不带 0x1B，
+// 窗口1程序集.ecode 的批量购买分支里还留着注释「批量购买，需重登后显示！」。
+//
+// 所以只能靠这句话让玩家自己关窗重开，别指望补帧。
+const bagReopenHint = "物品栏不会自动重排，请关闭物品栏重新打开查看。"
+
+// bagReopenHintMinItems 是触发上面那句提示的件数门槛。
+// 单件入包时提示太吵（吃药、捡一件掉落都会走批量路径），取 5 件起。
+const bagReopenHintMinItems = 5
+
 // heirloomGearIDs 是传家礼盒下发的 8 件传家宝，顺序照私服装备表/礼盒清单。
 var heirloomGearIDs = []uint32{
 	11047, // 传家宝刀
@@ -216,16 +235,17 @@ func handleGiftBoxUse(c *Conn, args []byte, boxID int) {
 
 	// 0x77 只把物品塞进客户端的背包数组，不会重画物品窗口：
 	// 一次开盒拿到几十上百件时，超出可视区的那些必须关窗再开才看得到。
-	// 补一帧 0x1B（私服购买成功后的同款刷新帧）让客户端重排列表。
-	//
-	// 它走客户端的 FUN_0080a354 —— 那个函数只遍历已有的 11 字节物品记录，
-	// 给匹配项打上 0x80 标志并写入尾部 4 字节，**不新建记录**，
-	// 所以与 0x77（FUN_0080c34c，真正入包）叠加不会把物品变成两份。
+	// 补一帧 0x1B 只是把这几件标成「新物品」（私服购买成功后的同款帧），
+	// 它不重排格子，所以真正管用的是下面那句文本提示。
 	if err := c.sendItemRefresh(given); err != nil {
-		c.log.Errorf("[#%d] 礼盒 %d 后发 0x1B 刷新失败: %v", c.id, boxID, err)
+		c.log.Errorf("[#%d] 礼盒 %d 后发 0x1B 新物品标记失败: %v", c.id, boxID, err)
 	}
 
-	c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。", total))
+	if total >= bagReopenHintMinItems {
+		c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。%s", total, bagReopenHint))
+	} else {
+		c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。", total))
+	}
 	c.log.Infof("[#%d] 使用礼盒 %d：下发 %d 件物品（%d 种）", c.id, boxID, total, len(items))
 }
 

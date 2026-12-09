@@ -365,7 +365,7 @@ func (c *Conn) send(cmd byte, args []byte) error {
 
 // sendLong 与 send 相同，但**强制走长包**（F5 B3），不按 249 字节分界自动选。
 //
-// 只给那些私服明确用长包、且我们想逐字节对齐的场景用（目前只有 0x1B 物品刷新）。
+// 只给那些私服明确用长包、且我们想逐字节对齐的场景用（目前只有 0x1B 新物品标记）。
 // 客户端分帧器对两种包头都能解析，强制长包纯粹是为了和已验证可用的样本一致。
 func (c *Conn) sendLong(cmd byte, args []byte) error {
 	return c.sendFrame(cmd, args, true)
