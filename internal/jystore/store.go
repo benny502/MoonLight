@@ -66,6 +66,14 @@ CREATE TABLE IF NOT EXISTS player_kv (
 
 CREATE INDEX IF NOT EXISTS idx_kv_account_kind ON player_kv(account, kind);
 
+-- Web 管理工具与游戏登录共用的账号口令。
+-- 只存 SHA-256 摘要，不存明文；注册（第一次登录）时写入，之后不再覆盖。
+CREATE TABLE IF NOT EXISTS account_auth (
+    account       INTEGER PRIMARY KEY,
+    password_hash TEXT    NOT NULL,
+    created_at    TEXT
+);
+
 -- 点击映射：客户端 0x6B 的实体 id 是它自己的编号（Npc.Dat 顺序），
 -- 同一 id 同一地图永远指同一个 NPC，所以见过一次就能记住，之后按 id 认人。
 CREATE TABLE IF NOT EXISTS npc_click (
@@ -392,4 +400,37 @@ func (s *Store) Clicks() ([]ClickTarget, error) {
 		out = append(out, ct)
 	}
 	return out, rows.Err()
+}
+
+// AuthPassword 读账号已登记的口令摘要。
+//
+// ok=false 有两种情况：库里没有这个账号，或这是老存档还没登记过口令。
+// 调用方（游戏登录）把第一种当新号、第二种当「首次登录即注册」处理。
+func (s *Store) AuthPassword(account uint32) (hash string, ok bool, err error) {
+	if s == nil || s.db == nil || account == 0 {
+		return "", false, nil
+	}
+	err = s.db.QueryRow(`SELECT password_hash FROM account_auth WHERE account=?`, account).Scan(&hash)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return hash, hash != "", nil
+}
+
+// SetAuthPassword 登记账号口令摘要，已存在时不覆盖。
+//
+// 「不做复杂度校验」指注册时不检查长度/字符；这里只做唯一写入，
+// 避免老号每次登录都把口令改掉。
+func (s *Store) SetAuthPassword(account uint32, hash string) error {
+	if s == nil || s.db == nil || account == 0 || hash == "" {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO account_auth(account, password_hash, created_at) VALUES(?,?,?)`,
+		account, hash, now)
+	return err
 }

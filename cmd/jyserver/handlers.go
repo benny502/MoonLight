@@ -1026,6 +1026,22 @@ func handleLogin(c *Conn, args []byte) {
 		return
 	}
 
+	// 2026-12-09：补真正的口令校验。上面那条只证明「包没被改」，
+	// 不证明口令就是注册时那个 —— 任何人都能按算法重算 checksum。
+	// 账号首次登录时登记口令摘要，之后必须一致；Web 管理工具用同一套。
+	ok, registered, err := checkAccountPassword(acc, pw)
+	if err != nil {
+		c.log.Errorf("[#%d] 口令校验读档失败: %v", c.id, err)
+	}
+	if !ok {
+		c.log.Infof("[#%d] 登录口令不符：账号=%d", c.id, acc)
+		c.sendLoginFail()
+		return
+	}
+	if !registered {
+		c.log.Infof("[#%d] 首次登录，登记口令摘要：账号=%d", c.id, acc)
+	}
+
 	c.mu.Lock()
 	c.authed = true
 	c.account = acc

@@ -40,6 +40,14 @@ func (m pickupMode) String() string {
 
 // serverConfig 汇总服务端可调参数。
 type serverConfig struct {
+	// 监听端口。game_port 是 0x01 游戏协议端口（默认 6732）；
+	// web_* 是内置管理工具（Vue 页面 + REST API），默认 80。
+	// 命令行 -port 显式指定时优先于 game_port。
+	GamePort   int
+	WebEnabled bool
+	WebPort    int
+	WebBind    string
+
 	LogLevel      string          // 日志级别：debug / info / error（默认 info）
 	HitMultiplier int             // 打点倍数：单杀实战 = 60 × 倍数（文档 43 §十二）
 	GateRatio     float64         // 收益门槛：怪实战 / 玩家实战 低于此值 → 无经验三件套
@@ -218,6 +226,11 @@ type serverConfig struct {
 // defaultServerConfig 是官方/私服现状对应的默认值。
 func defaultServerConfig() serverConfig {
 	return serverConfig{
+		GamePort:   6732,
+		WebEnabled: true,
+		WebPort:    80,
+		WebBind:    "0.0.0.0",
+
 		LogLevel:      "INFO", // 默认只看 INFO/ERROR，协议收发要把 config.ini 改成 debug 才打
 		HitMultiplier: 10,     // 私服 config.ini 现值，必须与实测 600 = 60×10 对齐
 		GateRatio:     0.05,   // 观测边界 0.0041(零) ~ 0.682(满额) 之间，待实测校准
@@ -382,6 +395,20 @@ func applyConfig(data []byte) {
 		val := strings.TrimSpace(string(line[eq+1:]))
 
 		switch {
+		case strings.EqualFold(string(key), "game_port"):
+			if n, err := strconv.Atoi(val); err == nil && n > 0 && n < 65536 {
+				cfg.GamePort = n
+			}
+		case strings.EqualFold(string(key), "web_enabled"):
+			cfg.WebEnabled = truthy(val)
+		case strings.EqualFold(string(key), "web_port"):
+			if n, err := strconv.Atoi(val); err == nil && n > 0 && n < 65536 {
+				cfg.WebPort = n
+			}
+		case strings.EqualFold(string(key), "web_bind"):
+			if val != "" {
+				cfg.WebBind = val
+			}
 		case strings.EqualFold(string(key), "log_level"):
 			// 无效值保持默认，别因为写错一个字就让日志全开或全关。
 			if lv, ok := parseLogLevel(val); ok {

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>服务器管理工具</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app" v-cloak>
+
+    <!-- 未登录：简洁的登录卡片 -->
+    <div v-if="!session" class="login-wrap">
+      <div class="card login-card">
+        <div class="login-mark">JY</div>
+        <h1>服务器管理工具</h1>
+        <p class="muted">使用游戏账号登录 · 密码为首次进入游戏时输入的密码</p>
+        <div class="alert" v-if="loginError">{{ loginError }}</div>
+        <form @submit.prevent="doLogin">
+          <label>账号</label>
+          <input v-model.trim="login.account" inputmode="numeric" placeholder="例如 101750">
+          <label>密码</label>
+          <input v-model="login.password" type="password" placeholder="游戏登录密码">
+          <button class="primary wide" type="submit" :disabled="busy">登录</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- 已登录 -->
+    <template v-else>
+      <header class="topbar">
+        <div class="brand">Down for Everyone<br><small>服务器管理工具</small></div>
+        <nav>
+          <a class="active" href="#">玩家管理</a>
+          <a href="#" @click.prevent="notify('后续功能会陆续加在这里')">系统状态</a>
+          <a href="#" @click.prevent="notify('后续功能会陆续加在这里')">工具</a>
+        </nav>
+        <button class="link-btn" @click="doLogout">登出</button>
+      </header>
+
+      <div class="layout">
+        <main>
+          <section class="card">
+            <h1>派发物品</h1>
+            <p class="muted">物品来自装备表 / 药品表 / 宝盒表。派发后立即写入当前账号存档；角色在线时同时发到背包。</p>
+            <div class="alert" v-if="itemError">{{ itemError }}</div>
+            <div class="alert ok" v-if="itemOK">{{ itemOK }}</div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label>搜索物品</label>
+                <input v-model.trim="itemQuery" placeholder="输入名称或 ID">
+                <select v-model.number="selectedItem" class="item-list" size="9">
+                  <option v-for="it in filteredItems" :key="it.id" :value="it.id">
+                    {{ it.id }} · {{ it.name }}（{{ it.source }}）
+                  </option>
+                </select>
+                <div class="hint">共 {{ items.length }} 件，当前显示 {{ filteredItems.length }} 件</div>
+              </div>
+              <div class="side-field">
+                <label>数量</label>
+                <input v-model.number="giveCount" type="number" min="1" max="1000">
+                <div class="selected" v-if="selectedItem">
+                  已选：<b>{{ selectedItemName }}</b>
+                </div>
+                <div class="selected muted" v-else>尚未选择物品</div>
+                <button class="primary" @click="giveItem" :disabled="busy || !selectedItem">派发</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <h1>标签管理</h1>
+            <p class="muted">左侧是当前存档已有的标记，右侧是标记配置表。添加/删除会立刻落入存档。</p>
+            <div class="alert" v-if="markError">{{ markError }}</div>
+
+            <div class="mark-grid">
+              <div class="mark-box">
+                <h3>当前存档标记 <span class="badge">{{ ownedMarks.length }}</span></h3>
+                <div class="empty" v-if="!ownedMarks.length">暂无标记</div>
+                <div class="mark-row" v-for="m in ownedMarks" :key="m.id">
+                  <span class="mark-name" :title="m.name">{{ m.name }}</span>
+                  <span class="mark-id">{{ m.id }}</span>
+                  <button class="danger small" @click="changeMark(m.id, false)">删除</button>
+                </div>
+              </div>
+              <div class="mark-box">
+                <h3>标记配置表 <span class="badge">{{ filteredMarks.length }}</span></h3>
+                <input v-model.trim="markQuery" placeholder="搜索标记名称或 ID">
+                <div class="empty" v-if="!filteredMarks.length">没有匹配的标记</div>
+                <div class="mark-row" v-for="m in filteredMarks" :key="m.id">
+                  <span class="mark-name" :title="m.name">{{ m.name }}</span>
+                  <span class="mark-id">{{ m.id }}</span>
+                  <button class="small" @click="changeMark(m.id, true)">添加</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <aside>
+          <div class="card">
+            <h3>当前账号</h3>
+            <div class="account">{{ session.account }}</div>
+            <div class="hint">与游戏登录使用同一账号体系</div>
+          </div>
+          <div class="card recent">
+            <h3>最近操作</h3>
+            <div class="empty" v-if="!recent.length">还没有操作记录</div>
+            <div class="recent-row" v-for="(r, i) in recent" :key="i">
+              <span>{{ r.text }}</span>
+              <span class="time">{{ r.time }}</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </template>
+  </div>
+
+  <script src="/vendor/vue.global.prod.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

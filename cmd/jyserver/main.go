@@ -571,11 +571,18 @@ func logBuildStamp(log *Logger) {
 }
 
 func main() {
-	port := flag.Int("port", 6732, "监听端口")
+	port := flag.Int("port", 0, "游戏协议监听端口（0 = 用 config.ini 的 game_port，默认 6732）")
 	bind := flag.String("bind", "0.0.0.0", "绑定地址")
 	verbose := flag.Bool("v", false, "额外打印原始密文/明文十六进制（同时临时开 debug 日志）")
 	configPath := flag.String("config", "", "config.ini 路径（留空则自动查找）")
 	flag.Parse()
+	gamePort := *port
+	if gamePort <= 0 {
+		gamePort = cfg.GamePort
+	}
+	if gamePort <= 0 {
+		gamePort = 6732
+	}
 
 	// 配置必须在建连之前就绪：vipAuto 的初值取自 cfg.AutoPickup。
 	if p := loadServerConfig(configCandidates(*configPath)); p != "" {
@@ -697,7 +704,7 @@ func main() {
 
 	log.Infof("=== JY 服务端启动 ===")
 	logBuildStamp(log)
-	log.Infof("  监听 %s:%d  初始密钥 0x%02X  记账金钱 %d 两", *bind, *port, serverKey, moneyDefault)
+	log.Infof("  监听 %s:%d  初始密钥 0x%02X  记账金钱 %d 两", *bind, gamePort, serverKey, moneyDefault)
 	log.Infof("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
 		dir, len(setup.shops), len(setup.masters), len(setup.masterSkills), setup.events.Len())
 	// S2：14/14 表逐表对账（固定顺序，便于人工核对私服原表行数）
@@ -724,14 +731,24 @@ func main() {
 	absDB, _ := filepath.Abs(dbPath)
 	log.Infof("  存档 %s：现有 %d 个玩家（按变更域增量落盘，无定时兜底）", absDB, players)
 	log.Infof("  客户端请用：登录器(双).exe  →  maina\\loginp.exe -%d  →  端口 %d（端口 = 6732 − 参数）",
-		6732-*port, *port)
+		6732-gamePort, gamePort)
 
-	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *bind, *port))
+	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *bind, gamePort))
 	if err != nil {
 		log.Errorf("!! 监听失败: %v", err)
 		os.Exit(1)
 	}
 	log.Infof("  已就绪，等待客户端……")
+
+	// Web 管理工具：与游戏服同进程、同存档、同账号口令。
+	// 默认 80 端口，可用 config.ini 的 [web] web_port/web_enabled/web_bind 改。
+	if cfg.WebEnabled {
+		addr := fmt.Sprintf("%s:%d", cfg.WebBind, cfg.WebPort)
+		log.Infof("  %s", describeWebConfig())
+		go startWebAdmin(addr)
+	} else {
+		log.Infof("  %s", describeWebConfig())
+	}
 
 	for {
 		sock, err := ln.Accept()
