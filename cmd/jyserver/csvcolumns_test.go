@@ -222,22 +222,29 @@ func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {
 		// 技能工具包 37683：2026-12-08 用户按客户端描述录入，
 		// 「开启后可获得钓竿、锅子、线轴、梭子、斧头、锯子、打铁锤、针线包、十字镐各 1」。
 		{giftBoxSkillKit, []uint32{45001, 45003, 45005, 45009, 45010, 45011, 45013, 45006, 45007}},
+		// 武学秘宝 37132：客户端描述「打开可获得20本武学秘本（满）」，
+		// CSV 用一行 count=20 配置，展开后仍是 20 个 63576。
+		{giftBoxMartialSecret, martialSecretBookIDs},
 	}
 	for _, tc := range cases {
-		got := tables.GiftBoxes[uint32(tc.boxID)]
-		if len(got) != len(tc.want) {
-			t.Fatalf("礼盒 %d 条数 = %d，期望 %d", tc.boxID, len(got), len(tc.want))
+		got := []uint32{}
+		for _, item := range tables.GiftBoxes[uint32(tc.boxID)] {
+			for i := 0; i < item.Count; i++ {
+				got = append(got, item.ItemID)
+			}
 		}
-		for i, item := range got {
-			if item.ItemID != tc.want[i] || item.Count != 1 {
-				t.Errorf("礼盒 %d 第 %d 项 = {%d,%d}，期望 {%d,1}",
-					tc.boxID, i+1, item.ItemID, item.Count, tc.want[i])
+		if len(got) != len(tc.want) {
+			t.Fatalf("礼盒 %d 展开后条数 = %d，期望 %d", tc.boxID, len(got), len(tc.want))
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("礼盒 %d 第 %d 项 = %d，期望 %d", tc.boxID, i+1, got[i], tc.want[i])
 			}
 		}
 	}
 	// 表里不能意外多出别的 boxID（防止手滑把备注行当数据）
-	if len(tables.GiftBoxes) != 3 {
-		t.Errorf("宝盒种类 = %d，期望 3", len(tables.GiftBoxes))
+	if len(tables.GiftBoxes) != 4 {
+		t.Errorf("宝盒种类 = %d，期望 4", len(tables.GiftBoxes))
 	}
 }
 

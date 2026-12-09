@@ -37,9 +37,10 @@ import (
 // 注意 0x77 的 `3C 01` 是「耐久 60 + 数量 1」，不是 16 位耐久 316；
 // 装备数据.csv 里传家宝耐久是 20，所以帧尾应为 `14 01`。
 const (
-	giftBoxHeirloom = 37682
-	giftBoxBlessed  = 37746 // 神佑套装组（0x9372），一套 13 件
-	giftBoxSkillKit = 37683 // 技能工具包（0x9333），一套 9 件生活工具
+	giftBoxHeirloom      = 37682
+	giftBoxBlessed       = 37746 // 神佑套装组（0x9372），一套 13 件
+	giftBoxSkillKit      = 37683 // 技能工具包（0x9333），一套 9 件生活工具
+	giftBoxMartialSecret = 37132 // 武学秘宝（0x910C），20 本武学秘本(满)
 )
 
 // heirloomGearIDs 是传家礼盒下发的 8 件传家宝，顺序照私服装备表/礼盒清单。
@@ -79,6 +80,17 @@ var blessedGearIDs = []uint32{
 // 「开启后可获得钓竿、锅子、线轴、梭子、斧头、锯子、打铁锤、针线包、十字镐各 1」。
 // 9 件都在 装备数据.csv 里（itemtype2=231，耐久 60），0x77 的耐久字节因此是 60。
 // 顺序照客户端描述文案，不按 itemID 排序 —— 帧序与文案一致才好对抓包。
+// 武学秘宝 37132 的客户端描述：「打开可获得20本武学秘本（满）」。
+// 武学秘本(满) = 63576（装备数据.csv itemtype2=235），空本 63575 不发。
+// 真机 0x0B：0C 91 00 00 C8 01 04 00 00 00 8A（2026-12-09 14:25）。
+var martialSecretBookIDs = func() []uint32 {
+	out := make([]uint32, 20)
+	for i := range out {
+		out[i] = 63576
+	}
+	return out
+}()
+
 var skillKitIDs = []uint32{
 	45001, // 钓竿
 	45003, // 锅子
@@ -94,9 +106,10 @@ var skillKitIDs = []uint32{
 // giftBoxContents 是硬编码兜底表，只在 宝盒内容.csv 未加载时用（测试/老部署）。
 // 正常运行时内容全部来自 setup.tables.GiftBoxes —— 加新宝盒只改 CSV，不改代码。
 var giftBoxContents = map[int][]uint32{
-	giftBoxHeirloom: heirloomGearIDs,
-	giftBoxBlessed:  blessedGearIDs,
-	giftBoxSkillKit: skillKitIDs,
+	giftBoxHeirloom:      heirloomGearIDs,
+	giftBoxBlessed:       blessedGearIDs,
+	giftBoxSkillKit:      skillKitIDs,
+	giftBoxMartialSecret: martialSecretBookIDs,
 }
 
 // giftBoxItemsOf 取宝盒的固定内容列表。
