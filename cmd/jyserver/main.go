@@ -729,6 +729,7 @@ func main() {
 		c["标记"], c["商城"], c["答题"], c["兑换"], c["防挂验证"])
 	log.Infof("              刷怪表 %d 行（本服自建分布，[battle] spawn_table=%v）",
 		c["刷怪表"], cfg.SpawnTableOn)
+	log.Infof("              飞天行空 %d 个传送目标（官服 0x99 序号表）", c["飞天行空"])
 	giftRows, giftItems := 0, 0
 	for _, items := range setup.tables.GiftBoxes {
 		for _, it := range items {
