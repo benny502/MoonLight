@@ -129,6 +129,10 @@ func (c *Conn) loadPlayerState() {
 			c.mu.Lock()
 			c.evState = kvToState(pl)
 			studyTotal := c.evState.Attrs[attrStudyPoints]
+			// 金钱以存档为准（2026-12-09）：旧实现每次都从 moneyDefault 重来，
+			// 于是商店买东西扣掉的银子重登就回来了。负数（历史上被事件扣穿过）
+			// 直接丢弃，回退 moneyDefault —— 这是当初不用存档值的唯一理由。
+			c.adoptSavedMoneyLocked()
 			if pl.Map != 0 {
 				c.lastMap = uint16(pl.Map)
 				c.lastX, c.lastY = uint16(pl.X), uint16(pl.Y)
@@ -159,6 +163,7 @@ func (c *Conn) loadPlayerState() {
 		var migratedState *jyevents.State
 		c.mu.Lock()
 		c.evState = sv.toState()
+		c.adoptSavedMoneyLocked()
 		if hadLegacyStudy && setup.store == nil {
 			migratedState = cloneStateLocked(c.evState)
 		}

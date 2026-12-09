@@ -509,6 +509,109 @@ func patchCharDataItemEquip(payload []byte, st *jyevents.State) (int, error) {
 	return n, nil
 }
 
+// unequipDeletedItemAttrs 在 attrs 里卸下所有穿着 itemID 的装备槽，返回需要落盘的变更。
+//
+// 为什么需要：物品被删（Web 离线删除、事件扣物品、改档）时只清了 Items 账本，
+// 装备槽键「物品装备_<pos>」还留在 Attrs 里，重登就变成"背包没有、装备栏还穿着"的幽灵装备。
+// 删除物品时必须同步卸下对应槽位。
+//
+// 不依赖 Conn，在线/离线两条路径共用；调用方负责持锁（在线）或直接改存档 map（离线）。
+// 强度重算与七维扣回都按脱装备口径（与 handleUnequipItem16 一致）。
+func unequipDeletedItemAttrs(attrs map[string]int, itemID uint32) map[string]int {
+	changes := map[string]int{}
+	if attrs == nil || itemID == 0 {
+		return changes
+	}
+	var eq *jydata.Equipment
+	if setup.tables != nil {
+		eq = setup.tables.Equipment[itemID]
+	}
+
+	for pos := range itemEquipSlotNames {
+		if uint32(attrs[itemEquipAttrKey(pos)]) != itemID {
+			continue
+		}
+		// 清槽位与耐久
+		attrs[itemEquipAttrKey(pos)] = 0
+		attrs[itemEquipDuraAttrKey(pos)] = 0
+		changes[itemEquipAttrKey(pos)] = 0
+		changes[itemEquipDuraAttrKey(pos)] = 0
+
+		// 七维增减扣回（含负数减益）
+		if eq != nil {
+			for _, a := range equipSevenAttrTable {
+				mod := int(a.get(eq))
+				if mod == 0 {
+					continue
+				}
+				attrs[a.name] -= mod
+				changes[a.name] = attrs[a.name]
+			}
+		}
+	}
+
+	// 重算总强度（从清空后的 8 槽出发）
+	bareW, bareA := attrs[attrBareWeaponStrength], attrs[attrBareArmorStrength]
+	weapon, armor := bareW, bareA
+	if setup.tables != nil {
+		for pos := range itemEquipSlotNames {
+			id := uint32(attrs[itemEquipAttrKey(pos)])
+			slotted := setup.tables.Equipment[id]
+			if slotted == nil {
+				continue
+			}
+			if pos == 0x06 {
+				weapon += int(slotted.Attack)
+			} else {
+				armor += int(slotted.Defense)
+			}
+		}
+	}
+	attrs[attrTotalWeaponStrength] = weapon
+	attrs[attrTotalArmorStrength] = armor
+	changes[attrTotalWeaponStrength] = weapon
+	changes[attrTotalArmorStrength] = armor
+	return changes
+}
+
+// pruneStaleEquippedItems 登录自愈：装备槽里的 itemID 若已不在物品账本里，
+// 说明这件装备被删过（Web/事件/改档），但槽键残留 → 清槽、重算强度、落盘。
+//
+// 兜底场景：在线删物品时客户端会自己发 0x16 脱装备（23:31 实测），正常不会残留；
+// 但如果客户端某次没发 0x16（关窗/异常），槽键就会留在存档里，靠这里收尾。
+// 注意只看「槽里有 id 但账本没有」——装备穿着时物品仍在 Items 账本里（穿装备不扣账本），
+// 所以正常穿着的装备不会被误清。
+func (c *Conn) pruneStaleEquippedItems() {
+	if c == nil || c.evState == nil {
+		return
+	}
+	c.mu.Lock()
+	var stale []uint32
+	for pos := range itemEquipSlotNames {
+		id := uint32(c.evState.Attrs[itemEquipAttrKey(pos)])
+		if id == 0 {
+			continue
+		}
+		if c.evState.Items[int(id)] > 0 {
+			continue
+		}
+		stale = append(stale, id)
+	}
+	if len(stale) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	changes := map[string]int{}
+	for _, id := range stale {
+		for k, v := range unequipDeletedItemAttrs(c.evState.Attrs, id) {
+			changes[k] = v
+		}
+	}
+	c.mu.Unlock()
+	c.saveAttrs(changes)
+	c.log.Infof("[#%d] 登录自愈：清掉 %d 件已不在账本里的装备（%v）", c.id, len(stale), stale)
+}
+
 // sendItemEquipOnLogin 用 0x17 把存档里的 8 槽装备补发回客户端。
 // 装备栏格子由 0x1E 装备区承载（sendCharData 里已写），这里补 0x17 是为了
 // 走一遍客户端的「穿上」渲染路径，让纸娃娃在登录时就是穿好的样子。

@@ -42,13 +42,48 @@ func TestShopList09Official(t *testing.T) {
 	}
 }
 
-// 购买回执必须是 9 字节：03 + u32 物品id + u32 0
+// 0x0A 载荷必须按 8 字节切成「物品id + 价格」。
+// 真实样本：23:39:09 本服日志 `22 79 00 00 F4 01 00 00` = 鸡腿 31010，价格 500。
+func TestParseBuy0AIsPriceNotCount(t *testing.T) {
+	raw, _ := hex.DecodeString("22790000f4010000")
+	lines := parseBuy0A(raw)
+	if len(lines) != 1 {
+		t.Fatalf("应解析出 1 件，实际 %d", len(lines))
+	}
+	if lines[0].ID != 31010 {
+		t.Errorf("物品 id 应为 31010，实际 %d", lines[0].ID)
+	}
+	if lines[0].Price != 500 {
+		t.Errorf("第二字段是价格 500（不是数量），实际 %d", lines[0].Price)
+	}
+}
+
+// 多件购买：两组 8 字节 → 两条记录。
+func TestParseBuy0AMultiple(t *testing.T) {
+	raw, _ := hex.DecodeString("22790000f4010000" + "e980000002000000")
+	lines := parseBuy0A(raw)
+	if len(lines) != 2 {
+		t.Fatalf("应解析出 2 件，实际 %d", len(lines))
+	}
+	if lines[1].ID != 0x80E9 || lines[1].Price != 2 {
+		t.Errorf("第二件应为 0x80E9/2，实际 %d/%d", lines[1].ID, lines[1].Price)
+	}
+}
+
+// 购买回执必须是 9 字节一条：01 + u32 物品id + u32 **扣款后余额**。
+//
+// 对齐私服 窗口1程序集.ecode:4414
+//
+//	物品购买成功封包 += " 01 " + 物品名称[k] + " " + 四字节十转十六(角色金钱)
+//
+// 旧实现发 03 + id + 0，客户端把余额读成 0，于是 110000 买 500 的东西也弹「钱不够」。
 func TestBuyAck09Shape(t *testing.T) {
-	ack := make([]byte, 9)
-	ack[0] = 0x03
-	ack[1], ack[2], ack[3], ack[4] = 0xe9, 0x80, 0x00, 0x00
-	want, _ := hex.DecodeString("03e980000000000000")
-	if !bytes.Equal(ack, want) {
-		t.Fatalf("得到 %x，期望 %x", ack, want)
+	got := buildBuyAck0A([]buyAckRec{{ItemID: 0x80E9, Money: 109500}})
+	want, _ := hex.DecodeString("01e9800000" + "bcab0100") // 109500 = 0x0001ABDC
+	if !bytes.Equal(got, want) {
+		t.Fatalf("得到 %x，期望 %x", got, want)
+	}
+	if len(got) != 9 {
+		t.Fatalf("单件回执应为 9 字节，实际 %d", len(got))
 	}
 }

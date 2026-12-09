@@ -120,7 +120,9 @@ func TestEventTriggerDisabledByDefault(t *testing.T) {
 	}
 }
 
-// D0 跨四图门禁判据：isFinalClick + 事件表命中 + 白名单三层缺一不可。
+// 历史门禁（事件表命中 + 白名单）的函数级回归。
+// 2026-12-09 起 @16 已不再是门禁：主流程只按 (地图,@6) 查表。
+// 本测试仅守 shouldExecuteEvent 这层遗留白名单逻辑仍可独立工作。
 func TestShouldExecuteEventThreeLayers(t *testing.T) {
 	savedSetup, savedAllow := setup, eventTriggerAllow
 	defer func() { setup, eventTriggerAllow = savedSetup, savedAllow }()
@@ -155,9 +157,9 @@ func TestShouldExecuteEventThreeLayers(t *testing.T) {
 		// 缺事件表命中：取消/算了/参观类末级项天然安全。
 		{"扬州算了 事件表无16", 8118, 16, 0, false},
 		{"参观 事件表无13", 8118, 13, 0, false},
-		// 缺末级：菜单/对话层即使 @6 命中事件表也不执行（防中间级误扣）。
-		{"京城菜单层 off=-3", 2824, 7, -3, false},
-		{"京城对话层 off=-6", 2824, 8, -6, false},
+		// 2026-12-09：@16 不再是门禁。同一 (地图,@6) 无论层级值如何，判定一致。
+		{"京城 off=-3 与 off=0 判定一致", 2824, 7, -3, true},
+		{"京城 off=-6 白名单外仍拒绝", 2824, 8, -6, false},
 	}
 	for _, tc := range cases {
 		if got := shouldExecuteEvent(tc.mapID, tc.eventID, tc.off16); got != tc.want {
@@ -167,8 +169,9 @@ func TestShouldExecuteEventThreeLayers(t *testing.T) {
 	}
 }
 
-// D0 定案：末级判据只看 u16@16==0，负值一律非末级。
-func TestIsFinalClick(t *testing.T) {
+// 历史判据的字段级回归（已废弃，不在主流程使用）。
+// 2026-12-09 实测推翻"0=末级"结论：新手点点明整链无 0，且有正值。
+func TestIsFinalClickLegacy(t *testing.T) {
 	for _, tc := range []struct {
 		off  int16
 		want bool

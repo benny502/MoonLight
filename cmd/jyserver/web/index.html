@@ -77,6 +77,23 @@
           </section>
 
           <section class="card">
+            <h1>玩家物品栏 <span class="badge">{{ ownedItems.length }}</span></h1>
+            <p class="muted">当前账号所持的全部物品（在线读游戏内账本，离线读存档）。可输入数量删除；删除只清服务端账本，在线背包需重登或关窗重开才会刷新。</p>
+            <div class="alert" v-if="ownedItemError">{{ ownedItemError }}</div>
+            <input v-model.trim="ownedItemQuery" placeholder="搜索物品名称或 ID">
+            <div class="empty" v-if="!filteredOwnedItems.length">
+              {{ ownedItems.length ? '没有匹配的物品' : '背包里还没有物品' }}
+            </div>
+            <div class="mark-row" v-for="it in filteredOwnedItems" :key="it.id">
+              <span class="mark-name" :title="it.name">{{ it.name }}</span>
+              <span class="mark-id">{{ it.id }}</span>
+              <span class="badge">×{{ it.count }}</span>
+              <input class="qty" v-model.number="delCounts[it.id]" type="number" min="1" :max="it.count" :placeholder="'1..' + it.count">
+              <button class="danger small" @click="deleteOwnedItem(it)" :disabled="busy">删除</button>
+            </div>
+          </section>
+
+          <section class="card">
             <h1>标签管理</h1>
             <p class="muted">左侧是当前存档已有的标记，右侧是标记配置表。添加/删除会立刻落入存档。</p>
             <div class="alert" v-if="markError">{{ markError }}</div>

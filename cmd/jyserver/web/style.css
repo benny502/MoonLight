@@ -102,6 +102,10 @@ aside { display: flex; flex-direction: column; gap: 20px; }
 .mark-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #f2f2f2; }
 .mark-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mark-id { color: var(--muted); font-size: 12px; }
+/* 物品栏数量输入：必须压过上面的全局 input[type=number]{width:100%}，
+   否则它会撑满整行、把 .mark-name（物品名）挤成 0 宽，只剩 ID 可见。 */
+.mark-row input.qty { width: 84px; flex: 0 0 84px; margin: 0; padding: 6px 8px; text-align: center; }
+.mark-row button { flex: 0 0 auto; white-space: nowrap; }
 .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
 
 /* ── 侧栏 ── */

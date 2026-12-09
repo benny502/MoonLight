@@ -11,21 +11,21 @@ package main
 //     京城 @6=7/8/9 → 事件 2824/7/8/9 = -300/-500/-800（外伤/内伤/气血）
 //     西夏 @6=6 → 1311/6 拜师 -300；@6=10 → 1311/10 外伤 -300
 //     大理 @6=24 → 3311/24 拜师 -300；@6=18 → 3311/18 外伤 -300
-//   - u16@16（偏移 16，有符号 i16）== 0 表示"这是末级选项"：
-//     25 帧里为 0 的 8 帧中，7 帧事件表命中 → 回 0x7B 扣钱；1 帧（扬州
-//     "算了" @6=16）事件表无此 id → 只回 0x7D 不扣钱。其余 17 帧
-//     （u16@16=-3/-6/-2）全只回 0x7D 菜单。
+//   - u16@16（偏移 16，有符号 i16）语义【未定案】。早前把它当"层级深度、
+//     0=末级"是从拜师等 25 帧推广来的，2026-12-09 被用户实测推翻：
+//     「新手点点明」整条对话走到底都没出现 0，值为 -7/-4/-2/-1/1，
+//     正数负数都有。私服 事件程序.ecode 只解析 byte[9..12]（地图+事件值），
+//     byte[16] 从未读取。故本文件保留该字段的解析供观察，但事件执行不再依赖它。
 //
 // 两条铁律（严格遵守"不猜机制"）：
 //  1. 0x7D 菜单回显逻辑（buildClickAck）已逐字段验证，保留不动：
 //     服务端只回显客户端 0x6B 自带的 @6 与 @21/@23，不查表。
-//  2. 事件执行需两层门禁 + 真值白名单（见 shouldExecuteEvent）：
-//     ① u16@16==0 ② 事件.csv(地图,@6) 命中且启用 ③ 真值白名单放行。
-//     取消/算了/参观/纯对话页在事件表无 id 或不是末级，天然安全。
-//     白名单默认全关——疗伤成功分支、金钱不足失败分支尚未抓真值，
-//     不贸然开启事件副作用。
+//  2. 事件执行只按 (地图,@6) 查事件表（见 handleClick6B / execClickEvent）。
+//     事件自身的 验证: 守卫与 Enabled 负责安全性；取消/算了/参观这类项
+//     在事件表无对应 id，天然无副作用。
 //
-// 完整证据：_re/d0/d0_npc_identity_truth.md、d0_medical_truth.md。
+// 完整证据：_re/d0/d0_npc_identity_truth.md、d0_medical_truth.md、
+// 本仓库 .workbuddy-ai/memory/2026-12-09.md（21:20 / 21:40 两条）。
 
 import (
 	"jyserver/internal/jyevents"
@@ -45,23 +45,21 @@ func shouldRunEvent(mapID uint16, eventID uint32) bool {
 	return eventTriggerAllow[[2]uint32{uint32(mapID), eventID}]
 }
 
-// isFinalClick 判断 u16@16 是否为 0（末级选项）。
-// D0 跨四图 25 帧：非 0 的帧一律只是菜单/对话层，从不执行事件。
+// isFinalClick 是历史遗留判据（u16@16==0 = 末级），2026-12-09 已废弃。
+//
+// 保留仅为兼容旧测试与字段观察：实测「新手点点明」整链无 0，层级值有
+// -7/-4/-2/-1/1。主流程 handleClick6B 已不再调用它，事件执行不看 @16。
 func isFinalClick(offset16 int16) bool {
 	return offset16 == 0
 }
 
-// shouldExecuteEvent 是末级事件执行的两层门禁 + 真值白名单（D0 定案）。
+// shouldExecuteEvent 是历史遗留的三层门禁，2026-12-09 已废弃，主流程不再调用。
 //
-// ① isFinalClick：u16@16 == 0（本帧是可选终点）
-// ② 事件表(地图,@6) 命中且 Enabled（取消/算了/参观在这一层被挡）
-// ③ shouldRunEvent：真值白名单放行（默认全关，防未抓真值的组合误触发）
-//
-// 三层缺一不可。纯函数，便于逐图测试。
+// 旧判据：① @16==0 ② 事件表命中且启用 ③ 真值白名单放行。
+// 新行为：只要 (地图,@6) 命中启用的事件表条目就执行，安全性由事件自身的
+// 验证: 守卫承担（语义已按私服对齐：验证:标记/物品 = 身上【没有】才通过，
+// 见 internal/jyevents/exec.go 的 Cond）。
 func shouldExecuteEvent(mapID uint16, eventID uint32, offset16 int16) bool {
-	if !isFinalClick(offset16) {
-		return false
-	}
 	ev, ok := eventByID(mapID, eventID)
 	if !ok || !ev.Enabled {
 		return false

@@ -312,6 +312,142 @@ func giveWebItem(account uint32, itemID uint32, count int) error {
 	return setup.store.UpsertKVs(account, []jystore.KVChange{{Kind: "item", Key: key, Val: total}})
 }
 
+type webOwnedItem struct {
+	ID    uint32 `json:"id"`
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// ownedWebItems 列出账号当前所持全部物品（服务端账本）。
+// 在线时读内存 evState.Items（权威，事件/Web 改动都先落这里），离线时读存档。
+// 名字查不到用 ID 兜底，与 sendItemGainMsg 口径一致。
+func ownedWebItems(account uint32) ([]webOwnedItem, error) {
+	items := map[string]int{}
+	if c := onlineConnOfAccount(account); c != nil {
+		c.mu.Lock()
+		if c.evState != nil {
+			for k, v := range c.evState.Items {
+				items[strconv.Itoa(k)] = v
+			}
+		}
+		c.mu.Unlock()
+	} else {
+		if setup.store == nil {
+			return nil, fmt.Errorf("存档未初始化")
+		}
+		p, _, err := setup.store.Load(account)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range p.Items {
+			items[k] = v
+		}
+	}
+
+	out := make([]webOwnedItem, 0, len(items))
+	for k, v := range items {
+		if v <= 0 {
+			continue
+		}
+		id, e := strconv.ParseUint(k, 10, 32)
+		if e != nil || id == 0 {
+			continue
+		}
+		out = append(out, webOwnedItem{ID: uint32(id), Name: webItemName(uint32(id)), Count: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// deleteWebItem 按数量删除玩家物品，返回实际删除数（持有不足时删到 0 为止）。
+//
+// 与事件里的「物品:ID:-N」同源：改服务端账本 + 落盘，并逐件发 S→C 0x6B
+// 让在线客户端背包当场减掉（官服 2026-12-09 23:04 抓包实证）。
+// 离线玩家只改存档，下次登录由 sendBackpackOnLogin 按新账本重建。
+func deleteWebItem(account uint32, itemID uint32, count int) (int, error) {
+	if count < 1 {
+		return 0, fmt.Errorf("删除数量必须 >= 1")
+	}
+	key := strconv.FormatUint(uint64(itemID), 10)
+
+	if c := onlineConnOfAccount(account); c != nil {
+		c.mu.Lock()
+		if c.evState == nil {
+			c.evState = jyevents.NewState()
+		}
+		have := c.evState.Items[int(itemID)]
+		if have <= 0 {
+			c.mu.Unlock()
+			return 0, fmt.Errorf("物品 %d 不在背包账本里", itemID)
+		}
+		removed := count
+		if removed > have {
+			removed = have
+		}
+		left := have - removed
+		if left <= 0 {
+			delete(c.evState.Items, int(itemID))
+		} else {
+			c.evState.Items[int(itemID)] = left
+		}
+
+		c.mu.Unlock()
+		c.saveItem(int(itemID), left)
+
+		// 只发 S→C 0x6B 让客户端背包当场减掉；**不要**在这里抢先清装备槽。
+		// 2026-12-09 23:31:44 实测：客户端收到 0x6B 后 19ms 会自己发 C→S 0x16
+		// 脱装备请求（args=06），由 handleUnequipItem16 正常清槽+发0x18+刷面板+落盘。
+		// 服务端若抢先清槽，客户端那条 0x16 会空转报「未找到已穿装备的槽」。
+		// 官服 23:04 抓包同理：删物品只发 0x6B，脱装备由客户端发起。
+		//
+		// 耐久用 itemDurability 与入包口径一致；发包在放锁后，避免持 c.mu 调 send。
+		if itemID <= 65535 {
+			dura := itemDurability(uint16(itemID))
+			for i := 0; i < removed; i++ {
+				if err := c.send(cmdItemDel6B, buildItemIn(uint16(itemID), dura, 1)); err != nil {
+					c.log.Errorf("[#%d] Web 删除 0x6B 发包失败 item=%d: %v", c.id, itemID, err)
+				}
+			}
+		}
+		c.log.Infof("[#%d] Web 删除物品 %d ×%d（余 %d，已发 0x6B，等客户端 0x16 脱装备）", c.id, itemID, removed, left)
+		return removed, nil
+	}
+
+	if setup.store == nil {
+		return 0, fmt.Errorf("存档未初始化")
+	}
+	p, exists, err := setup.store.Load(account)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, fmt.Errorf("账号 %d 没有存档", account)
+	}
+	have := p.Items[key]
+	if have <= 0 {
+		return 0, fmt.Errorf("物品 %d 不在存档里", itemID)
+	}
+	removed := count
+	if removed > have {
+		removed = have
+	}
+	left := have - removed
+	changes := []jystore.KVChange{{Kind: "item", Key: key, Val: left, Delete: left <= 0}}
+
+	// 物品删光时同步卸下穿着它的装备槽：否则重登后「背包没有、装备栏还穿着」
+	// （_attrs 里的「物品装备_<pos>」键残留，patchCharDataItemEquip 照它回填）。
+	// 在线路径不用这里——客户端收到 0x6B 会自己走 0x16 脱装备流程清槽。
+	if left <= 0 {
+		for k, v := range unequipDeletedItemAttrs(p.Attrs, itemID) {
+			changes = append(changes, jystore.KVChange{Kind: "attr", Key: k, Val: v})
+		}
+	}
+	if err := setup.store.UpsertKVs(account, changes); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
 type webMark struct {
 	ID   uint32 `json:"id"`
 	Name string `json:"name"`
@@ -451,6 +587,38 @@ func handleWebItems(w http.ResponseWriter, r *http.Request, _ uint32) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": webItemCatalog()})
 }
 
+func handleWebOwnedItems(w http.ResponseWriter, r *http.Request, account uint32) {
+	items, err := ownedWebItems(account)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": items})
+}
+
+func handleWebDeleteItem(w http.ResponseWriter, r *http.Request, account uint32) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var req struct {
+		ItemID uint32 `json:"itemID"`
+		Count  int    `json:"count"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		return
+	}
+	removed, err := deleteWebItem(account, req.ItemID, req.Count)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "data": map[string]any{"itemID": req.ItemID, "removed": removed},
+	})
+}
+
 func handleWebGiveItem(w http.ResponseWriter, r *http.Request, account uint32) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
@@ -515,6 +683,8 @@ func newWebMux() *http.ServeMux {
 	mux.HandleFunc("/api/logout", handleWebLogout)
 	mux.HandleFunc("/api/session", withWebAuth(handleWebSession))
 	mux.HandleFunc("/api/items", withWebAuth(handleWebItems))
+	mux.HandleFunc("/api/items/owned", withWebAuth(handleWebOwnedItems))
+	mux.HandleFunc("/api/items/delete", withWebAuth(handleWebDeleteItem))
 	mux.HandleFunc("/api/items/give", withWebAuth(handleWebGiveItem))
 	mux.HandleFunc("/api/marks/owned", withWebAuth(handleWebOwnedMarks))
 	mux.HandleFunc("/api/marks/all", withWebAuth(handleWebAllMarks))

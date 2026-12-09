@@ -40,8 +40,8 @@ func TestEventGiveReward(t *testing.T) {
 	t.Logf("事件: 名称=%q type=%d 指令数=%d", e.Name, e.Type, len(e.Actions))
 
 	st := NewState()
-	// 先满足 验证:标记:51392
-	st.Marks[51392] = 1
+	// 验证:标记:51392 = 身上【没有】51392 才能领（一次性任务防重）。
+	// 新号默认无标记，直接满足；不要再手工置位。
 
 	r, err := st.Run(e)
 	if err != nil {
@@ -61,14 +61,15 @@ func TestEventGiveReward(t *testing.T) {
 	}
 }
 
-// 守卫不满足时必须中止
+// 守卫不满足时必须中止：身上【已有】防重标记就不该再领。
 func TestGuardBlocks(t *testing.T) {
 	sc := loadTestScript(t)
 	e, ok := sc.Get(8, 11)
 	if !ok {
 		t.Fatal("找不到事件")
 	}
-	st := NewState() // 没有标记 51392
+	st := NewState()
+	st.Marks[51392] = 1 // 已领过 → 验证:标记:51392 不通过
 	r, err := st.Run(e)
 	if err != ErrGuard {
 		t.Fatalf("应当在守卫处中止，实际 err=%v", err)
@@ -109,12 +110,14 @@ func TestRunAllCollectUnknown(t *testing.T) {
 	for _, k := range sc.order {
 		e := sc.events[k]
 		st := NewState()
-		// 预置所有标记与属性，让守卫尽量通过
+		// 2026-12-09 语义反转后：验证:标记/物品 要求身上【没有】，
+		// 新 State 默认就满足；数值类（时间/实战/门派）仍需预置到阈值。
 		for _, a := range e.Actions {
 			if a.Kind == "验证" && len(a.Args) >= 2 {
-				if a.Args[0] == "标记" {
-					st.Marks[atoi(a.Args[1])] = 1
-				} else {
+				switch a.Args[0] {
+				case "标记", "标记2", "物品":
+					// 保持为空：没有才通过
+				default:
 					st.Attrs[a.Args[0]] = atoi(a.Args[1])
 				}
 			}

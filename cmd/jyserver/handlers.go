@@ -489,12 +489,8 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 	text, changes := applyEventResult(c.evState, e)
 	c.mu.Unlock()
 	c.saveEventChanges(changes)
+	// 2026-12-09 用户定案：事件匹配/执行结果只在日志里记，不发玩家。
 	c.log.Infof("[#%d] 执行事件 map=%d id=%d「%s」→ %s", c.id, e.Key.MapID, e.Key.EventID, e.Name, text)
-
-	// 反馈走 0x14 sub=3（系统讯息，已实测可显示）
-	if err := c.sendPossessionChange(jyproto.DialogSubSystem, text); err != nil {
-		c.log.Errorf("[#%d] 事件反馈发送失败: %v", c.id, err)
-	}
 }
 
 // buildSetPos08 构造 cmd=0x08 —— 官服实测 `f1 0a 3e 12 22 06 01`：
@@ -709,7 +705,8 @@ func handleClick71(c *Conn, args []byte) {
 //	@4  u16  地图
 //	@6  u16  页面/事件 id    客户端"我要哪一页"，服务端必须原样回进 0x7D
 //	@8  u32  会话内点击序号  递增，不是身份键（见 clicktable.go 顶部）
-//	@16 i16  层级            -3/-6/-2 = 菜单页；0 = 末级（可执行事件表）
+//	@16 i16  客户端字段       语义未定案；早前"层级深度/0=末级"的判断已被实测推翻
+//	                           （见 handleClick6B 注释）。服务端不读它。
 //	@18 u8   已走过的层数
 //	@19 ...  u16 选项 id 列表（末尾 0 是结束标记，中间的 0 = 離開）
 type clickReq struct {
@@ -822,11 +819,15 @@ func handleClick6B(c *Conn, args []byte) {
 	// 官服在 0x6B 之后、0x7D 之前先发一条 0x82 状态=9。
 	c.sendAck82(0x09)
 
-	// 末级：先执行事件表（扣钱 / 给物品 / 打标记 + 0x7B / 0x77 刷新），页面最后发。
+	// 先执行事件表（扣钱 / 给物品 / 打标记 + 0x7B / 0x77 刷新），页面最后发。
 	// execClickEvent 内部的 paidMarkOf 检查会在标记已存在时跳过重复扣钱。
-	if isFinalClick(req.Depth) {
-		c.execClickEvent(req.MapID, req.PageID)
-	}
+	//
+	// 2026-12-09 定案：不再用 @16==0 做门禁。用户实测整条「新手点点明」对话
+	// 走到底都没出现 0，层级值有 -7/-4/-2/-1/1，正数负数都有；而私服
+	// 事件程序.ecode 只解析 byte[9..12]（地图+事件值），byte[16] 从未读取。
+	// 服务端只按 (地图, @6) 查事件表，与私服一致。安全性交给事件自身的
+	// 验证: 守卫与 e.Enabled，而不是一个语义未明的客户端字段。
+	c.execClickEvent(req.MapID, req.PageID)
 
 	if err := c.send(cmdMenuAck7D, buildPage7D(replyPage, opts)); err != nil {
 		c.log.Errorf("[#%d] 回 0x7D 失败: %v", c.id, err)
@@ -874,10 +875,11 @@ func paidMarkOf(e *jyevents.Event) (uint32, bool) {
 	return 0, false
 }
 
-// execClickEvent 在末级点击（@16==0）时执行 (地图, 页id) 对应的事件表条目。
+// execClickEvent 对每次 0x6B 按 (地图, 页id) 查事件表并执行对应条目。
 //
-// 私服真机对照（西夏 1311 @6=6 → 0x7B + 文本 + 0x7D）：末级点击的副作用
-// 完全由事件表决定 —— 服务端不认 NPC、不认对话框，只认 (地图, @6)。
+// 私服真机对照（西夏 1311 @6=6 → 0x7B + 文本 + 0x7D）：点击的副作用
+// 完全由事件表决定 —— 服务端不认 NPC、不认对话框，也不看 @16，只认 (地图, @6)。
+// 2026-12-09 起本函数对每次 0x6B 都调用；没有事件表的页会立即返回，无副作用。
 func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	e, ok := eventByID(mapID, uint32(pageID))
 	if !ok {
@@ -908,14 +910,8 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 
 	// 需要条件（拜师 = "无门派"、收费 = "金钱>=300"）在事件表里，逐条求值。
 	if ok, why := e.Check(jyevents.CondCtx{Money: int64(money), Marks: marks}); !ok {
+		// 2026-12-09 用户定案：事件匹配成功与否都不发玩家，只记日志。
 		c.log.Infof("[#%d] 末级点击 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
-		// 排斥条件（"需要有某个标记才能进"）**不向客户端发滚动消息**。
-		// 客户端本来就会按标记翻对话树、自己给出对应提示；服务端再推一条
-		// 0x1A 只会多出一行与官服不同的系统消息（2026-12-06 用户要求）。
-		// 其余条件（拜师无门派、银两不足等）仍照旧提示。
-		if !strings.HasPrefix(why, "排斥条件命中：") {
-			c.sendSysText("【" + e.Name + "】" + why)
-		}
 		return
 	}
 
@@ -935,9 +931,9 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 收费类事件（属:金钱:-300）原表没写条件，这里补一道：钱不够就不执行，
 	// 免得服务端账被扣成负数（客户端余额不会变，两边就对不上了）。
 	if need := moneyCost(e); need > 0 && money < need {
+		// 同上：只记日志，不发玩家。
 		c.log.Infof("[#%d] 末级点击 map=%d 页=%d：需要 %d 两，现有 %d，拒绝",
 			c.id, mapID, pageID, need, money)
-		c.sendSysText("【" + e.Name + "】需要 " + strconv.Itoa(need) + " 兩，你的銀兩不夠。")
 		return
 	}
 
@@ -976,7 +972,83 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 		}
 		c.sendMarkGain(id)
 	}
-	c.sendSysText(text)
+
+	// 物品变更发包：按官服帧序「先删后加」（2026-12-09 23:04 官服抓包实证）。
+	//   - 入包 S→C 0x77，逐件发（私服 事件程序.ecode:754 也是逐件）。
+	//   - 删除 S→C 0x6B，逐件发（官服真帧 `6B 99 82 00 00 C8 01` = 删 33433）；
+	//     私服源码里这条帧是注释掉的，官服才有，以官服为准。
+	//   - stateDelta 传 0：applyEventResult 已改 evState.Items 且 saveEventChanges
+	//     已落盘，sendItemIn 不能再加一次账，否则数量翻倍。
+	//
+	// 拆两遍保证顺序：事件脚本里「物品:A:-1;物品:B:1」的删除先于入包发出，
+	// 与官服 2802/102 的 0x6B→0x77→0x7D 一致。
+	type itemOp struct {
+		id    uint16
+		dura  byte
+		count int
+	}
+	var dels, adds []itemOp
+	for _, ch := range changes {
+		if ch.Domain != "item" || ch.Delta == 0 {
+			continue
+		}
+		id64, err := strconv.ParseUint(strings.TrimSpace(ch.Key), 10, 16)
+		if err != nil || id64 == 0 || id64 > 65535 {
+			c.log.Errorf("[#%d] 事件物品 id 非法：%q", c.id, ch.Key)
+			continue
+		}
+		itemID := uint16(id64)
+		dura := itemDurability(itemID)
+		if ch.Delta < 0 {
+			// ch.Val 是扣减后的值，扣减前持有 = Val - Delta。
+			// 事件可能扣得比持有多（如 -5 但只有 2 件），删除帧不能超过真实持有。
+			before := ch.Val - ch.Delta
+			n := -ch.Delta
+			if n > before {
+				n = before
+			}
+			if n > 0 {
+				dels = append(dels, itemOp{itemID, dura, n})
+			}
+		} else {
+			adds = append(adds, itemOp{itemID, dura, ch.Delta})
+		}
+	}
+
+	// 第一遍：删除（S→C 0x6B），逐件。
+	for _, op := range dels {
+		for i := 0; i < op.count; i++ {
+			if err := c.send(cmdItemDel6B, buildItemIn(op.id, op.dura, 1)); err != nil {
+				c.log.Errorf("[#%d] 事件物品 0x6B 删除失败 item=%d: %v", c.id, op.id, err)
+			}
+		}
+		c.log.Infof("[#%d] 事件物品删除：item=%d ×%d（S→C 0x6B）", c.id, op.id, op.count)
+	}
+
+	// 第二遍：入包（S→C 0x77）+ 0x1B 新物品位 + 0x14 到账提示。
+	for _, op := range adds {
+		for i := 0; i < op.count; i++ {
+			if err := c.sendItemIn(op.id, op.dura, 1, 0); err != nil {
+				c.log.Errorf("[#%d] 事件物品 0x77 入包失败 item=%d: %v", c.id, op.id, err)
+			}
+		}
+		// 与 Web 派发/礼盒一致：0x77 只写记录表，补一帧 0x1B 打「新物品」位。
+		// 官服事件物品不发 0x1B，但本服保留（用户 2026-12-09 定案不动已有行为）。
+		if err := c.sendItemRefresh(itemRefreshEntries(uint32(op.id), op.dura, op.count)); err != nil {
+			c.log.Errorf("[#%d] 事件物品 0x1B 标记失败 item=%d: %v", c.id, op.id, err)
+		}
+		// 到账提示：像 Web 派发那样给玩家一条「获得 XX ×N」（0x14 副通道）。
+		// 用户 2026-12-09 定案保留（官服不发，但本服保留）。
+		c.sendItemGainMsg(op.id, op.count)
+		if op.count >= bagReopenHintMinItems {
+			c.log.Infof("[#%d] 事件物品入包 %d ×%d —— %s", c.id, op.id, op.count, bagReopenHint)
+		}
+		c.log.Infof("[#%d] 事件物品入包：item=%d ×%d 耐久=%d", c.id, op.id, op.count, op.dura)
+	}
+
+	// 2026-12-09 用户定案：事件匹配/执行结果只在日志里记，不再发系统文本给玩家。
+	// 私服原表也没有对应的提示帧——玩家靠对话树和背包变化自己感知。
+	_ = text // 上面 Infof 已记录完整执行结果
 }
 
 // Handler 是 C→S 命令的处理函数。
@@ -1166,6 +1238,9 @@ func handleClientInit(c *Conn, args []byte) {
 	// 客户端真的能显示了，此刻用 0x6E 逐槽补发存档里的装备，重登才保持勾选。
 	// 真服是把 16 槽塞在 0x1E 里，但那是 1965 字节布局，Go 服 1413 模板不能套。
 	c.sendEquipSlotsOnLogin()
+	// 登录自愈：装备槽里的物品若已被删（账本没有），先清槽再回填，
+	// 否则重登会显示「背包没有、装备栏还穿着」的幽灵装备。
+	c.pruneStaleEquippedItems()
 	// 物品装备 8 槽：真服在 0x1E 里带，Go 服模板无可靠槽位，用 0x17 逐槽补发。
 	c.sendItemEquipOnLogin()
 	// 官服登录 20:45:39 #91 在装备回填后发一帧 0x7B（1F/2F/30/24），
@@ -1462,6 +1537,25 @@ func (c *Conn) sendSysMsg(text string) {
 	_ = c.sendPossessionChange(jyproto.DialogSubSystem, text)
 }
 
+// sendItemGainMsg 给玩家一条「获得 <名字> ×N」到账提示，走 0x14 副通道，
+// 与 Web 派发（giveWebItem）口径一致。
+//
+// 2026-12-09 用户定案：玩家获得物品时像 Web 端那样发讯息。查名范围同 Web——
+// 装备/药品/宝盒三表；查不到就用 itemID 当名字兜底，后续在配置表补物品信息即可显示真名。
+// 与「事件流程文本」（验证/扣钱等叙述，用户已要求只记日志不发玩家）是两回事，别混。
+func (c *Conn) sendItemGainMsg(itemID uint16, count int) {
+	c.sendSysMsg(fmt.Sprintf("获得 %s ×%d", webItemName(uint32(itemID)), count))
+}
+
+// webItemName 查物品展示名：装备/药品/宝盒三表，查不到用 ID 兜底。
+// 供到账提示与 Web 物品栏共用，保证两处显示的口径一致。
+func webItemName(itemID uint32) string {
+	if it, ok := webItemByID(itemID); ok && it.Name != "" {
+		return it.Name
+	}
+	return strconv.FormatUint(uint64(itemID), 10)
+}
+
 // sendMarkGain 把「得到標記﹕<标记名> 」写进 0x14 sub=08 通道（持有物变更）。
 //
 // 私服新号首次付费真帧（2026-12-05 14:21:32，map=0x051F 页6）：
@@ -1550,4 +1644,21 @@ func (c *Conn) spendMoney(n int) int {
 	}
 	c.moneyNow -= n
 	return c.moneyNow
+}
+
+// adoptSavedMoneyLocked 用存档里的金钱初始化服务端账（**调用方必须已持 c.mu**）。
+//
+// 2026-12-09 改：旧实现每次登录都从 moneyDefault 重来，商店买完东西扣掉的银子
+// 重登就回来了，等于买东西不要钱。现在以存档为准，但仍保留当初唯一的顾虑 ——
+// 历史上有过被事件扣成负数的脏值，这种直接不采纳，留给 moneyDefault 兜底。
+func (c *Conn) adoptSavedMoneyLocked() {
+	if c.evState == nil {
+		return
+	}
+	v, ok := c.evState.Attrs["金钱"]
+	if !ok || v < 0 {
+		return
+	}
+	c.moneyNow = v
+	c.moneyInit = true
 }

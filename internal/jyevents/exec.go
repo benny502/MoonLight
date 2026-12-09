@@ -38,6 +38,7 @@ type Change struct {
 	Key    string
 	Val    int
 	Delete bool
+	Delta  int // 本次指令的增减量（仅 item 用于 0x77 发包；存档仍只用 Val/Delete）
 }
 
 // Result 记录一次执行的过程与结果。
@@ -50,7 +51,15 @@ type Result struct {
 
 // Cond 判断一条 验证: 指令是否通过。
 //
-// 实测形态：验证:标记:51392 / 验证:时间:5200 / 验证:实战:200000000
+// 2026-12-09 定案：语义按私服 事件程序.ecode:389-464 对齐——
+//
+//	验证:标记:X / 验证:物品:X  →  身上【没有】X 才通过（有则提示「无法接此任务」）
+//	验证:时间:N / 验证:实战:N  →  数值 >= N 才通过（不足提示「…不足」）
+//	验证:门派:N                →  门派 == N（离散 ID，不是阈值）
+//
+// 决定性证据：全表 82 条「验证:X 后发放同一 X」、0 条「验证:X 后消耗 X」。
+// 若按「有 X 才能执行」，这 82 条永远触发不了；按「没有 X 才能执行」
+// 则是标准的一次性领奖防重，全部自洽。
 func (s *State) Cond(a Action) (bool, string) {
 	desc := "验证:" + joinArgs(a.Args)
 	if len(a.Args) < 2 {
@@ -63,11 +72,13 @@ func (s *State) Cond(a Action) (bool, string) {
 	}
 	switch name {
 	case "标记":
-		return s.Marks[want] != 0, desc
+		return s.Marks[want] == 0, desc
 	case "标记2":
-		return s.Marks2[want] != 0, desc
+		return s.Marks2[want] == 0, desc
 	case "物品":
-		return s.Items[want] > 0, desc
+		return s.Items[want] <= 0, desc
+	case "门派":
+		return s.Attrs[name] == want, desc
 	default:
 		return s.Attrs[name] >= want, desc
 	}
@@ -125,7 +136,7 @@ func (s *State) Run(e *Event) (*Result, error) {
 			if len(a.Args) >= 2 {
 				id, n := atoi(a.Args[0]), atoi(a.Args[1])
 				s.Items[id] += n
-				ch := Change{Domain: "item", Key: a.Args[0], Val: s.Items[id]}
+				ch := Change{Domain: "item", Key: a.Args[0], Val: s.Items[id], Delta: n}
 				if s.Items[id] <= 0 {
 					delete(s.Items, id)
 					ch.Delete = true

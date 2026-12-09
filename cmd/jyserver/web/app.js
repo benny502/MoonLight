@@ -8,6 +8,10 @@ createApp({
       loginError: '',
       itemError: '',
       itemOK: '',
+      ownedItemError: '',
+      ownedItemQuery: '',
+      ownedItems: [],
+      delCounts: {},
       markError: '',
       busy: false,
       items: [],
@@ -43,6 +47,12 @@ createApp({
           String(it.id).includes(q) || (it.name || '').toLowerCase().includes(q) || (it.source || '').includes(q));
       }
       return list.slice(0, 300);
+    },
+    filteredOwnedItems() {
+      const q = this.ownedItemQuery.trim().toLowerCase();
+      if (!q) return this.ownedItems;
+      return this.ownedItems.filter(it =>
+        String(it.id).includes(q) || (it.name || '').toLowerCase().includes(q));
     },
     filteredMarks() {
       const q = this.markQuery.trim().toLowerCase();
@@ -109,16 +119,19 @@ createApp({
       try { await this.api('/api/logout', { method: 'POST' }); } catch (e) { /* 忽略 */ }
       this.session = null;
       this.items = [];
+      this.ownedItems = [];
       this.ownedMarks = [];
       this.allMarks = [];
     },
     async loadData() {
-      const [items, owned, all] = await Promise.all([
+      const [items, ownedItems, owned, all] = await Promise.all([
         this.api('/api/items'),
+        this.api('/api/items/owned'),
         this.api('/api/marks/owned'),
         this.api('/api/marks/all'),
       ]);
       this.items = items || [];
+      this.ownedItems = ownedItems || [];
       this.ownedMarks = owned || [];
       this.allMarks = all || [];
     },
@@ -146,6 +159,30 @@ createApp({
         this.push(this.itemOK);
       } catch (e) {
         this.itemError = e.message || '派发失败';
+      } finally {
+        this.busy = false;
+      }
+    },
+    async deleteOwnedItem(item) {
+      this.ownedItemError = '';
+      const n = Number(this.delCounts[item.id] || 1);
+      if (n < 1) {
+        this.ownedItemError = '删除数量必须 >= 1';
+        return;
+      }
+      this.busy = true;
+      try {
+        const res = await this.api('/api/items/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ itemID: Number(item.id), count: n }),
+        });
+        this.ownedItems = await this.api('/api/items/owned');
+        delete this.delCounts[item.id];
+        const msg = `已删除 ${item.name} ×${res.removed}`;
+        this.push(msg);
+      } catch (e) {
+        this.ownedItemError = e.message || '删除失败';
       } finally {
         this.busy = false;
       }

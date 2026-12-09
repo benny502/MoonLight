@@ -245,6 +245,7 @@ type Conn struct {
 	uiCloseAt   time.Time // 上次收到「关闭对话框」(0x24 05 02) 的时间
 	moneyNow    int       // 服务端自己的金钱账（基准 = moneyDefault）
 	moneyInit   bool
+	shopID      uint16    // 最近一次 C→S 0x09 打开的商店 id（购买 0x0A 按它的商品表核价）
 	newAccount  bool      // 存档里没有角色 → 走建角流程（见 newchar.go）
 	last6B      []byte    // 上一条 0x6B 的原始载荷（同载荷重发去重用）
 	last6BAt    time.Time // 上一条 0x6B 的时间

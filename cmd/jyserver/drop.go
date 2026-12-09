@@ -34,6 +34,11 @@ const (
 	cmdDropGoneE8  = 0xE8 // S→C 地面消失
 	cmdSysText1A   = 0x1A // S→C 系统栏文本（前缀 0x64）
 	cmdVipToggleC7 = 0xC7 // C→S 自动拾取开关（私服扩展）
+
+	// cmdItemDel6B 是 S→C 删物品帧（官服 2026-12-09 23:04 抓包实证）。
+	// 载荷与 0x77 相同：buildItemIn(itemID, 耐久, 数量)。
+	// 与 C→S 的 cmdClick6B（选页/点击）同号但方向相反、语义无关 —— 类似 cmd1A.go。
+	cmdItemDel6B = 0x6B
 )
 
 // sysTextPrefix 是 0x1A 载荷的固定前缀 'd'（实测 `64 56 49 50 …`）。
