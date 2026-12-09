@@ -129,6 +129,8 @@ func TestWebAdminAPI(t *testing.T) {
 	boxNames := map[uint32]string{}
 	wantBoxNames := map[uint32]string{
 		37132: "武学秘宝", 37682: "传家礼盒", 37683: "技能工具包", 37746: "神佑套装组",
+		48631: "答题属性丹组合", 48629: "感恩庆回馈超值礼盒",
+		37958: "天王保命丹组合", 28290: "武曲祝福丹", 37895: "鱼子酱礼盒",
 	}
 	for _, v := range out["data"].([]any) {
 		it := v.(map[string]any)
@@ -162,8 +164,8 @@ func TestWebAdminAPI(t *testing.T) {
 	if !found {
 		t.Fatal("物品目录里没有传家宝刀 11047")
 	}
-	if !both || medCount != 936 || boxCount != 4 {
-		t.Fatalf("目录标签统计错误：31167 双标签=%v 药品=%d 宝盒=%d（期望 936/4）", both, medCount, boxCount)
+	if !both || medCount != 936 || boxCount != 9 {
+		t.Fatalf("目录标签统计错误：31167 双标签=%v 药品=%d 宝盒=%d（期望 936/9）", both, medCount, boxCount)
 	}
 	for id, want := range wantBoxNames {
 		if got := boxNames[id]; got != want {

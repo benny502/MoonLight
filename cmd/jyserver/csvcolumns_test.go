@@ -213,6 +213,13 @@ func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("加载数据表失败: %v", err)
 	}
+	repeat := func(id uint32, n int) []uint32 {
+		out := make([]uint32, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, id)
+		}
+		return out
+	}
 	cases := []struct {
 		boxID int
 		want  []uint32
@@ -225,6 +232,13 @@ func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {
 		// 武学秘宝 37132：客户端描述「打开可获得20本武学秘本（满）」，
 		// CSV 用一行 count=20 配置，展开后仍是 20 个 63576。
 		{giftBoxMartialSecret, martialSecretBookIDs},
+		// 2026-12-09 从私服 使用物品程序集.ecode 搬来的 5 个纯固定奖励分支。
+		// 数量照私服 .计次循环首(N, ) 展开，不能按源码里的重复调用行数算。
+		{48631, []uint32{28178, 28179, 28180, 28181, 28182, 28183, 28184}},
+		{48629, append(repeat(28351, 20), repeat(28290, 2)...)},
+		{37958, repeat(31255, 30)},
+		{28290, repeat(58182, 120)},
+		{37895, repeat(31252, 20)},
 	}
 	for _, tc := range cases {
 		got := []uint32{}
@@ -243,8 +257,19 @@ func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {
 		}
 	}
 	// 表里不能意外多出别的 boxID（防止手滑把备注行当数据）
-	if len(tables.GiftBoxes) != 4 {
-		t.Errorf("宝盒种类 = %d，期望 4", len(tables.GiftBoxes))
+	if len(tables.GiftBoxes) != 9 {
+		t.Errorf("宝盒种类 = %d，期望 9", len(tables.GiftBoxes))
+	}
+	// 私服 89 个分支里这些是随机福袋、带副作用（学点/武功/属性/金钱）
+	// 或失败时返还自身的物品，不属于固定内容表。
+	for _, id := range []uint32{
+		58643, 58213, 31069, 37259, 37235, 37719, 37718, 37710,
+		37699, 41119, 37207, 37782, 48875, 48876, 48877,
+		58181, 58660, 58654,
+	} {
+		if len(tables.GiftBoxes[id]) != 0 {
+			t.Errorf("不应接入固定内容表的物品 %d 出现了：%v", id, tables.GiftBoxes[id])
+		}
 	}
 }
 
