@@ -11,6 +11,8 @@ createApp({
       markError: '',
       busy: false,
       items: [],
+      sources: ['全部', '装备', '药品', '宝盒'],
+      activeSource: '装备',
       selectedItem: 0,
       giveCount: 1,
       itemQuery: '',
@@ -21,9 +23,19 @@ createApp({
     };
   },
   computed: {
+    sourceCounts() {
+      const out = { 全部: this.items.length, 装备: 0, 药品: 0, 宝盒: 0 };
+      for (const it of this.items) {
+        if (out[it.source] !== undefined) out[it.source]++;
+      }
+      return out;
+    },
     filteredItems() {
       const q = this.itemQuery.trim().toLowerCase();
       let list = this.items;
+      if (this.activeSource !== '全部') {
+        list = list.filter(it => it.source === this.activeSource);
+      }
       if (q) {
         list = list.filter(it =>
           String(it.id).includes(q) || (it.name || '').toLowerCase().includes(q) || (it.source || '').includes(q));

@@ -75,6 +75,11 @@ aside { display: flex; flex-direction: column; gap: 20px; }
 
 /* ── 表单 ── */
 .form-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(190px, .8fr); gap: 22px; margin-top: 18px; }
+.source-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.tab { border: 1px solid var(--line); background: #fff; border-radius: 3px; padding: 5px 11px; font-size: 13px; color: var(--ink); }
+.tab:hover { border-color: var(--purple); }
+.tab.active { background: var(--purple); border-color: var(--purple); color: #fff; }
+.tab-count { opacity: .75; font-size: 12px; margin-left: 3px; }
 .item-list { width: 100%; margin-top: 8px; padding: 4px; border: 1px solid #c9c9c9; border-radius: 3px; background: #fff; }
 .item-list option { padding: 5px 8px; }
 .side-field input { margin-top: 2px; }

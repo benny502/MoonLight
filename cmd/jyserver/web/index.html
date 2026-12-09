@@ -48,14 +48,21 @@
 
             <div class="form-grid">
               <div class="field">
+                <div class="source-tabs">
+                  <button v-for="s in sources" :key="s"
+                          :class="['tab', {active: activeSource === s}]"
+                          @click="activeSource = s">
+                    {{ s }} <span class="tab-count">{{ sourceCounts[s] || 0 }}</span>
+                  </button>
+                </div>
                 <label>搜索物品</label>
-                <input v-model.trim="itemQuery" placeholder="输入名称或 ID">
+                <input v-model.trim="itemQuery" :placeholder="'在' + activeSource + '中搜索名称或 ID'">
                 <select v-model.number="selectedItem" class="item-list" size="9">
                   <option v-for="it in filteredItems" :key="it.id" :value="it.id">
                     {{ it.id }} · {{ it.name }}（{{ it.source }}）
                   </option>
                 </select>
-                <div class="hint">共 {{ items.length }} 件，当前显示 {{ filteredItems.length }} 件</div>
+                <div class="hint">{{ activeSource }}共 {{ sourceCounts[activeSource] || 0 }} 件，当前显示 {{ filteredItems.length }} 件</div>
               </div>
               <div class="side-field">
                 <label>数量</label>
