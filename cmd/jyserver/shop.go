@@ -118,5 +118,14 @@ func handleBuy0A(c *Conn, args []byte) {
 		return
 	}
 	_ = c.send(0xB9, []byte{0x02, 0x94, 0x01, 0x08})
+
+	// 0x0A 回执已经让客户端把物品写进背包数组，但不会重画物品窗口
+	// （私服购买成功后紧跟着发的就是 0x1B 刷新帧，见 itemrefresh.go）。
+	// 耐久按物品表取：客户端在 0x0A 里入包用的也是物品表的值，两边同源才对得上。
+	if n := int(want); n > 0 && n <= maxItemRefreshRecords {
+		if err := c.sendItemRefresh(itemRefreshEntries(itemID, loginItemDurability(itemID), n)); err != nil {
+			c.log.Errorf("[#%d] 购买后发 0x1B 刷新失败: %v", c.id, err)
+		}
+	}
 	c.log.Infof("[#%d] 已回购买成功：物品 %d ×%d", c.id, itemID, want)
 }

@@ -91,9 +91,18 @@ func Xor(data []byte, key byte) []byte {
 // BuildFrame 构造一个可以整个丢给 socket 的包（含包头，已异或）。
 // args 是**命令字之后**的参数，不含命令字本身。
 func BuildFrame(cmd byte, args []byte, key byte) ([]byte, error) {
+	return BuildFrameMode(cmd, args, key, false)
+}
+
+// BuildFrameMode 是 BuildFrame 的显式版本。
+//
+// forceLong=true 时即使参数很短也走长包（F5 B3），用来逐字节对齐
+// 那些私服明确用长包的命令（如 0x1B 物品刷新：9 字节载荷也套 F5）。
+// 客户端分帧器两种包头都认，强制长包不影响解析，只是让字节序与参考样本一致。
+func BuildFrameMode(cmd byte, args []byte, key byte, forceLong bool) ([]byte, error) {
 	n := len(args)
 	var plain []byte
-	if n <= shortMaxArgs {
+	if n <= shortMaxArgs && !forceLong {
 		total := n + 4
 		if total > 0xFF {
 			return nil, fmt.Errorf("短包总长 %d 超过 255", total)

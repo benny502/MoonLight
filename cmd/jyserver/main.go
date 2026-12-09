@@ -360,6 +360,19 @@ var s2cSharedButHandled = map[byte]bool{
 // 证据来自 loginp_unpacked.exe 的 256 项跳转表），客户端会静默丢弃这个包 —
 // 这里提示一次，省得又陷入"客户端卡住但没有任何报错"的排查。
 func (c *Conn) send(cmd byte, args []byte) error {
+	return c.sendFrame(cmd, args, false)
+}
+
+// sendLong 与 send 相同，但**强制走长包**（F5 B3），不按 249 字节分界自动选。
+//
+// 只给那些私服明确用长包、且我们想逐字节对齐的场景用（目前只有 0x1B 物品刷新）。
+// 客户端分帧器对两种包头都能解析，强制长包纯粹是为了和已验证可用的样本一致。
+func (c *Conn) sendLong(cmd byte, args []byte) error {
+	return c.sendFrame(cmd, args, true)
+}
+
+// sendFrame 是 send / sendLong 的共同实现。forceLong=true 时忽略短包分界。
+func (c *Conn) sendFrame(cmd byte, args []byte, forceLong bool) error {
 	if c.sock == nil { // 单测里构造的空连接：不组包、不写日志
 		return fmt.Errorf("连接未建立")
 	}
@@ -369,7 +382,7 @@ func (c *Conn) send(cmd byte, args []byte) error {
 				c.id, cmd, jyproto.S2CDescribe(cmd))
 		}
 	}
-	frame, err := jyproto.BuildFrame(cmd, args, c.keyOut)
+	frame, err := jyproto.BuildFrameMode(cmd, args, c.keyOut, forceLong)
 	if err != nil {
 		return err
 	}

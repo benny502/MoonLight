@@ -71,6 +71,10 @@ type serverConfig struct {
 	RestEnabled  bool // 客栈休息是否开启
 	RestFee      int  // 住店费用（两）
 	ItemUseCheck bool // 吃药是否校验背包数量
+	// ItemRefresh1B：礼盒/派发物品后是否补一帧 0x1B 让客户端重画物品列表。
+	// 客户端 0x1B 走 FUN_0080a354（只碰列表），0x77 走 FUN_0080c34c（进背包），
+	// 两条路不同，补这一帧不会重复入包。留开关是为了万一某版客户端表现异常能一键关掉。
+	ItemRefresh1B bool
 
 	// 客户端操作扣精（文档 48/49）：客户端本地扣精不上报，服务端必须自己记账，
 	// 否则精永远是满的，任何恢复药都看不出效果。
@@ -238,18 +242,19 @@ func defaultServerConfig() serverConfig {
 		PickupMode:    pickupAll,
 		PickupItems:   map[uint32]bool{},
 
-		TickSeconds:  15,
-		JingRegen:    5,
-		QiRegen:      2,
-		ShenRegen:    1,
-		NeiRegen:     1,
-		FoodDrain:    1,
-		WaterDrain:   1,
-		FoodAttrID:   0x34, // 抓包钉死：过夜回包 34 01 64 …= 饱食 100
-		WaterAttrID:  0x36, // 抓包钉死：过夜回包 36 01 64 …= 饮水 100
-		RestEnabled:  true,
-		RestFee:      10,
-		ItemUseCheck: false,
+		TickSeconds:   15,
+		JingRegen:     5,
+		QiRegen:       2,
+		ShenRegen:     1,
+		NeiRegen:      1,
+		FoodDrain:     1,
+		WaterDrain:    1,
+		FoodAttrID:    0x34, // 抓包钉死：过夜回包 34 01 64 …= 饱食 100
+		WaterAttrID:   0x36, // 抓包钉死：过夜回包 36 01 64 …= 饮水 100
+		RestEnabled:   true,
+		RestFee:       10,
+		ItemUseCheck:  false,
+		ItemRefresh1B: true,
 		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
 		EquipReplyMode:   "6e", // 真服实测：0x61 后回 0x6E + 上行 3 字节回声
 		EquipLoginResend: true, // 登录逐槽补发装备表（真服靠 0x1E，Go 服走 0x6E）
@@ -485,6 +490,8 @@ func applyConfig(data []byte) {
 			}
 		case strings.EqualFold(string(key), "item_use_check"):
 			cfg.ItemUseCheck = truthy(val)
+		case strings.EqualFold(string(key), "item_refresh_1b"):
+			cfg.ItemRefresh1B = truthy(val)
 		case strings.EqualFold(string(key), "start_jing"):
 			if n, ok := parseNonNeg(val); ok {
 				cfg.StartJing = n

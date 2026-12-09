@@ -195,6 +195,7 @@ func handleGiftBoxUse(c *Conn, args []byte, boxID int) {
 		return
 	}
 	total := 0
+	given := make([]itemRefreshEntry, 0, 8)
 	for _, item := range items {
 		dura := giftItemDurability(item.ItemID)
 		for i := 0; i < item.Count; i++ {
@@ -202,9 +203,28 @@ func handleGiftBoxUse(c *Conn, args []byte, boxID int) {
 				c.log.Errorf("[#%d] 礼盒 %d 下发物品 %d 失败: %v", c.id, boxID, item.ItemID, err)
 				return
 			}
+			// 刷新帧的耐久必须与上面 0x77 发出去的那个字节一致：
+			// 客户端是按 id + 耐久 逐字段匹配已有记录的，对不上就静默不刷新。
+			given = append(given, itemRefreshEntry{
+				ItemID: item.ItemID,
+				Dura:   dura,
+				Extra:  itemRefreshExtraDefault,
+			})
 			total++
 		}
 	}
+
+	// 0x77 只把物品塞进客户端的背包数组，不会重画物品窗口：
+	// 一次开盒拿到几十上百件时，超出可视区的那些必须关窗再开才看得到。
+	// 补一帧 0x1B（私服购买成功后的同款刷新帧）让客户端重排列表。
+	//
+	// 它走客户端的 FUN_0080a354 —— 那个函数只遍历已有的 11 字节物品记录，
+	// 给匹配项打上 0x80 标志并写入尾部 4 字节，**不新建记录**，
+	// 所以与 0x77（FUN_0080c34c，真正入包）叠加不会把物品变成两份。
+	if err := c.sendItemRefresh(given); err != nil {
+		c.log.Errorf("[#%d] 礼盒 %d 后发 0x1B 刷新失败: %v", c.id, boxID, err)
+	}
+
 	c.sendSysMsg(fmt.Sprintf("你打开了礼盒，获得 %d 件物品。", total))
 	c.log.Infof("[#%d] 使用礼盒 %d：下发 %d 件物品（%d 种）", c.id, boxID, total, len(items))
 }

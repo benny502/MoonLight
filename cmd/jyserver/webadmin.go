@@ -277,6 +277,11 @@ func giveWebItem(account uint32, itemID uint32, count int) error {
 				return fmt.Errorf("发给在线客户端失败（第 %d 件）: %w", i+1, err)
 			}
 		}
+		// 与礼盒同理：0x77 只进数组不重画窗口，派发大批物品后补一帧 0x1B。
+		// 耐久沿用上面 0x77 实际发的那个字节，客户端才能匹配到记录。
+		if err := c.sendItemRefresh(itemRefreshEntries(itemID, byte(dura), count)); err != nil {
+			return fmt.Errorf("物品已入包，但刷新列表失败: %w", err)
+		}
 		c.sendSysMsg(fmt.Sprintf("获得 %s ×%d", it.Name, count))
 		return nil
 	}
