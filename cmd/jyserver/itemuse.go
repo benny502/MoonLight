@@ -284,6 +284,13 @@ func handleUseItem(c *Conn, args []byte) {
 
 	med, id, count := findMedicine(args)
 	if med == nil {
+		// 药品表没命中，但装备表里标着「可消耗」（itemtype2 = 219/220）的物品同样要记账。
+		// 装备表里 779 件可消耗品中有 29 件不在药品表（天王保命丹 31255 就是其一），
+		// 客户端自己会把它们消耗掉；服务端若不扣账，重登又会被补发回来。
+		if cid, cname := findConsumableEquipmentID(args); cid != 0 {
+			c.handlePlainConsume(args, cid, cname)
+			return
+		}
 		c.log.Infof("[#%d] 使用物品请求（未匹配到药品）：%s", c.id, jyproto.Hex(args))
 		return
 	}
@@ -306,15 +313,17 @@ func handleUseItem(c *Conn, args []byte) {
 			c.sendSysMsg("你身上没有" + med.Name + "。")
 			return
 		}
-		c.mu.Lock()
-		c.evState.Items[id] -= count
-		left := c.evState.Items[id]
-		if left <= 0 {
-			delete(c.evState.Items, id)
-			left = 0
-		}
-		c.mu.Unlock()
-		c.saveItem(id, left)
+	}
+	// 扣账**无条件**执行，不受 item_use_check 控制。
+	//
+	// 早期这里把「校验」和「扣账」一起塞在 if cfg.ItemUseCheck 里，而默认配置就是 0，
+	// 于是吃药从来不记账；下线重登时 sendBackpackOnLogin 按账本补发，
+	// 刚吃掉的药就整批回来了 —— 用户看到的现象就是「药吃了会复活」（2026-12-09 实测）。
+	// 开关只决定「不够时是否拒绝」，不能决定「是否记账」。
+	if left, ok := c.consumeItems(id, count); !ok {
+		c.log.Infof("[#%d] 使用 %s：背包只有 %d 个，拒绝", c.id, med.Name, left)
+		c.sendSysMsg("你身上没有" + med.Name + "。")
+		return
 	}
 
 	// 药品效果一律按「药品.csv 的回复量」加到**服务端记账的当前值**上，
@@ -428,4 +437,117 @@ func describeMedicine(m *jydata.Medicine, count int) string {
 		return ""
 	}
 	return "（" + strings.Join(parts, "、") + "）"
+}
+
+// itemBaoMingDan 是天王保命丹(绑)。
+//
+// 它在 装备数据.csv（itemtype2=220 可消耗品）里，**不在 药品.csv**，
+// 所以 findMedicine 永远匹配不到它 —— 这也是「吃了重登又回来」的直接原因。
+// 行为照私服 使用物品程序集.ecode:2148：扣 1 件 → 精/气/神/内 全部回满。
+// （私服那句 `当前血 < 1 就返回` 依赖服务端血账本，本服 vitals 没有血字段，跳过。）
+const itemBaoMingDan = 31255
+
+// consumeItems 从账本里扣掉 count 件并落盘，返回剩余数量。
+//
+// 语义分两层：
+//   - cfg.ItemUseCheck = 1：账本不够就拒绝（ok=false），一件不扣；
+//   - cfg.ItemUseCheck = 0：不校验，照扣，但最多扣到 0，绝不让账本变负数。
+//
+// 无论如何**扣账本身一定会发生**——否则客户端已经消耗掉的东西会在重登时被补发回来。
+func (c *Conn) consumeItems(id, count int) (left int, ok bool) {
+	if count <= 0 {
+		count = 1
+	}
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	have := c.evState.Items[id]
+	if have < count {
+		if cfg.ItemUseCheck {
+			c.mu.Unlock()
+			return have, false
+		}
+		count = have // 不校验时最多扣到 0
+	}
+	c.evState.Items[id] = have - count
+	left = c.evState.Items[id]
+	if left <= 0 {
+		delete(c.evState.Items, id)
+		left = 0
+	}
+	c.mu.Unlock()
+	c.saveItem(id, left)
+	return left, true
+}
+
+// findConsumableEquipmentID 在 0x0B 载荷里找一个「装备表里标着可消耗」的物品。
+//
+// 判据是 itemtype2 ∈ {219, 220}：这两类是药丸/食物，客户端自己会吃掉。
+// 只查装备表、不查药品表——药品表命中会先走 handleUseItem 的正常分支。
+// 宽容解析与 findMedicine 同款（偏移 0/1/2/3 × u32/u16）。
+func findConsumableEquipmentID(args []byte) (uint32, string) {
+	if setup.tables == nil || setup.tables.Equipment == nil {
+		return 0, ""
+	}
+	for _, off := range []int{0, 1, 2, 3} {
+		var cands []int
+		if off+4 <= len(args) {
+			cands = append(cands, int(binary.LittleEndian.Uint32(args[off:])))
+		}
+		if off+2 <= len(args) {
+			cands = append(cands, int(binary.LittleEndian.Uint16(args[off:])))
+		}
+		for _, v := range cands {
+			if v <= 0 || v > 0xFFFF {
+				continue
+			}
+			eq := setup.tables.Equipment[uint32(v)]
+			if eq == nil {
+				continue
+			}
+			if eq.Type2 == 219 || eq.Type2 == 220 {
+				return uint32(v), eq.Name
+			}
+		}
+	}
+	return 0, ""
+}
+
+// handlePlainConsume 处理「不在药品表、但确实是可消耗品」的使用请求。
+//
+// 这类物品没有 药品.csv 的回复量列，所以**效果一律不猜**：
+// 只扣账 + 回声 0x0B + 记一行日志，避免凭空造数值。
+// 唯一例外是天王保命丹 31255，它的效果在私服源码里是确证的，单独实现。
+func (c *Conn) handlePlainConsume(args []byte, itemID uint32, name string) {
+	left, ok := c.consumeItems(int(itemID), 1)
+	if !ok {
+		c.log.Infof("[#%d] 使用 %s：背包只有 %d 个，拒绝", c.id, name, left)
+		c.sendSysMsg("你身上没有" + name + "。")
+		return
+	}
+
+	// 回声 0x0B，与药品/礼盒路径一致（客户端按前 6 字节认账）。
+	if len(args) >= 6 {
+		if err := c.send(cmdUseItem0B, args[:6]); err != nil {
+			c.log.Errorf("[#%d] 使用 %s 回 0x0B 确认失败: %v", c.id, name, err)
+		}
+	}
+
+	if itemID == itemBaoMingDan {
+		// 私服：扣 1 件后 当前血/精/神/内 全部回满。
+		// 本服 vitals 只有精/气/神/内（没有血），回满这四项后强制下发 0x7B。
+		v, _ := c.setVitalsFull()
+		if err := c.sendVitals(v); err != nil {
+			c.log.Errorf("[#%d] 使用 %s 后下发 0x7B 失败: %v", c.id, name, err)
+		}
+		c.log.Infof("[#%d] 使用 %s ×1 → 精/气/神/内 回满（%s），剩余 %d",
+			c.id, name, describeVitals(v), left)
+		c.sendSysMsg("你服下" + name + "，精、气、神、内力尽复。")
+		return
+	}
+
+	c.log.Infof("[#%d] 使用 %s ×1：装备表可消耗品，效果未确证，只扣账（剩余 %d）",
+		c.id, name, left)
+	c.sendSysMsg("你使用了" + name + "。")
 }
