@@ -14,6 +14,7 @@ import (
 
 // 2026-12-09 官服真帧三次样本（jy_capture/feitian_final.log）：
 //
+//	C→S 0x99 22 04           →  S→C 0xB9 21 76 8D 01 00 04（开窗解锁）
 //	C→S 0x99 2D <u32 序号>  →  S→C 0x08 <u16 map><u16 x><u16 y>07
 //
 // 序号是 1-based，指向客户端 cityportals.dat / 本服 data/飞天行空.csv 的记录号。
@@ -80,12 +81,23 @@ func TestFeitianUsesOfficialSetPos08(t *testing.T) {
 	}
 }
 
-// 开窗请求 `22 04` 不应产生任何回包 —— 官服抓包里服务端没有 0x99 应答。
-func TestFeitianOpenSendsNothing(t *testing.T) {
+// 开窗请求 `22 04` 必须回 0xB9 解锁帧，否则客户端不发 2D。
+// 官服四次样本（feitian_final 三次 + freshacct_final 新号一次）逐字节一致。
+func TestFeitianOpenSendsUnlockB9(t *testing.T) {
 	c, sock := testConnWithFeitianTable(t)
 	handleFeitian99(c, feitianOpenArgs)
-	if len(sock.frames) != 0 {
-		t.Fatalf("开窗请求不应回包，实际发了 %d 帧", len(sock.frames))
+	if len(sock.frames) != 1 {
+		t.Fatalf("开窗请求应只回 1 帧 0xB9，实际发了 %d 帧", len(sock.frames))
+	}
+	frames := framesByCmd(sock, 0xB9)
+	if len(frames) != 1 {
+		t.Fatalf("应下发 1 帧 0xB9，得到 %d", len(frames))
+	}
+	if !bytes.Equal(frames[0], feitianOpenAckB9) {
+		t.Fatalf("0xB9 载荷：得到 % X，期望 % X", frames[0], feitianOpenAckB9)
+	}
+	if got := framesByCmd(sock, cmdSetPos08); len(got) != 0 {
+		t.Fatalf("开窗不应直接下发 0x08，实际 %d 帧", len(got))
 	}
 }
 
