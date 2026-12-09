@@ -3,17 +3,17 @@ package main
 // S→C / C→S 0x99「飞天行空」——官服真帧定案（2026-12-09 17:41~17:43 抓包）。
 //
 // 飞天行空是城镇/门派快捷栏里的 NPC 快速传送：按分类列出 NPC，点选后传到目标身边。
-// 三次实抓的帧序完全一致：
+// 三次实抓的帧序（去掉环境帧后）：
 //
 //	C→S 0x99 22 04                      开窗请求（2 字节）
-//	S→C 0xB9 21 76 8D 01 00 04          开窗应答；缺这一帧客户端不会发 2D
-//	  分类切换纯客户端本地，也不发任何上行包
+//	  服务端无 0x99 应答；分类切换纯客户端本地，也不发任何上行包
 //	C→S 0x99 2D <u32 序号>              选目标（序号 1-based）
 //	S→C 0x08 <u16 map><u16 x><u16 y>07  45~65ms 内直接下发目的地
 //
-// 开窗应答在 feitian_final.log 的三次开窗后都出现，freshacct_final.log
-// 的新号抓包里更是唯一一帧：17:47:27.762 开窗 → .810 0xB9 → 17:47:31.442 发 2D。
-// 本服此前「开窗不应答」的假设是错的，导致客户端停在开窗态、点击无上行包。
+// ⚠️ 开窗后官服常伴随 0xB9 21 xx xx xx xx yy，但这不是飞天行空应答：
+// 客户端 B9 handler (FUN_0067ff2c) 的 0x21 走 FUN_006c13f4 的 '!' 分支，
+// 解析「u32 实体 ID + 0~3 模式字节」做实体/窗口状态切换。
+// 2026-12-09 本服照抄 0xB9 21 76 8D 01 00 04 后窗口直接被关掉，已撤销。
 //
 // 与传送员的关键区别：传送员是服务端回 0x7D 菜单、客户端自己算好目的地再回 0x08；
 // 飞天行空请求里**只有序号**，服务端必须自己查表下发 0x08。
@@ -41,11 +41,6 @@ import (
 // 说明它不携带分类参数，服务端不需要按它做分支。
 var feitianOpenArgs = []byte{0x22, 0x04}
 
-// feitianOpenAckB9 是开窗后必须回的 0xB9，四次官服样本逐字节一致
-// （feitian_final.log 三次 + freshacct_final.log 新号一次）。
-// 注意不是 0x99 应答：命令字仍是 B9，只是载荷固定为这 6 字节。
-var feitianOpenAckB9 = []byte{0x21, 0x76, 0x8D, 0x01, 0x00, 0x04}
-
 // feitianSelectSub 是选目标请求的首字节。
 const feitianSelectSub byte = 0x2D
 
@@ -61,10 +56,9 @@ func handleFeitian99(c *Conn, args []byte) {
 
 	switch args[0] {
 	case feitianOpenArgs[0]:
-		// 开窗：列表由客户端本地 cityportals.dat 提供，但必须回 0xB9 解锁帧。
-		// 缺这一帧时客户端停在开窗态，点条目不会发 0x99 2D（本服实测 4 次开窗全无 2D）。
-		c.log.Debugf("[#%d] 飞天行空开窗请求 %s → 回 0xB9 解锁帧", c.id, jyproto.Hex(args))
-		_ = c.send(0xB9, feitianOpenAckB9)
+		// 开窗：列表由客户端本地 cityportals.dat 提供，服务端不回包。
+		// 不要照抄官服同时段出现的 0xB9 —— 那是实体状态帧，会把窗口切关。
+		c.log.Debugf("[#%d] 飞天行空开窗请求 %s（服务端不应答）", c.id, jyproto.Hex(args))
 		return
 
 	case feitianSelectSub:
