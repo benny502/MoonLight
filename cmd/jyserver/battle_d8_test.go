@@ -89,7 +89,7 @@ func TestEnemyHitAckMultipleEnemies(t *testing.T) {
 //	C→S 0xDF 8C B8 F4 05 15 75 C9 02 00 6C ...   ⇒ args[0:4] 与上面同一密文
 //	0xDF 服务端解出目标 0x05F7FC8F，0xD5 名册 6 只中确有此 eid。
 //
-// 密钥交叉验证：key = (101750 + 0x033EE45E + 0xA0DEF) % 1000000 = 0x34403，
+// 密钥交叉验证：key = (账号 + 0x033EE45E + 0xA0DEF) % 1000000 = 0x34403，
 // 0x05F4B88C ^ 0x34403 = 0x05F7FC8F；同场 0xD4 掩码 K = 48 也与日志一致。
 // 旧实现把 0xD8 句柄按「首次出现顺序」绑到 roster[0]=0x05F675EF，
 // 客户端打的是 0x05F7FC8F，服务端却扣第一只怪的血 —— 正是用户报的现象。
@@ -235,7 +235,7 @@ func TestBuildCombatAckEnemyHP(t *testing.T) {
 // 2026-12-07 方向 bug 回归：怪打人的 0xDF 帧绝不能给怪扣血。
 //
 // Go 服 21:49:31 真帧 `ED EC F4 05 02 F4 F1 09 00 81 00 00 00 CF`
-// （userid 101750 / key 0x87C82）：args[0:4] 解出怪 0x05FC906F（攻击者），
+// （userid 账号 / key 0x87C82）：args[0:4] 解出怪 0x05FC906F（攻击者），
 // args[5:9] 解出玩家账号 0x00018D76（被打者）。旧实现把 args[0:4] 当目标，
 // 于是这只怪被自己打玩家的一击打死 —— 用户实测「对着空地挥，怪却一个个死」。
 func TestDFMobAttackNeverDamagesMob(t *testing.T) {
@@ -248,7 +248,7 @@ func TestDFMobAttackNeverDamagesMob(t *testing.T) {
 		account = 101750
 		mobEID  = uint32(0x05FC906F) // 攻击者（怪），旧实现误当目标
 	)
-	// Go 服 21:49:31 原帧：key = (101750 + seed + 0xA0DEF) % 1e6 = 0x87C82
+	// Go 服 21:49:31 原帧：key = (账号 + seed + 0xA0DEF) % 1e6 = 0x87C82
 	// ⇒ seed = 795485。用该 key 解原帧得 attacker=0x05FC906F（怪）、target=0x18D76（玩家账号）。
 	seed := int32(795485)
 	df := testHex(t, "ED EC F4 05 02 F4 F1 09 00 81 00 00 00 CF")

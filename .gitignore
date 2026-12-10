@@ -13,7 +13,7 @@
 *.exe~
 *.exe.bak
 
-# SQLite 运行时边角文件 / 旧存档备份（jy.db 与 101750.json 仍跟踪）
+# SQLite 运行时边角文件 / 旧存档备份（jy.db 与旧账号 JSON 仍跟踪）
 saves/*.db-wal
 saves/*.db-shm
 saves/backup_*/

@@ -1233,7 +1233,7 @@ func (c *Conn) sendLoginFail() {
 
 // handleClientInit 处理 C->S 0x31：客户端场景初始化完成。
 //
-// 实测 payload：59 0C "192.168.1.49" + Big5 服务器名。
+// 实测 payload：59 0C "192.168.x.x" + Big5 服务器名。
 // 关键是**它比 0x19 晚约 0.9 秒**，是"客户端真的能显示了"的信号。
 func handleClientInit(c *Conn, args []byte) {
 	ip := ""
@@ -1272,7 +1272,7 @@ func handleClientInit(c *Conn, args []byte) {
 
 	// 背包物品：0x1E 物品区只写标记，普通物品不写（sendCharData 里没有）。
 	// 所以存档里的物品不主动 0x77 补发，客户端背包就是空的 —— 2026-12-08 实测
-	// 账号 112233 存档 19 件、重登后一件都看不到。逐件补发，stateDelta=0 不再入账。
+	// 本服账号存档 19 件、重登后一件都看不到。逐件补发，stateDelta=0 不再入账。
 	c.sendBackpackOnLogin()
 
 	// 标记：50505 已由登录 0x1E 物品区承载（sendCharData 内 patchCharDataMarks），
@@ -1510,7 +1510,7 @@ func handleUI24(c *Conn, args []byte) {
 //	54.043 C>S 0x6B      → 54.153 S>C 0x82 76 8d 01 00 09 00（随后才是 0x7D）
 //	58.797 C>S 0x24 05 02 → 58.910 S>C 0x82 76 8d 01 00 09 00
 //
-// 前 4 字节是**账号 jyid**：官服抓包 `76 8d 01 00`=101750，
+// 前 4 字节是**账号 jyid**：官服抓包 `76 8d 01 00`=官方样本账号，
 // 私服 D0 抓包 `b3 11 05 00`=332211（2026-11-26 实测），两次都等于当次登录账号。
 // 所以这里固定用当前连接的账号；账号未知（尚未登录）时发 0。
 func (c *Conn) sendAck82(flag uint16) {

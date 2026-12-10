@@ -2,8 +2,8 @@
 //
 // 用途：角色卡在地图外/不可走区域时，把它挪回安全点，然后重新登录即可。
 //
-//	go run ./cmd/jypos -db saves/jy.db -account 101750 -map 2801 -x 3306 -y 976
-//	go run ./cmd/jypos -db saves/jy.db -show -account 101750
+//	go run ./cmd/jypos -db saves/jy.db -account <账号> -map 2801 -x 3306 -y 976
+//	go run ./cmd/jypos -db saves/jy.db -show -account <账号>
 package main
 
 import (

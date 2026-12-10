@@ -365,7 +365,7 @@ func TestMobDefenseSlowsKill(t *testing.T) {
 	}
 }
 
-// TestRealSaveSuppression 用当前测试存档（101750）验普攻的压制手感。
+// TestRealSaveSuppression 用当前测试存档（见测试存档）验普攻的压制手感。
 //
 // 2026-12-08 普攻改成纯加算后（P=87.2、实战 600、不吃 gC）：
 //

@@ -118,7 +118,7 @@ func TestDropRoll(t *testing.T) {
 
 // TestSendBackpackOnLogin 回归：存档里的背包物品必须在登录时用 0x77 补发，
 // 否则客户端背包是空的（0x1E 物品区只写标记，不写普通物品）。
-// 2026-12-08 账号 112233 存档 19 件、重登后一件都看不到的缺口。
+// 2026-12-08 本服账号存档 19 件、重登后一件都看不到的缺口。
 func TestSendBackpackOnLogin(t *testing.T) {
 	c, sock, done := withItemEquipConn(t)
 	defer done()

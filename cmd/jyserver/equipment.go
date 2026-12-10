@@ -252,7 +252,7 @@ func itemEquipSevenAttrChanges(c *Conn, itemID uint32, sign int) map[string]int 
 // 用存档基线神上限 + 当前装备悟性增量×8 推出 —— 本地存档是固定上限模型，
 // 不去改账本，只在下发的帧里反映装备带来的变化。
 //
-// 基线必须从 vit.shen_max 取：2026-12-08 实测账号 112233 的 Attrs 里
+// 基线必须从 vit.shen_max 取：2026-12-08 实测本服账号的 Attrs 里
 // 压根没有「神上限」这个键（精气神单独存 vit.* 域），旧代码读成 0 后
 // 出现「脱装备神上限=8 / 穿减益装备跳回 308」的乱跳。
 func equipAttrSnapshotLocked(c *Conn) equipAttrSnapshot {

@@ -81,16 +81,16 @@ func TestFeitianUsesOfficialSetPos08(t *testing.T) {
 }
 
 // 传送确认应答 B9 必须逐字节对齐官服真帧：`21 <u32 jyid> 04`。
-// 20:55 官服登录帧 jyid=0x00018D76(101750)，应答 `21 76 8D 01 00 04`。
-// u32 必须是玩家自己的账号——本服曾照抄官服 101750（本服账号 112233）导致关窗。
+// 20:55 官服登录帧 jyid=0x00018D76(官方样本账号)，应答 `21 76 8D 01 00 04`。
+// u32 必须是玩家自己的账号——本服曾照抄官服账号（本服账号不同）导致关窗。
 func TestFeitianAckBytes(t *testing.T) {
-	// 官服样本：jyid=101750 → 21 76 8d 01 00 04
+	// 官服样本：jyid 见抓包 → 21 76 8d 01 00 04
 	got := buildFeitianAck(101750)
 	want, _ := hex.DecodeString("21768d010004")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("传送确认应答：得到 % X，期望 % X", got, want)
 	}
-	// 本服账号 112233=0x1B669 → 21 69 b6 01 00 04
+	// 本服账号 → 21 69 b6 01 00 04
 	got2 := buildFeitianAck(112233)
 	want2, _ := hex.DecodeString("2169b6010004")
 	if !bytes.Equal(got2, want2) {

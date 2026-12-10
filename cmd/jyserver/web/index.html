@@ -18,7 +18,7 @@
         <div class="alert" v-if="loginError">{{ loginError }}</div>
         <form @submit.prevent="doLogin">
           <label>账号</label>
-          <input v-model.trim="login.account" inputmode="numeric" placeholder="例如 112233">
+          <input v-model.trim="login.account" inputmode="numeric" placeholder="例如 100001">
           <label>密码</label>
           <input v-model="login.password" type="password" placeholder="游戏登录密码">
           <button class="primary wide" type="submit" :disabled="busy">登录</button>

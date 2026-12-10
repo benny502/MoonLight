@@ -271,7 +271,7 @@ func TestBattleGridOpenDecodeKeepsOutOfRect(t *testing.T) {
 // 文档 55 §20：K = (userid + 0x30 arandseed + 6) % 50 的官服回归。
 //
 // 数据源 kmulti_snapshot.log（2026-12-03 12:24–12:27，官服 49.234.105.15:6732，
-// userid 101750）。只取「真战斗 0x30」（args 27B 且首 dword=0）的 10 场，
+// userid 账号）。只取「真战斗 0x30」（args 27B 且首 dword=0）的 10 场，
 // 每场的 K 是用 C→S 0xD4 与 S→C 0xD4 逐字节反推、双轴一致的实测值。
 func TestBattleGridMaskFormulaOfficial(t *testing.T) {
 	const uid = int32(101750)

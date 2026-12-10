@@ -10,10 +10,10 @@ import (
 //
 //	3C 8C FA 05 | 45 | A5 74 0D 00 | 09 00 00 00 | CF
 //
-// userid 101750，`0x30` arandseed = 0x00B8796E，key = 0x000CF9D3。
+// userid 账号，`0x30` arandseed = 0x00B8796E，key = 0x000CF9D3。
 //
 // 2026-12-07 方向定案：这是**怪打人**帧。args[0:4] 解出 0x05F675EF 是攻击者
-// （名册里那只黄狗），args[5:9] 解出 0x00018D76 = 玩家账号 101750 才是被打者。
+// （名册里那只黄狗），args[5:9] 解出 0x00018D76 = 玩家账号 才是被打者。
 // 两个字段用同一把 key 双向自洽，正是「args[0:4]=攻击者、args[5:9]=被打者」的铁证。
 //
 // 旧测试把 args[0:4] 当「目标」是误判；据它改出的 0xDF 扣血逻辑会在怪打人时
@@ -34,7 +34,7 @@ func TestParseAttackDFRealFrame(t *testing.T) {
 		t.Errorf("攻击者 eid 解出 0x%08X，应为 0x05F675EF（名册里的黄狗）", a.Attacker)
 	}
 	if a.Target != 0x00018D76 {
-		t.Fatalf("被打者 eid 解出 0x%08X，应为 0x00018D76（玩家账号 101750）", a.Target)
+		t.Fatalf("被打者 eid 解出 0x%08X，应为 0x00018D76（玩家账号）", a.Target)
 	}
 	if side := combatAckSide(args); side != 0 {
 		t.Errorf("combatAckSide = %d，怪打人帧应为 0（玩家受击）", side)
