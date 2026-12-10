@@ -1404,6 +1404,14 @@ func (c *Conn) sendCharData() {
 	} else if n > 0 {
 		c.log.Debugf("[#%d] 0x1E 装备区写入 %d 件物品装备", c.id, n)
 	}
+	// 交易之道（生活技能第 17 组）：私服登录包末尾也带这一组，
+	// 不写的话客户端只显示模板里的 0，卖 NPC 涨的熟练度要重登也看不见。
+	// 偏移按「当前包长 − 1413 模板长」动态补，兼容标记插入导致的前移。
+	if patched, err := patchCharDataTradeSkill(payload, st); err != nil {
+		c.log.Errorf("[#%d] 0x1E 写入交易之道失败: %v", c.id, err)
+	} else {
+		payload = patched
+	}
 	if err := c.send(cmdCharData, payload); err != nil {
 		c.log.Errorf("[#%d] 发角色数据失败: %v", c.id, err)
 		return

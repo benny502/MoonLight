@@ -82,6 +82,16 @@ type serverConfig struct {
 	// 打开它即可用 0x77 补发；但客户端若也自行处理，会变成双份。
 	TradeSendItemFrames bool
 
+	// 回收（卖 NPC）与「交易之道」熟练度。
+	//
+	// 私服只给 VIP>4 的玩家折钱，且完全没有实现交易之道自增；
+	// 本服把「卖 NPC」做成所有玩家可用，并按卖出的件数涨交易之道熟练度。
+	// 公式与阈值全部配置化，避免把自定规则冒充官服机制。
+	RecycleEnabled     bool
+	TradeSkillExpMul   int // 每件涨「悟性 × 本值」点熟练度
+	TradeSkillNeedBase int // 升到 L 级所需熟练度 = L² × 本值
+	TradeSkillMaxLevel int // 交易之道等级上限
+
 	// 战斗消耗与状态恢复（文档 48）
 	TickSeconds  int  // 状态定时器间隔（秒），0 = 关闭
 	JingRegen    int  // 每拍回多少精（饱食 > 0 时）
@@ -286,6 +296,11 @@ func defaultServerConfig() serverConfig {
 
 		TradeEnabled:        true,  // 玩家间交易默认开
 		TradeSendItemFrames: false, // 照私服帧序：成交不补 0x77，由客户端自行增减
+
+		RecycleEnabled:     true, // 卖 NPC 默认开
+		TradeSkillExpMul:   1,    // 每件 = 悟性 × 1 点熟练度
+		TradeSkillNeedBase: 10,   // need(L) = L² × 10
+		TradeSkillMaxLevel: 100,  // 与生活技能面板的常规上限一致
 
 		// 消点提升上限：数值全部来自 17:44 真服抓包，不臆测。
 		LearnCapSync:    "relative",
@@ -615,6 +630,20 @@ func applyConfig(data []byte) {
 			cfg.TradeEnabled = truthy(val)
 		case strings.EqualFold(string(key), "trade_send_item_frames"):
 			cfg.TradeSendItemFrames = truthy(val)
+		case strings.EqualFold(string(key), "recycle_enabled"):
+			cfg.RecycleEnabled = truthy(val)
+		case strings.EqualFold(string(key), "trade_skill_exp_mul"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.TradeSkillExpMul = n
+			}
+		case strings.EqualFold(string(key), "trade_skill_need_base"):
+			if n, ok := parseNonNeg(val); ok && n > 0 {
+				cfg.TradeSkillNeedBase = n
+			}
+		case strings.EqualFold(string(key), "trade_skill_max_level"):
+			if n, ok := parseNonNeg(val); ok && n > 0 {
+				cfg.TradeSkillMaxLevel = n
+			}
 		case strings.EqualFold(string(key), "learn_cap_sync"):
 			switch strings.ToLower(strings.TrimSpace(val)) {
 			case "0", "off", "false", "no":

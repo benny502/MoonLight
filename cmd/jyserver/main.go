@@ -742,6 +742,12 @@ func main() {
 	} else {
 		log.Infof("  会话密钥 自动识别（config.ini 未配 session_key，每次登录扫 256 个值）")
 	}
+	if cfg.RecycleEnabled {
+		log.Infof("  回收（卖 NPC）开启：每件 +悟性×%d 熟练度，升级 need=L²×%d，上限 %d 级",
+			cfg.TradeSkillExpMul, cfg.TradeSkillNeedBase, cfg.TradeSkillMaxLevel)
+	} else {
+		log.Infof("  回收（卖 NPC）关闭：0x99 23 不处理，交易之道不增长")
+	}
 	log.Infof("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
 		dir, len(setup.shops), len(setup.masters), len(setup.masterSkills), setup.events.Len())
 	// S2：14/14 表逐表对账（固定顺序，便于人工核对私服原表行数）

@@ -120,6 +120,10 @@ func handleFeitian99(c *Conn, args []byte) {
 			c.id, seq, t.Name, t.MapID, t.X, t.Y)
 		c.sendSceneEntry(t.MapID, t.X, t.Y, feitianLandingFlag)
 
+	case recycleSub:
+		// 同一个 0x99 命令字，私服里「飞天行空」和「回收」共用，靠首字节分流。
+		handleRecycle23(c, args)
+
 	default:
 		c.log.Debugf("[#%d] 飞天行空 0x99 未知子命令 0x%02X：%s", c.id, args[0], jyproto.Hex(args))
 	}
