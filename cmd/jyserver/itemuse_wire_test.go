@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,12 +14,28 @@ import (
 )
 
 // captureSock 把 send() 写出的整帧收下来，供单测检查命令字与载荷。
-type captureSock struct{ frames [][]byte }
+// 带锁：后台协程（如农夫空闲兜底定时器）会在别的 goroutine 里写帧。
+type captureSock struct {
+	mu     sync.Mutex
+	frames [][]byte
+}
 
 func (s *captureSock) Write(p []byte) (int, error) {
+	s.mu.Lock()
 	s.frames = append(s.frames, append([]byte(nil), p...))
+	s.mu.Unlock()
 	return len(p), nil
 }
+
+// snapshot 返回当前已收帧的副本（加锁读，供可能并发的断言使用）。
+func (s *captureSock) snapshot() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]byte, len(s.frames))
+	copy(out, s.frames)
+	return out
+}
+
 func (s *captureSock) Read([]byte) (int, error)         { return 0, io.EOF }
 func (s *captureSock) Close() error                     { return nil }
 func (s *captureSock) LocalAddr() net.Addr              { return nil }

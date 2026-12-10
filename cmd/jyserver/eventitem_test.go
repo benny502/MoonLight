@@ -101,7 +101,7 @@ func TestEventItemInMultiple(t *testing.T) {
 	_ = e
 
 	st := jyevents.NewState()
-	_, changes := func() (string, []jyevents.Change) {
+	_, changes, _ := func() (string, []jyevents.Change, bool) {
 		// 复用真实事件的执行路径，拿 Change.Delta
 		ev, ok := sc.Get(2802, 78)
 		if !ok {

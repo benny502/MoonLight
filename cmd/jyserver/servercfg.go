@@ -100,6 +100,15 @@ type serverConfig struct {
 	TradeSkillNeedBase int // 升到 L 级所需熟练度 = L² × 本值
 	TradeSkillMaxLevel int // 交易之道等级上限
 
+	// 农夫种地（见 farm.go）。私服阈值表来源未确证，沿用可配置二次曲线。
+	FarmEnabled       bool
+	FarmSkillExpMul   int // 每次收获涨「悟性 × 本值」点熟练度
+	FarmSkillNeedBase int // 升到 L 级所需熟练度 = L² × 本值
+	// 收获成功率：本服自定「作物分档基础值 + 农夫等级加成」（见 farm.go farmHarvestRate）。
+	// 私服是硬编码 `几率=100`（实际 99%），与作物/等级都无关。
+	FarmRateCap           int // 成功率上限（%），默认 99
+	FarmRateLevelPerLevel int // 每多少级 +1%，默认 2（即 0.5%/级）
+
 	// 战斗消耗与状态恢复（文档 48）
 	TickSeconds  int  // 状态定时器间隔（秒），0 = 关闭
 	JingRegen    int  // 每拍回多少精（饱食 > 0 时）
@@ -311,6 +320,12 @@ func defaultServerConfig() serverConfig {
 		TradeSkillExpMul:   1,    // 每件 = 悟性 × 1 点熟练度
 		TradeSkillNeedBase: 10,   // need(L) = L² × 10
 		TradeSkillMaxLevel: 100,  // 与生活技能面板的常规上限一致
+
+		FarmEnabled:           true, // 农夫种地默认开
+		FarmSkillExpMul:       1,    // 每次收获 = 悟性 × 1 点熟练度
+		FarmSkillNeedBase:     10,   // need(L) = L² × 10
+		FarmRateCap:           99,   // 成功率上限 99%（私服 `随机(1,100) < 100` 的实际值）
+		FarmRateLevelPerLevel: 2,    // 每 2 级 +1%
 
 		// 消点提升上限：数值全部来自 17:44 真服抓包，不臆测。
 		LearnCapSync:    "relative",
@@ -655,6 +670,24 @@ func applyConfig(data []byte) {
 		case strings.EqualFold(string(key), "trade_skill_max_level"):
 			if n, ok := parseNonNeg(val); ok && n > 0 {
 				cfg.TradeSkillMaxLevel = n
+			}
+		case strings.EqualFold(string(key), "farm_enabled"):
+			cfg.FarmEnabled = truthy(val)
+		case strings.EqualFold(string(key), "farm_skill_exp_mul"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.FarmSkillExpMul = n
+			}
+		case strings.EqualFold(string(key), "farm_skill_need_base"):
+			if n, ok := parseNonNeg(val); ok && n > 0 {
+				cfg.FarmSkillNeedBase = n
+			}
+		case strings.EqualFold(string(key), "farm_rate_cap"):
+			if n, ok := parseNonNeg(val); ok && n <= 100 {
+				cfg.FarmRateCap = n
+			}
+		case strings.EqualFold(string(key), "farm_rate_level_per_level"):
+			if n, ok := parseNonNeg(val); ok && n > 0 {
+				cfg.FarmRateLevelPerLevel = n
 			}
 		case strings.EqualFold(string(key), "learn_cap_sync"):
 			switch strings.ToLower(strings.TrimSpace(val)) {

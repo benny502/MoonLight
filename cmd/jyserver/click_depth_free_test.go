@@ -13,7 +13,7 @@ import (
 )
 
 // 同样的 (地图,@6)，层级为 -2/-7/1 时也必须执行事件。
-// 这条守住 handleClick6B 不再调用 isFinalClick 门禁。
+// 这条守住 handleClick6B / execClickEvent 不看 @16 层级字段。
 func TestClickEventIgnoresDepthField(t *testing.T) {
 	sc, err := jyevents.LoadFile("data/事件.csv")
 	if err != nil {
@@ -61,10 +61,5 @@ func TestClickDepthParsedButNotUsed(t *testing.T) {
 		if got := parseClick6B(args).Depth; got != depth {
 			t.Fatalf("depth=%d 解析为 %d", depth, got)
 		}
-		if isFinalClick(depth) == (depth == 0) {
-			// 旧判据仍可调用，但只是遗留函数，不代表执行行为。
-			continue
-		}
-		t.Fatalf("isFinalClick(%d) 行为异常", depth)
 	}
 }

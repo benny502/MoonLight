@@ -295,6 +295,13 @@ type Conn struct {
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）
 	vitTickN  int  // 定时器累计拍数（只用于日志降噪）
 
+	// 农夫种地（见 farm.go）：当前种下的种子 + 上次收获时间（防加速）。
+	farmSeed        uint16
+	farmLastHarvest time.Time
+	// farmLoopSeq 每次 0x5C 01（开始锄地）自增，用于判断收获后客户端有没有继续锄地
+	// （见 armFarmIdleReset：客户端背包没种子时会静默退出循环，一个包都不发）。
+	farmLoopSeq uint32
+
 	// 存档（见 save.go）：全部按变更域增量写，无定时全量落盘。
 }
 
@@ -700,6 +707,11 @@ func main() {
 		cmdTradePut1E:   handleTrade1E,
 		cmdTradeMoney1F: handleTrade1F,
 		cmdTradeAck1D:   handleTrade1D,
+		// 农夫种地（2026-12-10，照私服 农夫程序集.ecode，见 farm.go）。
+		// 0x5B 种下 / 0x5C 锄地（01 开始 02 收获）/ 0x5A 停止。
+		cmdFarmPlant5B: handleFarm5B,
+		cmdFarmHoe5C:   handleFarm5C,
+		cmdFarmStop5A:  handleFarm5A,
 	}
 	// 登录成功的 0x01 应答不再用写死常量：新号/老号两条由 newchar.go 生成。
 	setup.replyFail, _ = parseHex("00 00")

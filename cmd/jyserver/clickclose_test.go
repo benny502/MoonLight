@@ -13,6 +13,7 @@ package main
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"jyserver/internal/jyevents"
@@ -88,5 +89,52 @@ func TestNonEmptyOptionsStillEchoed(t *testing.T) {
 	want := []byte{0x04, 0x00, 0x06, 0x00}
 	if !bytes.Equal(frames[0], want) {
 		t.Fatalf("0x7D = % X，want（官服顶菜单）% X", frames[0], want)
+	}
+}
+
+// 守卫不通过时按私服回「只有页 ID、零选项」的 0x7D，客户端关框。
+// 2026-12-10 实机：9514/4 标记已存在时仍回显 [5 6]，对话框重绘，
+// 玩家误以为事件又触发了一次（其实服务端日志是「条件不满足」）。
+func TestGuardFailureClosesDialog(t *testing.T) {
+	savedSetup := setup
+	defer func() { setup = savedSetup }()
+
+	const script = "//地图ID,NPCID,事件id,事件名称,type,需要条件,排斥条件,结果,开关\n" +
+		"9514,,4,新手点点明,2, , ,验证:标记:33468;物品:45014:1;标记:33468:1,1\n"
+	sc, err := jyevents.Load(strings.NewReader(script))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup.events = sc
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock, moneyNow: 100000, moneyInit: true}
+	c.evState = jyevents.NewState()
+	c.evState.Marks[33468] = 1 // 已领过，守卫应挡下
+
+	raw, err := parseHex("DB 01 00 00 2A 25 04 00 03 00 00 00 A6 01 99 19 04 00 02 0D 00 0E 00 05 00 06 00 00 00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := parseClick6B(raw)
+	if req.MapID != 9514 || req.PageID != 4 || len(req.pageOptions()) != 2 {
+		t.Fatalf("测试夹具应解析成 map=9514 页=4 两选项，实际 map=%d 页=%d 选项=%v",
+			req.MapID, req.PageID, req.pageOptions())
+	}
+
+	handleClick6B(c, raw)
+
+	frames := framesByCmd(sock, 0x7D)
+	if len(frames) != 1 {
+		t.Fatalf("应回 1 帧 0x7D，实际 %d", len(frames))
+	}
+	if want := []byte{0x04, 0x00}; !bytes.Equal(frames[0], want) {
+		t.Fatalf("守卫失败应回零选项 0x7D % X，实际 % X", want, frames[0])
+	}
+	if n := len(framesByCmd(sock, 0x77)); n != 0 {
+		t.Fatalf("守卫失败不该发物品，实际 %d 帧 0x77", n)
+	}
+	if c.evState.Items[45014] != 0 {
+		t.Fatalf("守卫失败不该发斧头，实际 %d", c.evState.Items[45014])
 	}
 }

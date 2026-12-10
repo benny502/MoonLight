@@ -48,6 +48,69 @@ func (c *Conn) sendMarkItemIn(markID uint32) bool {
 	return true
 }
 
+// 私服 事件程序.ecode:477-500 证实：**所有标记都是物品**，不只是 50505。
+//
+//	增加标记：F5 B3 0B 00 77 <u32 标记ID><u8 属性><u8 01> + 下方通知「得到标记：…」
+//	清除标记：F5 B3 0B 00 6B <u32 标记ID><u8 属性><u8 01> + 下方通知「失去标记：…」
+//
+// 客户端对话树按本地持有物列表翻枝，文字通知只负责显示。
+// 50505 已有官服 L1 真帧（上面 sendMarkItemIn），这里处理其余标记。
+func markItemIDForSync(markID uint32) uint16 {
+	if markID == 0 || markID > 0xFFFF {
+		return 0
+	}
+	if setup.tables == nil || setup.tables.Marks == nil {
+		return 0
+	}
+	if setup.tables.Marks[markID] == nil {
+		return 0
+	}
+	return uint16(markID)
+}
+
+func markItemDura(markID uint32) byte {
+	if setup.tables != nil && setup.tables.Marks != nil {
+		if m := setup.tables.Marks[markID]; m != nil && m.Type > 0 && m.Type <= 0xFF {
+			return byte(m.Type)
+		}
+	}
+	return 200
+}
+
+// sendMarkItemInForSync 给非 50505 标记补 0x77 入包；返回是否真的发了。
+func (c *Conn) sendMarkItemInForSync(markID uint32) bool {
+	itemID := markItemIDForSync(markID)
+	if itemID == 0 || uint32(itemID) == markJingchengWuguan {
+		return false
+	}
+	dura := markItemDura(markID)
+	if err := c.sendItemIn(itemID, dura, 1, 0); err != nil {
+		c.log.Errorf("[#%d] 标记 %d 入包 0x77 下发失败: %v", c.id, markID, err)
+		return false
+	}
+	c.log.Infof("[#%d] 标记 %d → 0x77 物品入包（itemID=%d 耐久=%d）", c.id, markID, itemID, dura)
+	return true
+}
+
+// sendMarkItemDel 清标记时按私服发 0x6B 删物品，客户端才会从本地持有物列表里摘掉。
+func (c *Conn) sendMarkItemDel(markID uint32) {
+	itemID := markItemIDForSync(markID)
+	if itemID == 0 {
+		// 50505 在表里可能缺失，但它有独立的 L1 证据，仍按 200 删。
+		if markID == markJingchengWuguan && markID <= 0xFFFF {
+			itemID = uint16(markID)
+		} else {
+			return
+		}
+	}
+	dura := markItemDura(markID)
+	if err := c.send(cmdItemDel6B, buildItemIn(itemID, dura, 1)); err != nil {
+		c.log.Errorf("[#%d] 标记 %d 删除 0x6B 下发失败: %v", c.id, markID, err)
+		return
+	}
+	c.log.Infof("[#%d] 标记 %d → 0x6B 删物品（itemID=%d 耐久=%d）", c.id, markID, itemID, dura)
+}
+
 // 0x1E 物品区布局（2026-12-07 由四份官服样本互证，含条数字段）：
 //
 //	[0x5:0x7]        u16 物品条数 N
@@ -229,10 +292,12 @@ func patchCharDataMarks(payload []byte, st *jyevents.State) ([]byte, int, error)
 	if st == nil {
 		return payload, 0, nil
 	}
-	// 只写有 L1 证据的标记，按 id 排序保证确定性。
+	// 标记在客户端就是物品（私服 事件程序.ecode:477-500），所以所有在标记表里
+	// 有名字的持有标记都要写进 0x1E，否则重登后客户端本地列表为空，对话树回退。
+	// 50505 仍有官服 L1 真帧兜底，即使标记表没加载也能写。
 	ids := make([]uint32, 0, len(st.Marks))
 	for id, v := range st.Marks {
-		if v != 0 && markAsItemID(uint32(id)) != 0 {
+		if v != 0 && (markAsItemID(uint32(id)) != 0 || markItemIDForSync(uint32(id)) != 0) {
 			ids = append(ids, uint32(id))
 		}
 	}
@@ -258,6 +323,9 @@ func patchCharDataMarks(payload []byte, st *jyevents.State) ([]byte, int, error)
 	n := 0
 	for _, id := range ids {
 		itemID := markAsItemID(id)
+		if itemID == 0 {
+			itemID = markItemIDForSync(id)
+		}
 		if existing[itemID] {
 			continue
 		}
@@ -265,7 +333,7 @@ func patchCharDataMarks(payload []byte, st *jyevents.State) ([]byte, int, error)
 			return out, n, fmt.Errorf("0x1E 物品条数已达上限，标记 %d 无法写入", id)
 		}
 		pos := charItemSlotStart + count*charItemSlotStep
-		rec := []byte{byte(itemID), byte(itemID >> 8), 0, 0, 200} // 耐久 200 同 L1 真帧 C8
+		rec := []byte{byte(itemID), byte(itemID >> 8), 0, 0, markItemDura(id)}
 		next := make([]byte, 0, len(out)+charItemSlotStep)
 		next = append(next, out[:pos]...)
 		next = append(next, rec...)

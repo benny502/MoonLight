@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"jyserver/internal/jydata"
@@ -42,6 +43,121 @@ func TestSendMarkGainRealWire(t *testing.T) {
 		t.Fatalf("sub 应为 0x08，实际 sub=%02X err=%v", sub, err)
 	}
 	t.Logf("标记同步文本：%s", string(txt))
+}
+
+// 标记被清掉时要有对称的 0x14 sub=08「失去標記﹕…」，客户端才会翻回
+// 对话树的「未领过」那一枝。字节取 Big5 真编码，不用发送侧同一个转换函数。
+func TestSendMarkLossRealWire(t *testing.T) {
+	oldTables := setup.tables
+	setup.tables = &jydata.Tables{Marks: map[uint32]*jydata.Mark{
+		50058: {ID: 50058, Name: "西夏武馆标记 "},
+	}}
+	defer func() { setup.tables = oldTables }()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.sendMarkLoss(50058)
+
+	frames := framesByCmd(sock, 0x14)
+	if len(frames) != 1 {
+		t.Fatalf("应发 1 帧 0x14，实际 %d", len(frames))
+	}
+	want := []byte{
+		0x08, 0xa5, 0xa2, 0xa5, 0x68, 0xbc, 0xd0, 0xb0, 0x4f, 0xa1, 0x52,
+		0xa6, 0xe8, 0xae, 0x4c, 0xaa, 0x5a, 0xc0, 0x5d, 0xbc, 0xd0, 0xb0, 0x4f, 0x20,
+	}
+	if !bytes.Equal(frames[0], want) {
+		t.Fatalf("0x14 失去标记载荷不符：got=% X，want=% X", frames[0], want)
+	}
+	sub, _, err := jyproto.ParseDialog14(frames[0])
+	if err != nil || sub != jyproto.DialogSubItemChange {
+		t.Fatalf("sub 应为 0x08，实际 sub=%02X err=%v", sub, err)
+	}
+}
+
+// 新手点点明交收成（9514/2）把标记 33468 写成 -1，必须同步给客户端；
+// 只发「得到」不发「失去」会停在已领过那一枝，走不到后面的生活技能。
+func TestEventClearMarkSyncsLoss(t *testing.T) {
+	sc, err := jyevents.LoadFile("data/事件.csv")
+	if err != nil {
+		t.Fatalf("载入事件表失败: %v", err)
+	}
+	oldEvents, oldTables := setup.events, setup.tables
+	setup.events = sc
+	setup.tables = &jydata.Tables{Marks: map[uint32]*jydata.Mark{
+		33468: {ID: 33468, Name: "新手指南9锄头"},
+	}}
+	defer func() {
+		setup.events, setup.tables = oldEvents, oldTables
+	}()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Marks[33468] = 1
+	c.evState.Items[33441] = 1
+	c.evState.Items[44206] = 3 // 交任务要扣 3 个稻米；数量本身就是条件
+	c.moneyNow, c.moneyInit = 1000, true
+
+	c.execClickEvent(9514, 2)
+
+	if got := c.evState.Marks[33468]; got != -1 {
+		t.Fatalf("标记 33468 应清为 -1，实际 %d", got)
+	}
+	// 私服清标记先发 0x6B 删物品，客户端本地持有物列表才会摘掉标记。
+	// 同一次事件还会删 33441 和 3 个稻米，只看删标记那一帧。
+	var markDels int
+	for _, f := range framesByCmd(sock, cmdItemDel6B) {
+		if len(f) >= 4 && binary.LittleEndian.Uint32(f[0:4]) == 33468 {
+			markDels++
+		}
+	}
+	if markDels != 1 {
+		t.Fatalf("应发 1 帧 0x6B 删标记 33468，实际 %d", markDels)
+	}
+	lossPrefix := []byte{0xa5, 0xa2, 0xa5, 0x68, 0xbc, 0xd0, 0xb0, 0x4f, 0xa1, 0x52} // 失去標記﹕
+	gainPrefix := []byte{0xb1, 0x6f, 0xa8, 0xec, 0xbc, 0xd0, 0xb0, 0x4f, 0xa1, 0x52} // 得到標記﹕
+	frames := framesByCmd(sock, 0x14)
+	var losses int
+	for _, f := range frames {
+		if bytes.Contains(f[1:], gainPrefix) {
+			t.Fatalf("清标记时不应发「得到標記」：% X", f)
+		}
+		if bytes.Contains(f[1:], lossPrefix) {
+			losses++
+		}
+	}
+	if losses != 1 {
+		t.Fatalf("应发 1 帧「失去標記」，实际 %d（全部 0x14=%d）", losses, len(frames))
+	}
+
+	// 已清掉的标记不能再发一次，避免事件重复点击时刷屏。
+	c.execClickEvent(9514, 2)
+	var after int
+	for _, f := range framesByCmd(sock, 0x14) {
+		if bytes.Contains(f[1:], lossPrefix) {
+			after++
+		}
+	}
+	if after != 1 {
+		t.Fatalf("重复点击不应再发失去标记，帧数 1 → %d", after)
+	}
+
+	// 再领一次（9514/4）必须同步「得到标记」：-1 在账上也是「没有」，
+	// 旧判定 old==0 会漏掉这次翻转，客户端同样不会翻回任务枝。
+	c.execClickEvent(9514, 4)
+	if got := c.evState.Marks[33468]; got != 1 {
+		t.Fatalf("重新领任务后标记 33468 应为 1，实际 %d", got)
+	}
+	var gains int
+	for _, f := range framesByCmd(sock, 0x14) {
+		if bytes.Contains(f[1:], gainPrefix) {
+			gains++
+		}
+	}
+	if gains != 1 {
+		t.Fatalf("-1 → 1 应发 1 帧「得到標記」，实际 %d", gains)
+	}
 }
 
 // 公共发送口必须原样透传 sub：0x08 改写状态、0x03 纯提示，不能混。

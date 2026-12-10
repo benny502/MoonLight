@@ -26,163 +26,19 @@ package main
 //
 // 完整证据：_re/d0/d0_npc_identity_truth.md、d0_medical_truth.md、
 // 本仓库 .workbuddy-ai/memory/2026-12-09.md（21:20 / 21:40 两条）。
-
-import (
-	"jyserver/internal/jyevents"
-	"jyserver/internal/jystore"
-)
-
-// eventTriggerAllow 是 "允许按末级 @6 执行事件表指令" 的真值白名单。
 //
-// 键 = [地图, 末级@6 事件id]。默认全空：任何组合都不放行。
-// 只有当某 (地图,@6) 拿到"点它确实触发此事件"的真值抓包后，才可加入。
-// 注意键已不是旧版的 @8 —— 旧 (地图,@8) 记忆与白名单键语义作废。
-var eventTriggerAllow = map[[2]uint32]bool{}
+// 2026-12-10 清理：历史上的 click 目标识别/三层门禁链
+// （resolveClickTarget / applyClickTargetTable / isFinalClick /
+// shouldExecuteEvent / shouldRunEvent / clickTarget / clickKind）无生产调用点，
+// 已全部删除。本文件只保留下面这个事件表查询函数。
 
-// shouldRunEvent 判断这次末级点击是否允许执行事件表指令。
-// 默认 false；仅真值白名单内的 (地图,末级@6) 放行。
-func shouldRunEvent(mapID uint16, eventID uint32) bool {
-	return eventTriggerAllow[[2]uint32{uint32(mapID), eventID}]
-}
-
-// isFinalClick 是历史遗留判据（u16@16==0 = 末级），2026-12-09 已废弃。
-//
-// 保留仅为兼容旧测试与字段观察：实测「新手点点明」整链无 0，层级值有
-// -7/-4/-2/-1/1。主流程 handleClick6B 已不再调用它，事件执行不看 @16。
-func isFinalClick(offset16 int16) bool {
-	return offset16 == 0
-}
-
-// shouldExecuteEvent 是历史遗留的三层门禁，2026-12-09 已废弃，主流程不再调用。
-//
-// 旧判据：① @16==0 ② 事件表命中且启用 ③ 真值白名单放行。
-// 新行为：只要 (地图,@6) 命中启用的事件表条目就执行，安全性由事件自身的
-// 验证: 守卫承担（语义已按私服对齐：验证:标记/物品 = 身上【没有】才通过，
-// 见 internal/jyevents/exec.go 的 Cond）。
-func shouldExecuteEvent(mapID uint16, eventID uint32, offset16 int16) bool {
-	ev, ok := eventByID(mapID, eventID)
-	if !ok || !ev.Enabled {
-		return false
-	}
-	return shouldRunEvent(mapID, eventID)
-}
-
-// clickKind 是点击目标的权威功能分类。
-type clickKind string
-
-const (
-	clickUnknown clickKind = ""        // 认不出：主流程只回菜单，不触发
-	clickMaster  clickKind = "master"  // 师傅（学武/消点，Kind=1/2）
-	clickMedical clickKind = "medical" // 医疗（Kind=3，事件表里有扣钱）
-	clickCleanse clickKind = "cleanse" // 消杀气（Kind=4，事件表里有扣杀气）
-	clickEvent   clickKind = "event"   // 纯事件（事件.csv 有指令，非师傅）
-)
-
-// clickTarget 是 (地图, 末级@6) 的权威解析结果。
-type clickTarget struct {
-	Kind     clickKind
-	Master   *master         // Kind=master/medical/cleanse 时非空
-	Event    *jyevents.Event // 命中事件表时非空
-	TargetID uint32          // 师傅 ItemID 或事件 ID
-	Label    string          // 师傅名 / 事件名（仅日志用）
-	Source   string          // "saved" / "master" / "event"，排查用
-}
-
-// resolveClickTarget 按权威表解析一次末级点击的身份。纯查询，无副作用。
-//
-// eventID 是末级 @6（不是 @8）。saved 只用于兼容 jypos 显式绑定；
-// 旧版由 0x6B @8 自动学习来的 (地图,@8) 记忆已作废，handler 传 nil。
-func resolveClickTarget(mapID uint16, eventID uint32, saved *jystore.ClickTarget) clickTarget {
-	// ① 显式绑定（jypos）优先。仅当绑定键与新语义一致时才采用。
-	if saved != nil && saved.Kind != "" {
-		switch saved.Kind {
-		case "master":
-			if m := masterByItemID(saved.TargetID); m != nil {
-				return clickTarget{Kind: clickMaster, Master: m, TargetID: saved.TargetID,
-					Label: m.Name, Source: "saved"}
-			}
-		case "event":
-			if ev, ok := eventByID(mapID, saved.TargetID); ok {
-				return clickTarget{Kind: clickEvent, Event: ev, TargetID: saved.TargetID,
-					Label: ev.Name, Source: "saved"}
-			}
-		}
-	}
-
-	// ② 师傅表：用末级 @6 查。多数末级是事件项，师傅表 event_id 是入口编号，
-	// 命中属弱证据（仅日志用）；真正的执行判定走 shouldExecuteEvent 的事件表分支。
-	if m := masterAtEvent(mapID, eventID); m != nil {
-		kind := clickMaster
-		switch m.Kind {
-		case 3:
-			kind = clickMedical
-		case 4:
-			kind = clickCleanse
-		}
-		ct := clickTarget{Kind: kind, Master: m, TargetID: m.ItemID, Label: m.Name, Source: "master"}
-		if ev, ok := eventByID(mapID, eventID); ok {
-			ct.Event = ev
-		}
-		return ct
-	}
-
-	// ③ 事件表：(地图, 末级@6) 有指令就是事件项。
-	if ev, ok := eventByID(mapID, eventID); ok {
-		return clickTarget{Kind: clickEvent, Event: ev, TargetID: eventID, Label: ev.Name, Source: "event"}
-	}
-
-	// ④ 认不出：绝不猜测。
-	return clickTarget{Kind: clickUnknown}
-}
-
-// masterByItemID 按师傅 ItemID（次编号）找记录。
-func masterByItemID(itemID uint32) *master {
-	for i := range setup.masters {
-		if setup.masters[i].ItemID == itemID {
-			return &setup.masters[i]
-		}
-	}
-	return nil
-}
+import "jyserver/internal/jyevents"
 
 // eventByID 查事件表。(地图, 事件编号) 双键。
+// 生产调用点：execClickEvent —— 每次 0x6B 都按 (地图, @6) 查这里。
 func eventByID(mapID uint16, eventID uint32) (*jyevents.Event, bool) {
 	if setup.events == nil {
 		return nil, false
 	}
 	return setup.events.Get(int(mapID), int(eventID))
-}
-
-// applyClickTargetTable 在末级点击被识别后执行功能。
-//
-// 只在 handler 确认 u16@16==0（末级）后调用。0x7D 菜单已由 D0 验证并先发出去，
-// 这里只处理功能副作用；是否真正执行由 shouldExecuteEvent 三层门禁裁决。
-// 不再写 (地图,@6) 记忆——旧 (地图,@8) 自动学习记忆已作废，无需重建。
-func (c *Conn) applyClickTargetTable(mapID uint16, eventID uint32, ct clickTarget, offset16 int16) {
-	switch ct.Kind {
-	case clickUnknown:
-		return
-	case clickMaster:
-		// 师傅身份只记日志。学武/消点仍走既有 dlgStage 对话链，这里不重复触发。
-		c.log.Infof("[#%d] 末级识别：地图%d @6=%d → 师傅「%s」(ID %d, 来源%s)",
-			c.id, mapID, eventID, ct.Label, ct.TargetID, ct.Source)
-	case clickMedical, clickCleanse:
-		c.log.Infof("[#%d] 末级识别：地图%d @6=%d → %s「%s」(主编号%d)",
-			c.id, mapID, eventID, ct.Kind, ct.Label, ct.Master.Kind)
-		if !shouldExecuteEvent(mapID, eventID, offset16) {
-			c.log.Infof("[#%d] (地图%d,@6=%d) 未过末级/事件表/白名单三层门禁，仅识别不执行",
-				c.id, mapID, eventID)
-			return
-		}
-		c.runEventOn(int(mapID), eventID)
-	case clickEvent:
-		c.log.Infof("[#%d] 末级识别：地图%d @6=%d → 事件「%s」(来源%s)",
-			c.id, mapID, eventID, ct.Label, ct.Source)
-		if !shouldExecuteEvent(mapID, eventID, offset16) {
-			c.log.Infof("[#%d] (地图%d,@6=%d) 未过末级/事件表/白名单三层门禁，仅识别不执行",
-				c.id, mapID, eventID)
-			return
-		}
-		c.runEventOn(int(mapID), eventID)
-	}
 }

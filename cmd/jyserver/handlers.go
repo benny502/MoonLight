@@ -109,12 +109,13 @@ func handleMove06(c *Conn, args []byte) {
 // 事件脚本（data/事件.csv）只有「标记/物品/属性/武功/验证」这类**效果**，
 // 没有台词。所以这里返回的是"发生了什么"，不是对白。
 func applyEvent(st *jyevents.State, e *jyevents.Event) string {
-	text, _ := applyEventResult(st, e)
+	text, _, _ := applyEventResult(st, e)
 	return text
 }
 
 // applyEventResult 除反馈文本外，还返回结构化变更，供存档层按域增量落盘。
-func applyEventResult(st *jyevents.State, e *jyevents.Event) (string, []jyevents.Change) {
+// 第三个返回值表示事件是否真的执行了：false = 结果里的 验证: 守卫没过。
+func applyEventResult(st *jyevents.State, e *jyevents.Event) (string, []jyevents.Change, bool) {
 	name := e.Name
 	if name == "" {
 		name = fmt.Sprintf("事件%d", e.Key.EventID)
@@ -128,7 +129,7 @@ func applyEventResult(st *jyevents.State, e *jyevents.Event) (string, []jyevents
 		} else {
 			b.WriteString("执行失败：" + err.Error())
 		}
-		return b.String(), nil
+		return b.String(), nil, false
 	}
 	if res == nil || len(res.Applied) == 0 {
 		b.WriteString("无事发生")
@@ -139,9 +140,9 @@ func applyEventResult(st *jyevents.State, e *jyevents.Event) (string, []jyevents
 		b.WriteString("（未识别：" + strings.Join(res.Unknown, "、") + "）")
 	}
 	if res == nil {
-		return b.String(), nil
+		return b.String(), nil, true
 	}
-	return b.String(), res.Changes
+	return b.String(), res.Changes, true
 }
 
 // runEvent 查 (地图, 事件id) 对应的事件并**执行**它，再把结果回给客户端。
@@ -477,7 +478,7 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
 	}
-	text, changes := applyEventResult(c.evState, e)
+	text, changes, _ := applyEventResult(c.evState, e)
 	c.mu.Unlock()
 	c.saveEventChanges(changes)
 	// 2026-12-09 用户定案：事件匹配/执行结果只在日志里记，不发玩家。
@@ -800,7 +801,7 @@ func handleClick6B(c *Conn, args []byte) {
 	replyPage := req.PageID
 	opts := req.pageOptions()
 	// ⚠️ 绝不能给空选项兜底 [1,1]（2026-12-05 18:30 官服 L1 定案，文档72 §36）。
-	// 官服在「不需要」这类末级点击（层级0、列表空）回的 0x7D 只有页ID：
+	// 官服在「不需要」这类选页事件（层级0、列表空）回的 0x7D 只有页ID：
 	//   C→S 0x6B 页31(49) 层级0 列表=[] → S→C 0x7D len=2 payload=31 00
 	// 客户端收到零选项就**关闭对话框**。旧代码兜底成 [1,1]，客户端把这两个
 	// 假选项渲染成菜单，跳回拜师页（用户 18:24 实测截图）。选项数必须如实回显。
@@ -818,7 +819,12 @@ func handleClick6B(c *Conn, args []byte) {
 	// 事件程序.ecode 只解析 byte[9..12]（地图+事件值），byte[16] 从未读取。
 	// 服务端只按 (地图, @6) 查事件表，与私服一致。安全性交给事件自身的
 	// 验证: 守卫与 e.Enabled，而不是一个语义未明的客户端字段。
-	c.execClickEvent(req.MapID, req.PageID)
+	// 事件被守卫/前置条件挡下时，私服回 `F5 B3 07 00 7D <事件值>`——只有页 ID、
+	// 零选项，客户端收到就关框（文档72 §36）。本服原先仍原样回显选项，
+	// 玩家点了会看到对话框重绘一遍，误以为事件又触发了。
+	if !c.execClickEvent(req.MapID, req.PageID) {
+		opts = nil
+	}
 
 	if err := c.send(cmdMenuAck7D, buildPage7D(replyPage, opts)); err != nil {
 		c.log.Errorf("[#%d] 回 0x7D 失败: %v", c.id, err)
@@ -871,15 +877,18 @@ func paidMarkOf(e *jyevents.Event) (uint32, bool) {
 // 私服真机对照（西夏 1311 @6=6 → 0x7B + 文本 + 0x7D）：点击的副作用
 // 完全由事件表决定 —— 服务端不认 NPC、不认对话框，也不看 @16，只认 (地图, @6)。
 // 2026-12-09 起本函数对每次 0x6B 都调用；没有事件表的页会立即返回，无副作用。
-func (c *Conn) execClickEvent(mapID, pageID uint16) {
+// 返回值表示事件是否真的执行了：false = 被守卫/前置条件挡下，
+// 调用方应按私服惯例回「只有页 ID、零选项」的 0x7D（客户端据此关框）。
+// 事件表里没有这一页、或事件被禁用，仍返回 true（沿用原样回显，不动对话框）。
+func (c *Conn) execClickEvent(mapID, pageID uint16) bool {
 	e, ok := eventByID(mapID, uint32(pageID))
 	if !ok {
-		c.log.Infof("[#%d] 末级点击 map=%d 页=%d：事件表无此项，只回页面", c.id, mapID, pageID)
-		return
+		c.log.Infof("[#%d] 选页事件 map=%d 页=%d：事件表无此项，只回页面", c.id, mapID, pageID)
+		return true
 	}
 	if !e.Enabled {
-		c.log.Infof("[#%d] 末级点击 map=%d 页=%d「%s」未启用", c.id, mapID, pageID, e.Name)
-		return
+		c.log.Infof("[#%d] 选页事件 map=%d 页=%d「%s」未启用", c.id, mapID, pageID, e.Name)
+		return true
 	}
 
 	c.mu.Lock()
@@ -902,8 +911,8 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 需要条件（拜师 = "无门派"、收费 = "金钱>=300"）在事件表里，逐条求值。
 	if ok, why := e.Check(jyevents.CondCtx{Money: int64(money), Marks: marks}); !ok {
 		// 2026-12-09 用户定案：事件匹配成功与否都不发玩家，只记日志。
-		c.log.Infof("[#%d] 末级点击 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
-		return
+		c.log.Infof("[#%d] 选页事件 map=%d 页=%d 条件不满足：%s", c.id, mapID, pageID, why)
+		return false
 	}
 
 	// 收费事件用「结果」里的标记记录已付费状态（原表条件列全空）。
@@ -914,34 +923,49 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 旧版发的「已繳費，無需重複繳納。」是自造文本，官服没有，已删除。
 	// 本分支只作为账本侧的最后一道保险：即使客户端因状态不同步误发付款页，也只跳过扣款。
 	if markID, ok := paidMarkOf(e); ok && marks[markID] != 0 {
-		c.log.Infof("[#%d] 末级点击 map=%d 页=%d：标记 %d 已存在，跳过重复收费（不发提示）",
+		c.log.Infof("[#%d] 选页事件 map=%d 页=%d：标记 %d 已存在，跳过重复收费（不发提示）",
 			c.id, mapID, pageID, markID)
-		return
+		return true // 老流程是「已付费走另一棵对话树」，这里仍回显原页
 	}
 
 	// 收费类事件（属:金钱:-300）原表没写条件，这里补一道：钱不够就不执行，
 	// 免得服务端账被扣成负数（客户端余额不会变，两边就对不上了）。
 	if need := moneyCost(e); need > 0 && money < need {
 		// 同上：只记日志，不发玩家。
-		c.log.Infof("[#%d] 末级点击 map=%d 页=%d：需要 %d 两，现有 %d，拒绝",
+		c.log.Infof("[#%d] 选页事件 map=%d 页=%d：需要 %d 两，现有 %d，拒绝",
 			c.id, mapID, pageID, need, money)
-		return
+		return false
 	}
 
 	// 同上：事件引擎写 st 的 5 张 map，必须在 c.mu 内执行；
 	// 顺带把「回写金钱」放进同一锁段，避免中间被 tick 插入读到半更新状态。
 	c.mu.Lock()
-	text, changes := applyEventResult(st, e)
+	text, changes, executed := applyEventResult(st, e)
+	if !executed {
+		c.mu.Unlock()
+		c.log.Infof("[#%d] 执行事件 map=%d 页=%d → %s", c.id, mapID, pageID, text)
+		return false
+	}
 	if v, ok := st.Attrs["金钱"]; ok {
 		c.moneyNow = v
 	}
 	money = c.moneyNow
-	// 找出本次「新获得」的标记（写入前为 0、写入后非 0）。已存在的标记
-	// 说明客户端本地也早有了，不必再同步——真机也只有新号首次付费才发。
+	// 标记值语义：>0 持有，0 从未获得，-1 已清除（数据里写 `标记:X:-1`）。
+	// 0 和 -1 在客户端看来都是「没有」，所以状态翻转只看符号：
+	//   - 从「没有」变成「持有」才同步得到；从「持有」变成「没有」才同步失去。
+	// 只发「得到」不发「失去」，交完任务客户端会一直以为还拿着标记，
+	// 永远停在「已领过」那一枝，新手点点明就走不到下一个生活技能。
+	// 反过来，清成 -1 后重新领任务若不同步得到，客户端同样不会翻枝。
+	// 私服 事件程序.ecode:488-500 有对应的下发。
 	newMarks := make([]uint32, 0, len(st.Marks))
+	lostMarks := make([]uint32, 0, len(st.Marks))
 	for id, v := range st.Marks {
-		if v != 0 && marks[uint32(id)] == 0 {
+		old := marks[uint32(id)]
+		if v > 0 && old <= 0 {
 			newMarks = append(newMarks, uint32(id))
+		}
+		if v <= 0 && old > 0 {
+			lostMarks = append(lostMarks, uint32(id))
 		}
 	}
 	c.mu.Unlock()
@@ -950,7 +974,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	c.saveEventChanges(changes)
 
 	c.log.Infof("[#%d] 执行事件 map=%d 页=%d → %s（余 %d 两）", c.id, mapID, pageID, text, money)
-	// 私服真机顺序：末级点击先来一条 0x7B（客户端靠它刷新金钱显示），
+	// 私服真机顺序：选页事件先来一条 0x7B（客户端靠它刷新金钱显示），
 	// 再走 0x14 sub=08 的持有物变更（金钱/标记），最后是事件文本。
 	_ = c.sendAttrRefresh(map[string]int{"金钱": money})
 	// 官服真帧顺序（pay_snapshot.log 18:06:02）：
@@ -959,9 +983,17 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 其它标记没有入包真帧，沿用 0x14 sub=08 文本提示。
 	for _, id := range newMarks {
 		if c.sendMarkItemIn(id) {
-			continue
+			continue // 50505 官服真帧只有 0x77，不带文字
 		}
+		// 私服 事件程序.ecode:477-483：其它标记也要 0x77 入包，客户端才会翻对话树。
+		c.sendMarkItemInForSync(id)
 		c.sendMarkGain(id)
+	}
+	// 失去标记：私服 事件程序.ecode:492-500 先发 0x6B 删物品，再发「失去标记」文字。
+	// 只发文字客户端本地持有物列表不变，对话树会一直停在「已领过」那一枝。
+	for _, id := range lostMarks {
+		c.sendMarkItemDel(id)
+		c.sendMarkLoss(id)
 	}
 
 	// 物品变更发包：按官服帧序「先删后加」（2026-12-09 23:04 官服抓包实证）。
@@ -1040,6 +1072,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) {
 	// 2026-12-09 用户定案：事件匹配/执行结果只在日志里记，不再发系统文本给玩家。
 	// 私服原表也没有对应的提示帧——玩家靠对话树和背包变化自己感知。
 	_ = text // 上面 Infof 已记录完整执行结果
+	return true
 }
 
 // Handler 是 C→S 命令的处理函数。
@@ -1184,6 +1217,10 @@ func handleReady(c *Conn, args []byte) {
 	// 已学武学整表：0xAA（进阶 50 槽）+ 0x70（基本 15 槽）。
 	// 不发这条，消点窗口右栏（等级/熟练度）登录后一直是空的，见 skillsync.go。
 	c.sendSkillList()
+
+	// 农夫等级/熟练度：本服 0x1E 的 17 项生活技能是战斗类，不含农夫，
+	// 用两条 0x76 补发（见 farm.go）。没练过则不刷。
+	c.sendFarmOnLogin()
 
 	// 0x02 空载荷：客户端 handler 的循环立刻退出，等价于无操作
 	if err := c.send(cmdEntityStat, nil); err != nil {
@@ -1583,6 +1620,30 @@ func webItemName(itemID uint32) string {
 		return it.Name
 	}
 	return strconv.FormatUint(uint64(itemID), 10)
+}
+
+// sendMarkLoss 把「失去標記﹕<标记名> 」写进 0x14 sub=08 通道（持有物变更）。
+//
+// 与 sendMarkGain 成对：客户端把标记写进本地列表来决定对话树走哪一枝，
+// 只有「得到」没有「失去」会让交完任务的玩家卡在旧分支（新手点点明走不到下一环）。
+// 私服对应逻辑在 事件程序.ecode:488-500（标记负数分支发 0x6B + 失去标记通知）。
+func (c *Conn) sendMarkLoss(markID uint32) {
+	// 用 0x77 物品承载的标记，失去时应走 0x6B 删物品；本服目前没有这类标记的删除帧，
+	// 先跳过，避免发一条客户端不解析的文本。
+	if markAsItemID(markID) != 0 {
+		return
+	}
+	if setup.tables == nil || setup.tables.Marks == nil {
+		return
+	}
+	m := setup.tables.Marks[markID]
+	if m == nil || m.Name == "" {
+		c.log.Debugf("[#%d] 标记 %d 在标记表里无名字，跳过 0x14 失去同步", c.id, markID)
+		return
+	}
+	if err := c.sendPossessionChange(jyproto.DialogSubItemChange, "失去標記﹕"+m.Name); err != nil {
+		c.log.Errorf("[#%d] 标记 %d 失去同步失败: %v", c.id, markID, err)
+	}
 }
 
 // sendMarkGain 把「得到標記﹕<标记名> 」写进 0x14 sub=08 通道（持有物变更）。

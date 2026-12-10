@@ -57,6 +57,9 @@ type Result struct {
 //	验证:时间:N / 验证:实战:N  →  数值 >= N 才通过（不足提示「…不足」）
 //	验证:门派:N                →  门派 == N（离散 ID，不是阈值）
 //
+// 「必须有」的正向条件走事件表「需要条件」列（见 events.go / Event.Check），
+// 不在结果字段里自造新的验证类型。
+//
 // 决定性证据：全表 82 条「验证:X 后发放同一 X」、0 条「验证:X 后消耗 X」。
 // 若按「有 X 才能执行」，这 82 条永远触发不了；按「没有 X 才能执行」
 // 则是标准的一次性领奖防重，全部自洽。
@@ -72,9 +75,14 @@ func (s *State) Cond(a Action) (bool, string) {
 	}
 	switch name {
 	case "标记":
-		return s.Marks[want] == 0, desc
+		// 私服 事件程序.ecode:422-424 判的是 `查询身上标记(X) > 0` 才拒绝，
+		// 也就是「<= 0 即通过」。这里必须用 <= 0 而不是 == 0：
+		// 数据里清除标记写的是 `标记:X:-1`（如 9514/2 的 标记:33468:-1），
+		// 落库后值是 -1，用 == 0 判会把「已清除」误判成「身上有标记」，
+		// 一旦给对应事件补上 验证:标记:X 守卫，任务就永久卡死。
+		return s.Marks[want] <= 0, desc
 	case "标记2":
-		return s.Marks2[want] == 0, desc
+		return s.Marks2[want] <= 0, desc
 	case "物品":
 		return s.Items[want] <= 0, desc
 	case "门派":
@@ -106,6 +114,25 @@ func (s *State) Run(e *Event) (*Result, error) {
 	if e == nil {
 		return r, fmt.Errorf("事件为空")
 	}
+
+	// 私服 事件程序.ecode:770-784 / 1290-1310：`物品:X:-N` 走 事件删除物品，
+	// 背包数量不足会置 技能是否获得物品=假，回 0x7D 关框 +「缺少物品：…」并中止整条事件。
+	// 所以扣减本身就是条件，不只是一次账本减法。先整体预检，避免中途失败留下半套变更。
+	for _, a := range e.Actions {
+		if (a.Kind != "物品" && a.Kind != "物品2") || len(a.Args) < 2 {
+			continue
+		}
+		n := atoi(a.Args[1])
+		if n >= 0 {
+			continue
+		}
+		id := atoi(a.Args[0])
+		if s.Items[id] < -n {
+			r.Guard = "缺少物品：" + a.Args[0]
+			return r, ErrGuard
+		}
+	}
+
 	for _, a := range e.Actions {
 		switch a.Kind {
 		case "验证":
