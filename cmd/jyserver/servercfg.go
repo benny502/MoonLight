@@ -82,6 +82,14 @@ type serverConfig struct {
 	// 打开它即可用 0x77 补发；但客户端若也自行处理，会变成双份。
 	TradeSendItemFrames bool
 
+	// ShopSellList1B：打开商店（0x09）后是否随商品列表下发一条带背包物品的 0x1B。
+	//
+	// 私服 `窗口1程序集.ecode:4351` 在回 0x09 商品列表时，紧接着拼了一条
+	// 带物品的 0x1B 长包（寿桃 31007 耐久 50、钓竿 45001 耐久 60），
+	// 再单独发一条。本服以前只发空 0x1B，商店「卖出」页不显示玩家持有物。
+	// 0x1B 的附加字段写进 rec+7..10，卖出页据此取数量。
+	ShopSellList1B bool
+
 	// 回收（卖 NPC）与「交易之道」熟练度。
 	//
 	// 私服只给 VIP>4 的玩家折钱，且完全没有实现交易之道自增；
@@ -296,6 +304,8 @@ func defaultServerConfig() serverConfig {
 
 		TradeEnabled:        true,  // 玩家间交易默认开
 		TradeSendItemFrames: false, // 照私服帧序：成交不补 0x77，由客户端自行增减
+
+		ShopSellList1B: true, // 打开商店时随 0x09 下发背包物品，供「卖出」页显示
 
 		RecycleEnabled:     true, // 卖 NPC 默认开
 		TradeSkillExpMul:   1,    // 每件 = 悟性 × 1 点熟练度
@@ -542,6 +552,8 @@ func applyConfig(data []byte) {
 			cfg.ItemUseCheck = truthy(val)
 		case strings.EqualFold(string(key), "item_refresh_1b"):
 			cfg.ItemRefresh1B = truthy(val)
+		case strings.EqualFold(string(key), "shop_sell_list_1b"):
+			cfg.ShopSellList1B = truthy(val)
 		case strings.EqualFold(string(key), "start_jing"):
 			if n, ok := parseNonNeg(val); ok {
 				cfg.StartJing = n

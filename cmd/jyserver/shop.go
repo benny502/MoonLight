@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"sort"
 
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
@@ -88,9 +89,70 @@ func handleShop09(c *Conn, args []byte) {
 		c.log.Errorf("[#%d] 回 0x09 失败: %v", c.id, err)
 		return
 	}
-	_ = c.send(0x1B, nil) // 列表结束标记
+	if cfg.ShopSellList1B {
+		c.sendShopSellList1B()
+	} else {
+		_ = c.send(0x1B, nil) // 列表结束标记（旧行为，卖出页看不到持有物）
+	}
 
 	// 住店不走这里：客户端选「住宿」后自己发 0x57 三步握手，见 rest.go。
+}
+
+// sendShopSellList1B 打开商店后随商品列表下发一条带背包物品的 0x1B 长包。
+//
+// 私服 `窗口1程序集.ecode:4351-4357` 回 0x09 商品列表时紧接着拼了一条
+// `F5 B3 0E 00 1B <9字节>` 并再单独发一条；本服以前只发空 `F4 44 04 1B`，
+// 结果商店「卖出」页不显示玩家持有的东西。
+//
+// 0x1B 载荷每条 9 字节 `<u32 id><u8 耐久><u32 附加>`：
+//   - 耐久必须与 0x77 入包时一致，否则客户端按 (id低16,id高16,耐久) 匹配不到；
+//   - 附加写进 rec+7..10，卖出页据此取数量。
+//
+// 与「购买成功后打新物品位」不同（那里按件摊平）：卖出页这里严格照私服样本，
+// **每种物品一条记录、附加字段 = 该物品数量**（寿桃一条附加2、钓竿一条附加12）。
+func (c *Conn) sendShopSellList1B() {
+	if c.evState == nil {
+		_ = c.send(0x1B, nil)
+		return
+	}
+
+	type itemStack struct {
+		id    uint32
+		count int
+	}
+	c.mu.Lock()
+	stacks := make([]itemStack, 0, len(c.evState.Items))
+	for id, n := range c.evState.Items {
+		if n <= 0 || id <= 0 || id > 0xFFFF {
+			continue
+		}
+		stacks = append(stacks, itemStack{uint32(id), n})
+	}
+	c.mu.Unlock()
+	sort.Slice(stacks, func(i, j int) bool { return stacks[i].id < stacks[j].id })
+
+	entries := make([]itemRefreshEntry, 0, len(stacks))
+	for _, stack := range stacks {
+		if len(entries) >= maxItemRefreshRecords {
+			break
+		}
+		entries = append(entries, itemRefreshEntry{
+			ItemID: stack.id,
+			Dura:   loginItemDurability(stack.id),
+			Extra:  uint32(stack.count), // 卖出页读 rec+7..10 当数量
+		})
+	}
+
+	if len(entries) == 0 {
+		_ = c.send(0x1B, nil)
+		return
+	}
+	// 一次发一条长包（私服同款）。背包上限 499，单帧装得下。
+	if err := c.sendLong(cmdItemRefresh1B, buildItemRefreshPayload(entries)); err != nil {
+		c.log.Errorf("[#%d] 商店卖出页 0x1B 下发失败: %v", c.id, err)
+		return
+	}
+	c.log.Infof("[#%d] 商店卖出页：下发 %d 条背包物品（0x1B 长包，附加=数量）", c.id, len(entries))
 }
 
 // buyLine 是 0x0A 里的一件商品（8 字节一组）。
