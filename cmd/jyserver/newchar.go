@@ -237,17 +237,32 @@ func (c *Conn) applyBuildChar(req *buildCharReq) {
 		c.evState.Attrs[k] = v
 		attrs[k] = v
 	}
+	// 模板只在这里充当新号初始物品来源：seed 进账本后立刻落盘，
+	// 此后该账号的物品只读自己的存档，不再被模板还原或叠加。
+	// 必须在锁内累加，避免与同连接上的入包/使用路径竞争。
+	initial := templateInitialItems(jyproto.CharTemplateNew())
+	totalInitial := 0
+	for id, n := range initial {
+		c.evState.Items[id] += n
+		totalInitial += n
+	}
+	items := make(map[int]int, len(c.evState.Items))
+	for id, n := range c.evState.Items {
+		items[id] = n
+	}
 	mapID, x, y := c.lastMap, c.lastX, c.lastY
 	c.mu.Unlock()
 
-	// 建角这一步丢了就得重摇点，所以三个域都立刻落盘，不等增量写。
+	// 建角这一步丢了就得重摇点，所以四个域都立刻落盘，不等增量写。
 	c.saveNameTitle(req.Name, req.Title)
 	c.savePosition(mapID, x, y)
 	c.saveAttrs(attrs)
+	c.saveItems(items)
 
-	c.log.Infof("[#%d] 新号建角：名字=%s 外号=%s 地图=%d 坐标=(%d,%d) 七维=%v 头像=%d 造型=%d 生日=%d/%d 性别=%d",
+	c.log.Infof("[#%d] 新号建角：名字=%s 外号=%s 地图=%d 坐标=(%d,%d) 七维=%v 头像=%d 造型=%d 生日=%d/%d 性别=%d，模板初始物品 %d 种（%d 件）",
 		c.id, dispStr(string(req.Name)), dispStr(string(req.Title)), mapID, x, y,
-		req.Attrs, req.HeadImage, req.Model, req.Month, req.Day, sexOfHead(req.HeadImage))
+		req.Attrs, req.HeadImage, req.Model, req.Month, req.Day, sexOfHead(req.HeadImage),
+		len(initial), totalInitial)
 	if birthUnknown {
 		c.log.Errorf("[#%d] 地图 %d 没有出生点数据，坐标退回 (0,0)，人物可能落在不可达区域 —— "+
 			"请照 birthpoint.go 的表补一行（坐标可从客户端 map.txt 的常用点表取）", c.id, mapID)

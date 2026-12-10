@@ -60,6 +60,8 @@ const (
 	cmdLearn5E    = 0x5E // 实测+私服反编译：消点（师傅 u16, 武功 u16, 投入点数 u16, …）
 	cmdAck82      = 0x82 // 官服在「打开/关闭对话框」后约 110ms 必回：u32 常量 + u16 状态（0=开 / 9=关）
 	cmdBuy0A      = 0x0A // 实测：购买——u32 物品id, u32 数量；S→C 回 u8 状态 + u32 id + u32 0
+	cmdSell32     = 0x32 // 官服真帧：商店卖出——N×9B <u32 id><u8 耐久><u32 卖出价>；曾被误列心跳
+	cmdItemDel34  = 0x34 // S→C 卖出删物品：N×(u8 01 + u32 id + u8 耐久 + u32 seq)
 	cmdUseItem0B  = 0x0B // 候选：使用物品（S→C 0x0B 有独立 handler，C→S 同号也挂上）
 	cmdUseItem0C  = 0x0C // 候选：使用物品（文档 11：0x0C 只有 C→S 方向）
 	cmdUseItem0E  = 0x0E // 候选：使用物品（同上）
@@ -193,7 +195,7 @@ func buildSkill70(skillID uint16, level uint16, exp uint32) []byte {
 //
 // 即「武功代码 / 消点后等级 / 熟练度 u32 / 剩余学习点数 / 记录+0x88」。
 //
-// === D0 私服实测（2026-11-26，账号 332211 在少林点慧真 10029）===
+// === D0 私服实测（2026-11-26，测试账号在少林点慧真 10029）===
 // 两次消点、两组不同会话密钥，字段布局与官服逐字节吻合：
 //
 //	C→S 0x5E  2d 27 | eb 03 | 01 00 | 2c 00 00 00 6e
@@ -333,17 +335,6 @@ func handleLearn5E(c *Conn, args []byte) {
 	// 必须先落盘，下面的 sendSkillList 才能读到新等级/新熟练度。
 	c.saveSkill(int(skill), next)
 	c.saveAttrs(map[string]int{expKey: expLeft, attrStudyPoints: left})
-
-	// 旧账键若仍在状态里，顺手删掉，避免下次加载再次参与合并。
-	c.mu.Lock()
-	_, hasLegacy := c.evState.Attrs[attrStudyLegacy]
-	if hasLegacy {
-		delete(c.evState.Attrs, attrStudyLegacy)
-	}
-	c.mu.Unlock()
-	if hasLegacy && setup.store != nil {
-		c.saveError("学点旧键迁移", setup.store.DeleteKV(c.account, "attr", attrStudyLegacy))
-	}
 
 	// 消点后**不重发**已学武功整表（0xAA/0x70）。
 	//
@@ -1058,7 +1049,6 @@ type Handler func(c *Conn, args []byte)
 type serverSetup struct {
 	handlers     map[byte]Handler
 	replyFail    []byte
-	saveDir      string
 	store        *jystore.Store
 	money        int64
 	masters      []master
@@ -1233,7 +1223,7 @@ func (c *Conn) sendLoginFail() {
 
 // handleClientInit 处理 C->S 0x31：客户端场景初始化完成。
 //
-// 实测 payload：59 0C "192.168.x.x" + Big5 服务器名。
+// 实测 payload：命令字 + 长度 + 内网地址文本 + Big5 服务器名。
 // 关键是**它比 0x19 晚约 0.9 秒**，是"客户端真的能显示了"的信号。
 func handleClientInit(c *Conn, args []byte) {
 	ip := ""
@@ -1270,10 +1260,10 @@ func handleClientInit(c *Conn, args []byte) {
 	// 2F/30 带上装备后的功防。没这帧，客户端装备界面只认 0x1E 模板里的 0。
 	sendEquipAttrRefreshNow(c)
 
-	// 背包物品：0x1E 物品区只写标记，普通物品不写（sendCharData 里没有）。
-	// 所以存档里的物品不主动 0x77 补发，客户端背包就是空的 —— 2026-12-08 实测
-	// 本服账号存档 19 件、重登后一件都看不到。逐件补发，stateDelta=0 不再入账。
-	c.sendBackpackOnLogin()
+	// 背包物品已在 sendCharData 的 0x1E 物品区里按来源构造好：
+	// 新号用模板（建角时已 seed 进存档），老号用存档。这里不再 0x77 补发，
+	// 否则同一件物品会被写两次，客户端背包出现数量翻倍。
+	// sendBackpackOnLogin 保留为兜底工具，不再在登录路径调用。
 
 	// 标记：50505 已由登录 0x1E 物品区承载（sendCharData 内 patchCharDataMarks），
 	// 官服 18:10 重登真帧只有那一次 0x1E，没有额外补发。
@@ -1382,6 +1372,15 @@ func (c *Conn) sendCharData() {
 				c.log.Debugf("[#%d] 0x1E 写入属性：%s", c.id, describeAttrs(attrPatch))
 			}
 		}
+	}
+	// 0x1E 物品区按账号来源构造：新号用模板（首次背包），老号用存档。
+	// 模板只在建角那一刻被读一次并 seed 进存档（applyBuildChar），之后不再参与。
+	// 老号把存档物品直接写进 0x1E，客户端当场就拿到正确背包，
+	// 不再需要 0x31 之后的 0x77 逐件补发（那条路径会造成重复叠加）。
+	if patched, err := patchCharDataBackpack(payload, st, c.newAccount); err != nil {
+		c.log.Errorf("[#%d] 0x1E 构造物品区失败: %v", c.id, err)
+	} else {
+		payload = patched
 	}
 	// 重登时把存档里已有的标记补进 0x1E 物品区（文档72 §35）。
 	// 官服 18:10 重登真帧：50505 在 1493 字节包的 0x214 槽；Go 1413 模板物品区起点
@@ -1514,12 +1513,11 @@ func handleUI24(c *Conn, args []byte) {
 //
 // 依据（learn6.pcapng）：
 //
-//	54.157 C>S 0x24 05 01 → 54.263 S>C 0x82 76 8d 01 00 00 00
-//	54.043 C>S 0x6B      → 54.153 S>C 0x82 76 8d 01 00 09 00（随后才是 0x7D）
-//	58.797 C>S 0x24 05 02 → 58.910 S>C 0x82 76 8d 01 00 09 00
+//	54.157 C>S 0x24 05 01 → 54.263 S>C 0x82 <账号4B> 00 00 00
+//	54.043 C>S 0x6B      → 54.153 S>C 0x82 <账号4B> 09 00（随后才是 0x7D）
+//	58.797 C>S 0x24 05 02 → 58.910 S>C 0x82 <账号4B> 09 00
 //
-// 前 4 字节是**账号 jyid**：官服抓包 `76 8d 01 00`=官方样本账号，
-// 私服 D0 抓包 `b3 11 05 00`=332211（2026-11-26 实测），两次都等于当次登录账号。
+// 前 4 字节是**账号 jyid**：官服与私服 D0 抓包都等于当次登录账号（2026-11-26 实测）。
 // 所以这里固定用当前连接的账号；账号未知（尚未登录）时发 0。
 func (c *Conn) sendAck82(flag uint16) {
 	p := make([]byte, 6)

@@ -183,7 +183,7 @@ func TestSettleKillsCapsStudyPoints(t *testing.T) {
 	c.evState.Attrs[attrStudyPoints] = studyPointsCap - 10
 	c.evState.Attrs["实战经验"] = 15600
 
-	c.settleKills(1) // 单杀给 学点 +300，夹回 65200
+	c.settleKills(1) // 单杀名义 +300，但到顶前只剩 10 额度，实际到账 +10
 
 	if got := c.evState.Attrs[attrStudyPoints]; got != studyPointsCap {
 		t.Fatalf("学点 = %d，应被夹在 %d", got, studyPointsCap)

@@ -227,6 +227,152 @@ func TestCharDataMarksIdempotent(t *testing.T) {
 	}
 }
 
+// TestTemplateInitialItems 模板物品区 = 新号初始物品来源，清水应为 5 件。
+func TestTemplateInitialItems(t *testing.T) {
+	items := templateInitialItems(jyproto.CharTemplateNew())
+	if items[33001] != 5 {
+		t.Fatalf("模板初始清水 = %d，期望 5", items[33001])
+	}
+	total := 0
+	for _, n := range items {
+		total += n
+	}
+	if total != 90 {
+		t.Fatalf("模板初始物品总件数 = %d，期望 90", total)
+	}
+}
+
+// TestApplyBuildCharSeedsTemplateItems 建角时模板物品必须一次性写进新账号账本，
+// 之后该账号的物品只读自己的存档，模板不再参与。
+func TestApplyBuildCharSeedsTemplateItems(t *testing.T) {
+	oldStore := setup.store
+	setup.store = nil // 落盘跳过，不碰真实存档
+	defer func() { setup.store = oldStore }()
+
+	c := &Conn{log: &Logger{}, newAccount: true, evState: jyevents.NewState()}
+	c.applyBuildChar(&buildCharReq{Map: 2822})
+
+	if got := c.evState.Items[33001]; got != 5 {
+		t.Fatalf("建角后账本清水 = %d，期望模板初始的 5 件", got)
+	}
+	total := 0
+	for _, n := range c.evState.Items {
+		total += n
+	}
+	if total != 90 {
+		t.Fatalf("建角后账本物品总件数 = %d，期望 90", total)
+	}
+}
+
+// TestPatchCharDataBackpackOldAccount 老号物品区直接由存档构造：
+// 模板里的 90 件（含 5 瓶清水）不能出现，存档里的物品按件展开写进去。
+func TestPatchCharDataBackpackOldAccount(t *testing.T) {
+	raw := jyproto.CharTemplateNew()
+
+	st := jyevents.NewState()
+	st.Items[33001] = 2 // 真账本里的 2 瓶清水
+	st.Items[31007] = 1 // 寿桃
+
+	out, err := patchCharDataBackpack(raw, st, false)
+	if err != nil {
+		t.Fatalf("老号构造物品区失败: %v", err)
+	}
+	n, err := charDataItemCount(out)
+	if err != nil {
+		t.Fatalf("读新条数失败: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("物品条数 = %d，期望存档 2+1=3 件", n)
+	}
+	got := map[uint16]int{}
+	for i := 0; i < n; i++ {
+		off := charItemSlotStart + i*charItemSlotStep
+		id := uint16(out[off]) | uint16(out[off+1])<<8
+		got[id]++
+		if out[off+2] != 0 || out[off+3] != 0 {
+			t.Fatalf("记录 %d 保留字节应为 00 00，实际 % X", i, out[off:off+5])
+		}
+	}
+	if got[33001] != 2 || got[31007] != 1 {
+		t.Fatalf("物品区 = %v，期望 33001×2 + 31007×1", got)
+	}
+	// 模板里的其他物品（37682 等）不能残留
+	if got[37682] != 0 {
+		t.Fatalf("模板物品 37682 未被清掉")
+	}
+}
+
+// TestPatchCharDataBackpackNewAccount 新号保留模板物品区（首次背包）。
+func TestPatchCharDataBackpackNewAccount(t *testing.T) {
+	raw := jyproto.CharTemplateNew()
+	out, err := patchCharDataBackpack(raw, nil, true)
+	if err != nil {
+		t.Fatalf("新号构造物品区失败: %v", err)
+	}
+	if !bytes.Equal(out, raw) {
+		t.Fatal("新号应原样保留模板物品区")
+	}
+}
+
+// TestClearTemplateBagItems 模板里烘焙的 5 瓶清水必须清掉。
+// 它们不在服务端账本里，卖出页看不见，喝完重登又会被下一包 0x1E 写回来。
+func TestClearTemplateBagItems(t *testing.T) {
+	raw := jyproto.CharTemplateNew()
+	n, err := charDataItemCount(raw)
+	if err != nil {
+		t.Fatalf("读模板条数失败: %v", err)
+	}
+	water := 0
+	for i := 0; i < n; i++ {
+		off := charItemSlotStart + i*charItemSlotStep
+		if uint16(raw[off])|uint16(raw[off+1])<<8 == 33001 {
+			water++
+		}
+	}
+	if water != 5 {
+		t.Fatalf("模板应含 5 瓶清水，实际 %d", water)
+	}
+
+	out, err := clearTemplateBagItems(raw)
+	if err != nil {
+		t.Fatalf("清理模板物品区失败: %v", err)
+	}
+	if len(out) != len(raw) {
+		t.Fatalf("清理改变了包长：%d → %d", len(raw), len(out))
+	}
+	n2, err := charDataItemCount(out)
+	if err != nil || n2 != n {
+		t.Fatalf("清理改变了条数：%d → %d err=%v", n, n2, err)
+	}
+	for i := 0; i < n; i++ {
+		off := charItemSlotStart + i*charItemSlotStep
+		for j := 0; j < charItemSlotStep; j++ {
+			if out[off+j] != 0 {
+				t.Fatalf("槽 %d 未清空：% X", i, out[off:off+charItemSlotStep])
+			}
+		}
+	}
+	// 装备区起点必须不变（条数未变）
+	if off1, _ := charDataItemEquipOffset(raw); off1 != charItemSlotStart+n*charItemSlotStep {
+		t.Fatalf("原装备区起点算错：%X", off1)
+	}
+	if off2, _ := charDataItemEquipOffset(out); off2 != charItemSlotStart+n*charItemSlotStep {
+		t.Fatalf("清理后装备区起点变了：%X", off2)
+	}
+
+	// 清槽后再写标记，标记仍应出现在物品区末尾且只有一条。
+	st := jyevents.NewState()
+	st.Marks[50505] = 1
+	marked, nMark, err := patchCharDataMarks(out, st)
+	if err != nil || nMark != 1 {
+		t.Fatalf("写标记失败 n=%d err=%v", nMark, err)
+	}
+	if got := uint16(marked[charItemSlotStart+n*charItemSlotStep]) |
+		uint16(marked[charItemSlotStart+n*charItemSlotStep+1])<<8; got != 50505 {
+		t.Fatalf("标记槽 id=%d，期望 50505", got)
+	}
+}
+
 // 官服 1493 真帧金标准：0x1E len=1493，物品区 0x7 起步长5，
 // 50505 在 idx=105（0x214）；之后的 0x219 起为空槽。
 // 这里用真帧的槽字节钉死网格与载荷格式（不依赖抓包文件）。

@@ -359,8 +359,8 @@ func (c *Conn) sendCombatAck(damage int) {
 
 // buildCombatAck 构造 9 字节战斗 ack：01 + u32(jyid) + u32(当前气血)。
 //
-// 真值（13:30:43.385）：`01 b3 11 05 00 ef dd 00 00` → jyid=332211, 气血=0xddef(56815)。
-// 文档 55 §3.4：22:23 那场 `01 b3 11 05 00 8f e2 00 00` → 气血 57999（开战 58000 的 −1）。
+// 结构（真值已脱敏）：1B 固定前缀 + u32 句柄 + u32 当前气血，均小端。
+// 文档 55 §3.4：开战首帧的气血字段是上限 −1。
 func buildCombatAck(jyid, seq uint32) []byte {
 	p := make([]byte, 9)
 	p[0] = 0x01
@@ -917,7 +917,7 @@ func (c *Conn) settleBattleBatch(kills int, fallbackEids []uint32) {
 // 公式（文档 43 §二 / §十二，20 次结算零例外）：
 //
 //	实战 = 60 × 打点倍数 × 击杀数      （受收益门槛控制，可能为 0）
-//	学点 = 实战 / 2
+//	学点 = 实战 / 2                   （到 65200 后不再获得）
 //	金钱 = 实战 / 6
 //	杀气 = 10 × 击杀数                （不受门槛影响）
 func (c *Conn) settleKills(kills int) {
@@ -928,8 +928,6 @@ func (c *Conn) settleKills(kills int) {
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
 	}
-	// 旧档没走登录迁移就先打架时，顺手并账，避免继续写旧键。
-	mergeLegacyStudyPoints(c.evState.Attrs)
 	playerCombat := c.evState.Attrs["实战经验"]
 	c.mu.Unlock()
 
@@ -946,10 +944,7 @@ func (c *Conn) settleKills(kills int) {
 	}
 	c.moneyNow += money
 	c.evState.Attrs["实战经验"] += combat
-	c.evState.Attrs[attrStudyPoints] += study
-	if c.evState.Attrs[attrStudyPoints] > studyPointsCap {
-		c.evState.Attrs[attrStudyPoints] = studyPointsCap
-	}
+	studyGained := addStudyPoints(c.evState.Attrs, study)
 	c.evState.Attrs["杀气"] += killVal
 	c.evState.Attrs["金钱"] = c.moneyNow
 	cur := map[string]int{
@@ -969,7 +964,7 @@ func (c *Conn) settleKills(kills int) {
 	// 精只用于消点、读书识字、部分生活技能；出招消耗的是内力（见文档 72 §18）。
 	// 此前 JingPerKill=5 是 Go 服自造规则，2026-12-04 按用户要求删除。
 	c.log.Infof("[#%d] 结算 %d 只：实战+%d 学点+%d 金钱+%d 杀气+%d（当前 实战%d 学点%d 杀气%d 金钱%d）",
-		c.id, kills, combat, study, money, killVal,
+		c.id, kills, combat, studyGained, money, killVal,
 		cur["实战经验"], cur[attrStudyPoints], cur["杀气"], cur["金钱"])
 }
 

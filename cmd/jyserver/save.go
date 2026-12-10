@@ -1,56 +1,15 @@
 package main
 
 import (
-	"encoding/hex"
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
-	"sync"
-	"time"
 
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jystore"
 )
 
-// Save 是一个账号的独立存档。
-//
-// 设计目标（多用户）：
-//   - 以**账号**为主键，一人一份文件，互不影响
-//   - 只存"必须跨会话保留"的东西：名字/称号/位置/标记/物品/属性/武学/剧情进度
-//   - 全是纯文本 JSON，崩了也能手改；写入用「临时文件 + rename」保证原子性
-type Save struct {
-	Account uint32 `json:"account"`
-	Name    string `json:"name_hex"`  // Big5 原始字节的十六进制
-	Title   string `json:"title_hex"` // 同上
-	Map     uint32 `json:"map"`
-	X       uint32 `json:"x"`
-	Y       uint32 `json:"y"`
-
-	DramaSeqIdx int `json:"drama_seq_idx"` // 「点一次播一组」的进度
-
-	Marks  map[string]int `json:"marks"`
-	Marks2 map[string]int `json:"marks2"`
-	Items  map[string]int `json:"items"`
-	Attrs  map[string]int `json:"attrs"`
-	Skills map[string]int `json:"skills"`
-
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-var saveMu sync.Mutex // 同一账号并发写保护（同账号只允许一个连接，这里只做保险）
-
-// 学点只有一个权威账本：「学习点数」= DB 的 study_count。
-//
-// 历史上曾同时存在「学点」（战斗/药品加成，初值 300）和「学习点数」（消点，
-// 初值 45000），两者都映射到 0x7B 的 0x28，面板看起来像「结算后又倒扣学点」。
-// 现在统一写 attrStudyPoints；attrStudyLegacy 只用于读旧档并一次性迁移。
+// 学点只有一个账本：「学习点数」= DB 的 study_count，映射到 0x7B 的 0x28。
 const (
 	attrStudyPoints = "学习点数"
-	attrStudyLegacy = "学点"
-	attrStudyMerged = "学点已合并"
 
 	// studyPointsCap 是学点上限，抄私服 DFD8.ecode（结算分支 `学点 > 65200 ⇒ 65200`）。
 	// 客户端把学点存在 u16 字段里（运行时 obj+0x86），超过 65535 会回绕成小数，
@@ -58,80 +17,36 @@ const (
 	studyPointsCap = 65200
 )
 
-// mergeLegacyStudyPoints 把旧档里的「学点」并入「学习点数」，返回是否发现旧键。
-//
-// 幂等：attrStudyMerged 标记存在时不再累加旧键，避免旧 DB 行没删干净导致
-// 每次登录都重复加一次。合并后旧键从内存移除，调用方负责把它从 DB 删掉。
-func mergeLegacyStudyPoints(attrs map[string]int) bool {
-	if attrs == nil {
-		return false
-	}
-	legacy, hasLegacy := attrs[attrStudyLegacy]
-	if !hasLegacy {
-		return false
-	}
-	if attrs[attrStudyMerged] == 0 {
-		attrs[attrStudyPoints] += legacy
-		attrs[attrStudyMerged] = 1
-	}
-	delete(attrs, attrStudyLegacy)
-	return true
-}
-
-// studyPointsOf 取消点余额：优先权威字段，旧档没有时退回旧字段，都没有用初始值。
+// studyPointsOf 取消点余额；存档没有该键时用初始值。
 func studyPointsOf(attrs map[string]int) int {
 	if v, ok := attrs[attrStudyPoints]; ok {
-		return v
-	}
-	if v, ok := attrs[attrStudyLegacy]; ok {
 		return v
 	}
 	return studyPoints
 }
 
-// savePath 返回某账号的存档路径。
-func savePath(dir string, account uint32) string {
-	return filepath.Join(dir, fmt.Sprintf("%d.json", account))
-}
-
-// loadSave 读存档；不存在或损坏都返回 ok=false（不影响登录）。
-func loadSave(dir string, account uint32) (*Save, bool) {
-	if dir == "" || account == 0 {
-		return nil, false
+// addStudyPoints 给权威学点账本加 gain，夹到 studyPointsCap；返回实际增加量。
+//
+// 客户端的学点槽是 u16 但只认到 65200：到顶后新增一律不生效。
+// 所有「获得学点」路径都必须走这里，并且用返回值记日志，
+// 免得账面没涨却打出「学点 +300」。
+func addStudyPoints(attrs map[string]int, gain int) int {
+	if attrs == nil || gain == 0 {
+		return 0
 	}
-	b, err := os.ReadFile(savePath(dir, account))
-	if err != nil {
-		return nil, false
+	if gain < 0 {
+		attrs[attrStudyPoints] += gain
+		return gain
 	}
-	var sv Save
-	if err := json.Unmarshal(b, &sv); err != nil {
-		return nil, false
+	room := studyPointsCap - attrs[attrStudyPoints]
+	if room <= 0 {
+		return 0
 	}
-	return &sv, true
-}
-
-// writeSave 原子写入存档。
-func writeSave(dir string, sv *Save) error {
-	if dir == "" || sv == nil || sv.Account == 0 {
-		return nil
+	if gain > room {
+		gain = room
 	}
-	saveMu.Lock()
-	defer saveMu.Unlock()
-
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	sv.UpdatedAt = time.Now()
-	b, err := json.MarshalIndent(sv, "", "  ")
-	if err != nil {
-		return err
-	}
-	path := savePath(dir, sv.Account)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path) // rename 是原子的，避免写一半崩溃留下坏档
+	attrs[attrStudyPoints] += gain
+	return gain
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -162,7 +77,7 @@ func intKVChanges(kind string, m map[int]int) []jystore.KVChange {
 	}
 	out := make([]jystore.KVChange, 0, len(m))
 	for k, v := range m {
-		out = append(out, jystore.KVChange{Kind: kind, Key: saveItoa(k), Val: v, Delete: v <= 0})
+		out = append(out, jystore.KVChange{Kind: kind, Key: itoa(k), Val: v, Delete: v <= 0})
 	}
 	return out
 }
@@ -266,48 +181,18 @@ func (c *Conn) saveEventChanges(changes []jyevents.Change) {
 	c.saveAttrs(attrs)
 }
 
-// ensureAccountSave 是建号/首次进入游戏时的兜底。
-//
-// 数据库可用：只建 players 主记录（之后全走增量 KV/字段更新）。
-// 数据库不可用：写一次 JSON；下次登录读到 JSON 且库已恢复时会迁移到 SQLite，
-// 之后不再回写 JSON。
+// ensureAccountSave 是建号/首次进入游戏时的兜底：只建 players 主记录，
+// 之后所有变更都走增量 KV/字段更新。
 func (c *Conn) ensureAccountSave() {
 	acc := c.saveAccountID()
-	if acc == 0 {
+	if acc == 0 || setup.store == nil {
 		return
-	}
-	if setup.store != nil {
-		c.mu.Lock()
-		name := append([]byte(nil), c.charName...)
-		title := append([]byte(nil), c.charTitle...)
-		c.mu.Unlock()
-		c.saveError("account init", setup.store.SaveNameTitle(acc, name, title))
-		return
-	}
-	if setup.saveDir == "" {
-		return
-	}
-	if _, ok := loadSave(setup.saveDir, acc); ok {
-		return // 旧 JSON 已存在，等库恢复后迁移，不覆盖
 	}
 	c.mu.Lock()
-	sv := &Save{
-		Account: acc,
-		Map:     uint32(c.lastMap),
-		X:       uint32(c.lastX),
-		Y:       uint32(c.lastY),
-	}
-	if len(c.charName) > 0 {
-		sv.Name = hex.EncodeToString(c.charName)
-	}
-	if len(c.charTitle) > 0 {
-		sv.Title = hex.EncodeToString(c.charTitle)
-	}
-	sv.fromState(cloneStateLocked(c.evState))
+	name := append([]byte(nil), c.charName...)
+	title := append([]byte(nil), c.charTitle...)
 	c.mu.Unlock()
-	if err := writeSave(setup.saveDir, sv); err != nil {
-		c.saveError("account init JSON", err)
-	}
+	c.saveError("account init", setup.store.SaveNameTitle(acc, name, title))
 }
 
 // saveNameTitle 只写建号时确定的名字/称号；之后不再由定时器回写。
@@ -349,100 +234,11 @@ func (c *Conn) saveMap(mapID uint16) {
 	c.saveError("map", store.SaveMap(acc, uint32(mapID)))
 }
 
-// toState 还原成事件状态。
-func (sv *Save) toState() *jyevents.State {
-	st := jyevents.NewState()
-	for k, v := range sv.Marks {
-		if id, ok := atoiKey(k); ok {
-			st.Marks[id] = v
-		}
-	}
-	for k, v := range sv.Marks2 {
-		if id, ok := atoiKey(k); ok {
-			st.Marks2[id] = v
-		}
-	}
-	for k, v := range sv.Items {
-		if id, ok := atoiKey(k); ok {
-			st.Items[id] = v
-		}
-	}
-	for k, v := range sv.Attrs {
-		st.Attrs[k] = v
-	}
-	mergeLegacyStudyPoints(st.Attrs)
-	for k, v := range sv.Skills {
-		if id, ok := atoiKey(k); ok {
-			st.Skills[id] = v
-		}
-	}
-	return st
-}
-
-// fromState 把事件状态写进存档。
-func (sv *Save) fromState(st *jyevents.State) {
-	if st == nil {
-		return
-	}
-	sv.Marks = map[string]int{}
-	sv.Marks2 = map[string]int{}
-	sv.Items = map[string]int{}
-	sv.Attrs = map[string]int{}
-	sv.Skills = map[string]int{}
-	for k, v := range st.Marks {
-		sv.Marks[saveItoa(k)] = v
-	}
-	for k, v := range st.Marks2 {
-		sv.Marks2[saveItoa(k)] = v
-	}
-	for k, v := range st.Items {
-		sv.Items[saveItoa(k)] = v
-	}
-	for k, v := range st.Attrs {
-		sv.Attrs[k] = v
-	}
-	for k, v := range st.Skills {
-		sv.Skills[saveItoa(k)] = v
-	}
-}
-
-// nameBytes 取存档里的名字 Big5 字节。
-func (sv *Save) nameBytes() []byte  { return mustHex(sv.Name) }
-func (sv *Save) titleBytes() []byte { return mustHex(sv.Title) }
-
-func mustHex(s string) []byte {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil
-	}
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		return nil
-	}
-	return b
-}
-
-func atoiKey(s string) (int, bool) {
-	n := 0
-	if s == "" {
-		return 0, false
-	}
-	for _, ch := range s {
-		if ch < '0' || ch > '9' {
-			return 0, false
-		}
-		n = n*10 + int(ch-'0')
-	}
-	return n, true
-}
-
-func saveItoa(n int) string { return fmt.Sprintf("%d", n) }
-
 // cloneStateLocked 深拷贝事件状态（调用方必须已持 c.mu）。
 //
-// 现在存档只在变更点按域增量写，不再遍历 5 张 map 做全量快照；保留这个函数
-// 仅用于「旧 JSON 存档迁移到 SQLite」这类一次性全量搬运，仍坚持锁内复制、
-// 锁外序列化，避免与状态 tick 撞出 concurrent map iteration and map write。
+// 存档只在变更点按域增量写，不再遍历 5 张 map 做全量快照；保留这个函数
+// 用于导出一次性快照（如 stateToPlayer / 技能同步），坚持锁内复制、
+// 锁外使用，避免与状态 tick 撞出 concurrent map iteration and map write。
 func cloneStateLocked(st *jyevents.State) *jyevents.State {
 	if st == nil {
 		return nil
@@ -460,7 +256,6 @@ func cloneStateLocked(st *jyevents.State) *jyevents.State {
 	for k, v := range st.Attrs {
 		out.Attrs[k] = v
 	}
-	mergeLegacyStudyPoints(out.Attrs)
 	for k, v := range st.Skills {
 		out.Skills[k] = v
 	}

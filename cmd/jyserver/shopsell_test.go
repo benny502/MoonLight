@@ -3,20 +3,26 @@ package main
 // 商店「卖出」页的背包列表来源：私服 `窗口1程序集.ecode:4351-4357`
 // 在回 0x09 商品列表时紧跟一条带背包物品的 0x1B 长包（寿桃 31007 耐久50、
 // 钓竿 45001 耐久60），本服以前只发空 0x1B，结果卖出页看不到玩家持有的东西。
+// 附加字段是卖出价：装备表价格 × 60%，样本 4→2、20→12。
 
 import (
 	"encoding/binary"
 	"testing"
 
+	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
 )
 
 // setupShopSellTest 装一个空商店 + 带若干背包物品的连接。
 func setupShopSellTest(t *testing.T, items map[int]int) (*Conn, *captureSock, func()) {
 	t.Helper()
-	oldShops, oldNames, oldCfg := setup.shops, setup.shopNames, cfg
+	oldShops, oldNames, oldCfg, oldTables := setup.shops, setup.shopNames, cfg, setup.tables
 	setup.shops = map[uint16][]shopItem{59: {{ID: 31010, Price: 500}}}
 	setup.shopNames = map[uint16]string{59: "京城客栈掌柜"}
+	setup.tables = &jydata.Tables{Equipment: map[uint32]*jydata.Equipment{
+		31007: {ItemID: 31007, Name: "寿桃", Durability: 50, Price: 4},
+		45001: {ItemID: 45001, Name: "钓竿", Durability: 60, Price: 20},
+	}}
 	cfg.ShopSellList1B = true
 
 	sock := &captureSock{}
@@ -27,12 +33,12 @@ func setupShopSellTest(t *testing.T, items map[int]int) (*Conn, *captureSock, fu
 	}
 
 	return c, sock, func() {
-		setup.shops, setup.shopNames, cfg = oldShops, oldNames, oldCfg
+		setup.shops, setup.shopNames, cfg, setup.tables = oldShops, oldNames, oldCfg, oldTables
 	}
 }
 
 // TestShop09SendsBackpackIn1B 打开商店后随 0x09 下发带背包物品的 0x1B 长包。
-// 附加字段写数量，耐久取装备表，与登录 0x77 一致。
+// 附加字段写卖出价（装备表价格 × 60%），耐久取装备表，与登录 0x77 一致。
 func TestShop09SendsBackpackIn1B(t *testing.T) {
 	c, sock, cleanup := setupShopSellTest(t, map[int]int{31007: 2, 45001: 3})
 	defer cleanup()
@@ -58,17 +64,18 @@ func TestShop09SendsBackpackIn1B(t *testing.T) {
 	if len(entries) != len(wantIDs) {
 		t.Fatalf("0x1B 记录数 = %d，期望 %d：%+v", len(entries), len(wantIDs), entries)
 	}
+	wantDura := map[uint32]byte{31007: 50, 45001: 60}
+	wantPrice := map[uint32]uint32{31007: 2, 45001: 12}
 	for i, want := range wantIDs {
 		if entries[i].ItemID != want {
 			t.Fatalf("记录 %d id = %d，期望 %d", i, entries[i].ItemID, want)
 		}
-		if entries[i].Dura == 0 {
-			t.Fatalf("记录 %d id=%d 耐久为 0，无法与 0x77 记录匹配", i, want)
+		if entries[i].Dura != wantDura[want] {
+			t.Fatalf("记录 %d id=%d 耐久 = %d，期望 %d", i, want, entries[i].Dura, wantDura[want])
 		}
-		// 附加字段 = 该物品在账本里的数量（卖出页据此显示）
-		wantCount := map[uint32]uint32{31007: 2, 45001: 3}[want]
-		if entries[i].Extra != wantCount {
-			t.Fatalf("记录 %d id=%d 附加 = %d，期望数量 %d", i, want, entries[i].Extra, wantCount)
+		// 附加字段 = 卖出价：装备表价格 4/20 的 60% = 2/12
+		if entries[i].Extra != wantPrice[want] {
+			t.Fatalf("记录 %d id=%d 附加 = %d，期望卖出价 %d", i, want, entries[i].Extra, wantPrice[want])
 		}
 	}
 }
@@ -86,8 +93,8 @@ func TestShop09SellList1BOff(t *testing.T) {
 	}
 }
 
-// TestShopSellList1BCount 照私服样本：每种物品一条记录、附加字段=数量。
-func TestShopSellList1BCount(t *testing.T) {
+// TestShopSellList1BPrice 照私服样本：每种物品一条记录、附加字段=卖出价。
+func TestShopSellList1BPrice(t *testing.T) {
 	c, sock, cleanup := setupShopSellTest(t, map[int]int{31007: 3})
 	defer cleanup()
 
@@ -99,13 +106,13 @@ func TestShopSellList1BCount(t *testing.T) {
 	}
 	entries := parseItemRefreshPayload(r1b[0])
 	if len(entries) != 1 {
-		t.Fatalf("同种物品应只有 1 条记录（附加带数量），实际 %d", len(entries))
+		t.Fatalf("同种物品应只有 1 条记录（附加带卖出价），实际 %d", len(entries))
 	}
 	if entries[0].ItemID != 31007 {
 		t.Fatalf("id = %d，期望 31007", entries[0].ItemID)
 	}
-	if entries[0].Extra != 3 {
-		t.Fatalf("附加 = %d，期望数量 3", entries[0].Extra)
+	if entries[0].Extra != 2 {
+		t.Fatalf("附加 = %d，期望卖出价 2（价格 4 的 60%%）", entries[0].Extra)
 	}
 }
 
@@ -121,7 +128,7 @@ func TestShopSellList1BEmpty(t *testing.T) {
 	}
 }
 
-// TestShopSellList1BFrameBytes 逐字节对齐私服样本：寿桃 31007 耐久50 → <u32 id><u8 dura><u32 count>。
+// TestShopSellList1BFrameBytes 逐字节对齐私服样本：寿桃 31007 耐久50 → <u32 id><u8 dura><u32 卖出价>。
 func TestShopSellList1BFrameBytes(t *testing.T) {
 	entries := []itemRefreshEntry{{ItemID: 31007, Dura: 50, Extra: 2}}
 	got := buildItemRefreshPayload(entries)
@@ -135,6 +142,6 @@ func TestShopSellList1BFrameBytes(t *testing.T) {
 		t.Fatalf("耐久 = %d，期望 50", got[4])
 	}
 	if extra := binary.LittleEndian.Uint32(got[5:9]); extra != 2 {
-		t.Fatalf("附加 = %d，期望 2", extra)
+		t.Fatalf("附加 = %d，期望卖出价 2", extra)
 	}
 }

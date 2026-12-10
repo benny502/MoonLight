@@ -106,10 +106,15 @@ func handleShop09(c *Conn, args []byte) {
 //
 // 0x1B 载荷每条 9 字节 `<u32 id><u8 耐久><u32 附加>`：
 //   - 耐久必须与 0x77 入包时一致，否则客户端按 (id低16,id高16,耐久) 匹配不到；
-//   - 附加写进 rec+7..10，卖出页据此取数量。
+//   - 附加写进 rec+7..10，卖出页显示的是**该物品的卖出价**。
+//
+// 私服样本两条记录分别是寿桃 31007（装备表价格 4，耐久 50，附加 2）和
+// 钓竿 45001（装备表价格 20，耐久 60，附加 12）：附加 = 价格 × 60%，
+// 与 `宝典.txt`「交易之道 60%~90%」的起始档一致。旧实现把附加当数量写，
+// 卖出页虽然能显示条目，但按钮本地状态机拿不到正确价格，点击后直接关窗、不发卖出请求。
 //
 // 与「购买成功后打新物品位」不同（那里按件摊平）：卖出页这里严格照私服样本，
-// **每种物品一条记录、附加字段 = 该物品数量**（寿桃一条附加2、钓竿一条附加12）。
+// **每种物品一条记录、附加字段 = 该物品卖出价**。
 func (c *Conn) sendShopSellList1B() {
 	if c.evState == nil {
 		_ = c.send(0x1B, nil)
@@ -139,7 +144,7 @@ func (c *Conn) sendShopSellList1B() {
 		entries = append(entries, itemRefreshEntry{
 			ItemID: stack.id,
 			Dura:   loginItemDurability(stack.id),
-			Extra:  uint32(stack.count), // 卖出页读 rec+7..10 当数量
+			Extra:  loginItemSellPrice(stack.id), // 卖出页读 rec+7..10 当卖出价
 		})
 	}
 
@@ -152,7 +157,27 @@ func (c *Conn) sendShopSellList1B() {
 		c.log.Errorf("[#%d] 商店卖出页 0x1B 下发失败: %v", c.id, err)
 		return
 	}
-	c.log.Infof("[#%d] 商店卖出页：下发 %d 条背包物品（0x1B 长包，附加=数量）", c.id, len(entries))
+	c.log.Infof("[#%d] 商店卖出页：下发 %d 条背包物品（0x1B 长包，附加=卖出价）", c.id, len(entries))
+}
+
+// loginItemSellPrice 算卖出页 0x1B 附加字段（卖出价）。
+//
+// 私服两条样本：寿桃 31007 价格 4 → 附加 2，钓竿 45001 价格 20 → 附加 12，
+// 都是装备表价格的 60%（`宝典.txt`：交易之道 60%~90%，每 10 级升一档）。
+// 这里先按起始档 60% 发，等级加成以后确证了再补；查不到价格时发 0。
+func loginItemSellPrice(itemID uint32) uint32 {
+	if setup.tables == nil {
+		return 0
+	}
+	eq := setup.tables.Equipment[itemID]
+	if eq == nil || eq.Price == 0 {
+		return 0
+	}
+	v := uint64(eq.Price) * 3 / 5
+	if v > 0xFFFFFFFF {
+		return 0xFFFFFFFF
+	}
+	return uint32(v)
 }
 
 // buyLine 是 0x0A 里的一件商品（8 字节一组）。
@@ -207,6 +232,18 @@ type buyAckRec struct {
 // 钱不够时只发 0x1A「钱不够！」+ 空 0x1B，**不发 0x0A 回执**、不入包、不扣钱
 // （私服 4406-4409 同序）。
 func handleBuy0A(c *Conn, args []byte) {
+	// 官服卖出流程里，客户端在收到 0x34/0x7B 后会发一条**空 0x0A** 请求提交，
+	// 服务端必须原样回一条空 0x0A，客户端才会把这笔交易真正落进背包记录表。
+	// 旧实现把它当「购买包太短」丢掉，结果账本扣了、卖出页也刷新了，
+	// 唯独背包窗口仍保留了卖掉的东西（关窗重开也不变）。
+	if len(args) == 0 {
+		if err := c.send(cmdBuy0A, nil); err != nil {
+			c.log.Errorf("[#%d] 卖出后空 0x0A 应答失败: %v", c.id, err)
+		} else {
+			c.log.Debugf("[#%d] 卖出提交确认：已回空 0x0A", c.id)
+		}
+		return
+	}
 	if len(args) < 8 {
 		c.log.Infof("[#%d] 购买 0x0A 太短: %s", c.id, jyproto.Hex(args))
 		return
@@ -267,7 +304,10 @@ func handleBuy0A(c *Conn, args []byte) {
 		refresh = append(refresh, itemRefreshEntry{
 			ItemID: l.ID,
 			Dura:   loginItemDurability(l.ID),
-			Extra:  itemRefreshExtraDefault,
+			// 卖出页的「卖出」按钮读记录尾 4 字节当卖出价：写 0 时按钮不激活，
+			// 买完当场点卖出没反应（关窗重开走 0x09 发正确价才能卖）。
+			// 与 sendShopSellList1B / 官服卖出页同源，买完即可直接卖。
+			Extra: loginItemSellPrice(l.ID),
 		})
 	}
 	money := c.moneyNow

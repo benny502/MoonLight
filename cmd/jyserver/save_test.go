@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -9,77 +8,6 @@ import (
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jystore"
 )
-
-// 存档往返：写入 → 读回 → 事件状态一致。
-func TestSaveRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	sv := &Save{
-		Account:     101750,
-		Name:        "b4fab8d5aacc",
-		Title:       "a46aab4c",
-		Map:         2802,
-		X:           110,
-		Y:           370,
-		DramaSeqIdx: 7,
-	}
-	st := jyevents.NewState()
-	st.Marks[50528] = 1
-	st.Items[40834] = 2
-	st.Attrs["善恶"] = 500
-	st.Skills[12] = 3
-	sv.fromState(st)
-
-	if err := writeSave(dir, sv); err != nil {
-		t.Fatalf("写存档失败: %v", err)
-	}
-	got, ok := loadSave(dir, 101750)
-	if !ok {
-		t.Fatal("读不到刚写的存档")
-	}
-	if got.Map != 2802 || got.X != 110 || got.Y != 370 || got.DramaSeqIdx != 7 {
-		t.Fatalf("字段不符: %+v", got)
-	}
-	st2 := got.toState()
-	if st2.Marks[50528] != 1 || st2.Items[40834] != 2 || st2.Attrs["善恶"] != 500 || st2.Skills[12] != 3 {
-		t.Fatalf("事件状态没还原: %+v", st2)
-	}
-	if string(got.nameBytes()) != "\xb4\xfa\xb8\xd5\xaa\xcc" {
-		t.Fatalf("名字字节不符: %x", got.nameBytes())
-	}
-}
-
-// 不同账号互不干扰（多用户）。
-func TestSavePerAccountIsolation(t *testing.T) {
-	dir := t.TempDir()
-	a := &Save{Account: 111, Map: 100, X: 1, Y: 2}
-	b := &Save{Account: 222, Map: 200, X: 3, Y: 4}
-	if err := writeSave(dir, a); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeSave(dir, b); err != nil {
-		t.Fatal(err)
-	}
-
-	ga, _ := loadSave(dir, 111)
-	gb, _ := loadSave(dir, 222)
-	if ga.Map != 100 || gb.Map != 200 {
-		t.Fatalf("账号隔离失败: %d %d", ga.Map, gb.Map)
-	}
-	if _, ok := loadSave(dir, 333); ok {
-		t.Fatal("不存在的账号不该读到存档")
-	}
-	// 目录里应该正好两个文件（没有残留 .tmp）
-	files, _ := os.ReadDir(dir)
-	n := 0
-	for _, f := range files {
-		if filepath.Ext(f.Name()) == ".json" {
-			n++
-		}
-	}
-	if n != 2 {
-		t.Fatalf("应只有 2 个存档文件，实际 %d", n)
-	}
-}
 
 // 并发回归（2026-11-29 真机 fatal error）：旧定时全量存档会遍历 evState 的 5 张 map，
 // 与状态 tick 撞出 `fatal error: concurrent map iteration and map write`。
@@ -100,7 +28,7 @@ func TestIncrementalSaveConcurrentWithStateWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &Conn{
-		id: 9, account: 101750, log: lg, entered: true,
+		id: 9, account: 123456, log: lg, entered: true,
 		evState: jyevents.NewState(),
 	}
 
@@ -124,7 +52,7 @@ func TestIncrementalSaveConcurrentWithStateWrites(t *testing.T) {
 	}
 	wg.Wait()
 
-	got, ok, err := st.Load(101750)
+	got, ok, err := st.Load(123456)
 	if err != nil || !ok {
 		t.Fatalf("读库失败 ok=%v err=%v", ok, err)
 	}
@@ -157,76 +85,47 @@ func TestCloneStateIsDeepCopy(t *testing.T) {
 	}
 }
 
-// 旧档两账合并：学习点数(消点账) + 学点(战斗账) → 单一学习点数。
-// 合并标记保证旧 DB 行没删干净时不会每次登录重复累加。
-func TestMergeLegacyStudyPoints(t *testing.T) {
-	attrs := map[string]int{
-		attrStudyPoints: 44983,
-		attrStudyLegacy: 300,
-	}
-	if !mergeLegacyStudyPoints(attrs) {
-		t.Fatal("应发现旧学点键")
-	}
-	if attrs[attrStudyPoints] != 45283 {
-		t.Fatalf("两账应相加，得到 %d", attrs[attrStudyPoints])
-	}
-	if _, ok := attrs[attrStudyLegacy]; ok {
-		t.Fatal("旧键必须移除")
-	}
-	if attrs[attrStudyMerged] != 1 {
-		t.Fatal("应写入合并标记")
-	}
-
-	// 模拟旧行没删掉：标记存在时不得再加一次。
-	attrs[attrStudyLegacy] = 300
-	if !mergeLegacyStudyPoints(attrs) {
-		t.Fatal("仍应发现旧学点键")
-	}
-	if attrs[attrStudyPoints] != 45283 {
-		t.Fatalf("重复迁移不应重复累加，得到 %d", attrs[attrStudyPoints])
-	}
-
-	// 只有旧键的更老存档：直接搬过来。
-	old := map[string]int{attrStudyLegacy: 1200}
-	mergeLegacyStudyPoints(old)
-	if old[attrStudyPoints] != 1200 {
-		t.Fatalf("旧键单独存在应搬成 %d", old[attrStudyPoints])
+// 消点余额只读权威账本；没有键时用初始学习点数。
+func TestStudyPointsOfUsesCanonicalLedger(t *testing.T) {
+	if studyPointsOf(map[string]int{attrStudyPoints: 45283}) != 45283 {
+		t.Fatal("应读出权威学点账本")
 	}
 	if studyPointsOf(map[string]int{}) != studyPoints {
 		t.Fatal("空属性应回退到初始学习点数")
 	}
-	if studyPointsOf(map[string]int{attrStudyLegacy: 77}) != 77 {
-		t.Fatal("未迁移旧档应能读出旧账")
+}
+
+// 学点到 65200 后不再获得：账本不越界，返回值反映真实增量。
+func TestAddStudyPointsCapsAtLimit(t *testing.T) {
+	attrs := map[string]int{attrStudyPoints: studyPointsCap - 10}
+	if got := addStudyPoints(attrs, 300); got != 10 {
+		t.Fatalf("临近上限应只加剩余额度，实际 +%d", got)
+	}
+	if attrs[attrStudyPoints] != studyPointsCap {
+		t.Fatalf("学点应夹在 %d，实际 %d", studyPointsCap, attrs[attrStudyPoints])
+	}
+	if got := addStudyPoints(attrs, 300); got != 0 {
+		t.Fatalf("到顶后不应再获得学点，实际 +%d", got)
+	}
+	if attrs[attrStudyPoints] != studyPointsCap {
+		t.Fatalf("到顶后账本不应变化，实际 %d", attrs[attrStudyPoints])
+	}
+	if got := addStudyPoints(attrs, -5); got != -5 || attrs[attrStudyPoints] != studyPointsCap-5 {
+		t.Fatalf("扣学点不应被上限拦截：+%d / %d", got, attrs[attrStudyPoints])
 	}
 }
 
-// 旧 JSON/DB 载入路径必须把两账并成一账，且不再保留旧键。
-func TestLoadStateMergesLegacyStudyPoints(t *testing.T) {
-	sv := &Save{Attrs: map[string]int{
-		attrStudyPoints: 44983,
-		attrStudyLegacy: 300,
-		"实战经验":          106695000,
-	}}
-	st := sv.toState()
-	if st.Attrs[attrStudyPoints] != 45283 {
-		t.Fatalf("JSON 载入应合并为 45283，实际 %d", st.Attrs[attrStudyPoints])
-	}
-	if _, ok := st.Attrs[attrStudyLegacy]; ok {
-		t.Fatal("JSON 载入后不应残留旧键")
-	}
-	if sv.Attrs[attrStudyLegacy] != 300 {
-		t.Fatal("toState 不应改原始存档 map")
-	}
-
+// DB 载入只认权威学点键；历史遗留键直接丢弃，不参与任何计算。
+func TestLoadStateKeepsOnlyCanonicalStudyPoints(t *testing.T) {
 	pl := &jystore.Player{Attrs: map[string]int{
 		attrStudyPoints: 44983,
-		attrStudyLegacy: 300,
+		"学点":            300,
 	}}
-	st2 := kvToState(pl)
-	if st2.Attrs[attrStudyPoints] != 45283 {
-		t.Fatalf("SQLite 载入应合并为 45283，实际 %d", st2.Attrs[attrStudyPoints])
+	st := kvToState(pl)
+	if st.Attrs[attrStudyPoints] != 44983 {
+		t.Fatalf("权威学点应原样载入，实际 %d", st.Attrs[attrStudyPoints])
 	}
-	if _, ok := st2.Attrs[attrStudyLegacy]; ok {
-		t.Fatal("SQLite 载入后不应残留旧键")
+	if _, ok := st.Attrs["学点"]; ok {
+		t.Fatal("历史遗留学点键不应进入内存状态")
 	}
 }

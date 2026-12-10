@@ -377,7 +377,7 @@ func handleUseItem(c *Conn, args []byte) {
 		c.evState = jyevents.NewState()
 	}
 	if med.Study != 0 {
-		c.evState.Attrs[attrStudyPoints] += int(med.Study) * count
+		addStudyPoints(c.evState.Attrs, int(med.Study)*count)
 		extra[attrStudyPoints] = c.evState.Attrs[attrStudyPoints]
 	}
 	if med.Combat != 0 {

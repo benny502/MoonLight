@@ -31,6 +31,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"jyserver/internal/jyevents"
 )
@@ -254,4 +255,172 @@ func clampTrade(v, lo, hi int) int {
 // fmtSprintf 只是把 fmt.Sprintf 收在一个地方，避免上面那句长消息反复折行。
 func fmtSprintf(format string, args ...interface{}) string {
 	return fmt.Sprintf(format, args...)
+}
+
+// ── 商店卖出（官服真帧 C→S 0x32）──────────────────────────────────────────
+//
+// 2026-12-10 官服抓包定案（shopsell_official_20261210.pcapng，两次卖出）：
+//
+//	C→S 0x32  N×<u32 物品id><u8 耐久><u32 卖出价>   ← 把 0x1B 卖出页条目原样回传
+//	S→C 0x89  02                                   场景标记
+//	S→C 0x34  N×<u8 01><u32 id><u8 耐久><u32 seq>   删物品（seq 递增）
+//	S→C 0x7B  <u16 0xAC><u32 0><u16 0xAD><u32 增量> 金钱/收益刷新
+//	C→S 0x0A 空 / 0x2B 空                          客户端确认
+//	S→C 0x0A 空
+//	S→C 0x1B  刷新后的卖出页背包列表
+//
+// 关键：0x32 曾在本服被误列进 noisyCmds（当心跳静默吞掉），客户端点了「卖出」
+// 却拿不到任何应答，表现成界面卡住。0x32 与 0x99 23（私服回收）是两套协议，
+// 官服客户端走前者；本服两套都收，互不干扰。
+//
+// 卖出价直接取客户端回传的 0x1B 条目（= 装备表价格 × 60%），与卖出页显示一致，
+// 不采信客户端可能伪造的价格时以装备表为准。交易之道熟练度沿用卖 NPC 的规则。
+
+// sellLine 是 C→S 0x32 里的一条物品记录。
+type sellLine struct {
+	ItemID uint32
+	Dura   byte
+	Price  uint32
+}
+
+// parseSell32 解析卖出请求：N×9 字节 <u32 id><u8 耐久><u32 价>。
+func parseSell32(args []byte) []sellLine {
+	var out []sellLine
+	for i := 0; i+9 <= len(args); i += 9 {
+		id := binary.LittleEndian.Uint32(args[i : i+4])
+		if id == 0 || id > 0xFFFF {
+			continue
+		}
+		out = append(out, sellLine{
+			ItemID: id,
+			Dura:   args[i+4],
+			Price:  binary.LittleEndian.Uint32(args[i+5 : i+9]),
+		})
+	}
+	return out
+}
+
+// sellSeq 是 0x34 删物品帧的递增序号；官服样本 0x30C0D/0x30C0F 一类的单调计数。
+var sellSeq uint32 = 0x30C00
+
+// handleSell32 处理 C→S 0x32 —— 商店卖出页点「卖出」。
+func handleSell32(c *Conn, args []byte) {
+	lines := parseSell32(args)
+	if len(lines) == 0 {
+		return
+	}
+
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	if !c.moneyInit {
+		c.moneyNow = int(setup.money)
+		c.moneyInit = true
+	}
+	// 先全量校验：任何一件不存在/不可交易/数量不足就整单拒绝，避免部分扣。
+	for _, ln := range lines {
+		eq := setup.tables.Equipment[ln.ItemID]
+		if eq == nil || eq.Trade == 0 || c.evState.Items[int(ln.ItemID)] <= 0 {
+			c.mu.Unlock()
+			c.sendSysText("此物品不可卖出或数量不足。")
+			return
+		}
+	}
+
+	// 定价以装备表卖出价为准（客户端回传价应与之一致，不一致也不采信）。
+	price := 0
+	for _, ln := range lines {
+		price += int(loginItemSellPrice(ln.ItemID))
+	}
+	money := c.moneyNow + price
+	if money < 0 {
+		money = 0
+	}
+	if money > recycleMoneyCap {
+		money = recycleMoneyCap
+	}
+	price = money - c.moneyNow
+
+	// 熟练度：沿用卖 NPC 规则，悟性 × 倍率 × 件数。
+	wit := c.evState.Attrs["悟性"]
+	if wit <= 0 {
+		wit = 20
+	}
+	gain := wit * cfg.TradeSkillExpMul * len(lines)
+	if gain < 0 {
+		gain = 0
+	}
+	if gain > math.MaxInt32 {
+		gain = math.MaxInt32
+	}
+	levelBefore := c.evState.Attrs[attrTradeSkillLevel]
+	levelAfter, expAfter := tradeSkillAdd(levelBefore, c.evState.Attrs[attrTradeSkillExp], gain)
+
+	// 一次性提交：扣物品 / 加钱 / 涨熟练度。
+	var del []sellLine
+	for _, ln := range lines {
+		if c.evState.Items[int(ln.ItemID)]--; c.evState.Items[int(ln.ItemID)] <= 0 {
+			delete(c.evState.Items, int(ln.ItemID))
+		}
+		del = append(del, ln)
+	}
+	c.moneyNow = money
+	c.evState.Attrs["金钱"] = money
+	c.evState.Attrs[attrTradeSkillLevel] = levelAfter
+	c.evState.Attrs[attrTradeSkillExp] = expAfter
+	c.mu.Unlock()
+
+	// 落盘：物品 / 金钱 / 技能三个域。
+	changed := make(map[int]int, len(lines))
+	for _, ln := range lines {
+		changed[int(ln.ItemID)] = c.evState.Items[int(ln.ItemID)]
+	}
+	c.saveItems(changed)
+	c.saveAttr("金钱", money)
+	c.saveAttrs(map[string]int{
+		attrTradeSkillLevel: levelAfter,
+		attrTradeSkillExp:   expAfter,
+	})
+
+	// 应答帧序照官服：0x89 02 → 0x34 删物品 → 0x7B 收益 → 0x1B 刷新卖出页。
+	_ = c.send(cmdSceneMark, []byte{0x02})
+
+	delPay := make([]byte, 0, 10*len(del))
+	for _, ln := range del {
+		seq := atomic.AddUint32(&sellSeq, 2)
+		rec := make([]byte, 10)
+		rec[0] = 0x01
+		binary.LittleEndian.PutUint32(rec[1:5], ln.ItemID)
+		rec[5] = ln.Dura
+		binary.LittleEndian.PutUint32(rec[6:10], seq)
+		delPay = append(delPay, rec...)
+	}
+	if err := c.send(cmdItemDel34, delPay); err != nil {
+		c.log.Errorf("[#%d] 卖出删物品帧 0x34 发送失败: %v", c.id, err)
+	}
+
+	// 0x7B：官服样本是两条 <u16 id><u32 值>（无 flag，6 字节/条）：
+	//   AC 01 00 00 00 00  AD 01 05 00 00 00
+	// 与本服 buildAttrAck7B 的 u8 id+u8 flag 不同，这里直接按官服字节构造。
+	ack7B := make([]byte, 12)
+	binary.LittleEndian.PutUint16(ack7B[0:2], 0x01AC)
+	binary.LittleEndian.PutUint32(ack7B[2:6], 0)
+	binary.LittleEndian.PutUint16(ack7B[6:8], 0x01AD)
+	binary.LittleEndian.PutUint32(ack7B[8:12], uint32(price))
+	if err := c.send(cmdAttr7B, ack7B); err != nil {
+		c.log.Errorf("[#%d] 卖出收益帧 0x7B 发送失败: %v", c.id, err)
+	}
+
+	// 卖出页刷新：客户端确认后服务端重发带物品的 0x1B。
+	c.sendShopSellList1B()
+
+	if levelAfter > levelBefore {
+		c.sendSysText(fmtSprintf("卖出 %d 件，得到 %d 两，交易之道升至 %d 级。",
+			len(lines), price, levelAfter))
+	} else {
+		c.sendSysText(fmtSprintf("卖出 %d 件，得到 %d 两。", len(lines), price))
+	}
+	c.log.Infof("[#%d] 卖出 %d 件：+%d 两，交易之道 %d→%d 级（+%d 熟练度）",
+		c.id, len(lines), price, levelBefore, levelAfter, gain)
 }

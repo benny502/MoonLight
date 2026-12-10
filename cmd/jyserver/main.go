@@ -52,7 +52,7 @@ const (
 	admitDialogID = 2      // 拜师付款确认页的对话 id（「要學武不難…300 兩」，选项 [1,2]）
 	admitOKID     = 2      // 付款后「武學之道」页的对话 id
 	// studyPoints 是「存档里没有学习点数时」的兜底初值。
-	// D0 实测（2026-11-26，私服角色 332211）：0x68 回执剩余点数
+	// D0 实测（2026-11-26，私服测试角色）：0x68 回执剩余点数
 	// 第一组 0xAFC7=44999、第二组 0xAFC6=44998，各消 1 点，倒推基线 0xAFC8=45000，
 	// 与 DB study_count=45000 完全一致 → 学习点数就是 study_count，每消 1 点减 1，存 evState.Attrs。
 	studyPoints = 45000
@@ -61,7 +61,7 @@ const (
 	// D0 那两次消点时角色精正好 56210 = 0xDB92，官服那一次 253 = 0xFD，
 	// 两者都是「当时的精」，不是协议常量 —— 硬发 0xDB92 会把面板精顶到 56210。
 	// 现在改为发 c.vSnapshot().Jing，见 handleLearn5E。
-	// ack82Entity 已删除：D0 实测 0x82 前 4 字节 = 账号 jyid（b3 11 05 00 = 332211），
+	// ack82Entity 已删除：D0 实测 0x82 前 4 字节 = 账号 jyid，
 	// 旧常量是官服另一次登录的账号，不是协议常量。账号未知时发 0。
 	eventMapDefault = 0 // 0x6B 包里没带地图时的查事件兜底地图 id
 
@@ -309,7 +309,8 @@ var s2cWarned sync.Map
 var noisyCmds = map[byte]bool{
 	0xA9: true,
 	0x05: true,
-	0x32: true,
+	// 0x32 不是心跳：商店卖出页点「卖出」时客户端就是发它（载荷 N×9 字节物品记录）。
+	// 曾把它列进这里导致卖出请求被静默吞掉，界面卡住；见 recycle.go handleSell32。
 	0x60: true,
 	0x8A: true,
 	0xBC: true,
@@ -655,6 +656,7 @@ func main() {
 		cmdEnter08:       handleEnter08,       // 落地/进入地图请求（选传送目的地后发）
 		cmdShop09:        handleShop09,        // 请求商品列表
 		cmdBuy0A:         handleBuy0A,         // 购买
+		cmdSell32:        handleSell32,        // 卖出：官服真帧 N×9B <u32 id><u8 耐久><u32 卖出价>（recycle.go）
 		cmdLearn5E:       handleLearn5E,       // 消点（向师傅投入学习点数）
 		cmdNeigong62:     handleNeigong62,     // 修炼内功（官服五帧回包，文档 64）
 		cmdRestReq57:     handleRest57,        // 客栈住店三步握手（03/01/02）
@@ -702,7 +704,6 @@ func main() {
 	// 登录成功的 0x01 应答不再用写死常量：新号/老号两条由 newchar.go 生成。
 	setup.replyFail, _ = parseHex("00 00")
 	setup.money = moneyDefault
-	setup.saveDir = saveDirName
 	// 登录换键后的会话密钥：0 = 自动识别（扫 256 个值）。
 	// 客户端每次收到 0x01 应答都会换键，而换出来的值只由应答里那 4 字节决定，
 	// 所以应答固定 ⇒ 密钥恒定。见 servercfg.SessionKey 的注释。

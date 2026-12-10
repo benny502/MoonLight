@@ -11,7 +11,6 @@ import (
 )
 
 // testHex 把带空格的十六进制串转成字节，测试里写真值用。
-// （save.go 里已有 mustHex，但它不接受空格，这里单独写一个。）
 func testHex(t *testing.T, s string) []byte {
 	t.Helper()
 	clean := ""
@@ -78,10 +77,10 @@ func TestParseKillEIDsTooShort(t *testing.T) {
 	}
 }
 
-// TestBuildCombatAck 对齐 13:30:43.385 的真值。
+// TestBuildCombatAck 校验 1B 前缀 + u32 句柄 + u32 气血的帧结构（值已脱敏）。
 func TestBuildCombatAck(t *testing.T) {
-	got := buildCombatAck(332211, 0xddef)
-	want := testHex(t, "01 b3 11 05 00 ef dd 00 00")
+	got := buildCombatAck(123456, 0x1234)
+	want := testHex(t, "01 40 E2 01 00 34 12 00 00")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("ack\n got=% x\nwant=% x", got, want)
 	}
@@ -263,14 +262,10 @@ func TestSettleKillsUsesSingleStudyLedger(t *testing.T) {
 	c.initVitals()
 	c.sock = &captureSock{} // 只统计结算本身发的帧
 	c.evState.Attrs[attrStudyPoints] = 45000
-	c.evState.Attrs[attrStudyLegacy] = 300 // 模拟旧键还没被迁移掉
 
 	c.settleKills(1)
 	if got := c.evState.Attrs[attrStudyPoints]; got <= 45000 {
 		t.Fatalf("战斗学点应加到权威账本，实际 %d", got)
-	}
-	if _, ok := c.evState.Attrs[attrStudyLegacy]; ok {
-		t.Fatal("结算不应继续写旧学点键")
 	}
 
 	studyEntries := 0

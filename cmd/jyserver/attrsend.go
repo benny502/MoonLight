@@ -59,7 +59,6 @@ var attrSlots = map[string]attrSlot{
 	"殺氣":            {791, 4, true},
 	"kill":          {791, 4, true},
 	attrStudyPoints: {829, 2, false},
-	"学点":            {829, 2, false}, // 旧账别名；运行时统一写 attrStudyPoints
 	"學點":            {829, 2, false},
 	"study":         {829, 2, false},
 	"实战经验":          {819, 4, false},
@@ -246,7 +245,6 @@ type AttrEntry struct {
 var attrIDByName = map[string]byte{
 	"气血":            AttrIDHP,
 	"气":             AttrIDHP,
-	attrStudyLegacy: AttrIDStudy, // 旧账别名；attrsTo7B 里正式键优先
 	attrStudyPoints: AttrIDStudy,
 	"实战":            AttrIDCombat,
 	"实战经验":          AttrIDCombat,
@@ -348,13 +346,6 @@ func attrsTo7B(attrs map[string]int) ([]AttrEntry, []string) {
 		if !ok {
 			unknown = append(unknown, name)
 			continue
-		}
-		if id == AttrIDStudy && name == attrStudyLegacy {
-			// 两个名字共用 0x28：正式账本存在时旧别名不能覆盖它，
-			// 否则 map 遍历顺序会决定面板显示哪一个值。
-			if _, hasCanonical := attrs[attrStudyPoints]; hasCanonical {
-				continue
-			}
 		}
 		byID[id] = int64(v)
 	}

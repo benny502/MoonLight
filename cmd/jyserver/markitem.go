@@ -91,6 +91,129 @@ func charDataItemEquipOffset(payload []byte) (int, error) {
 	return charItemSlotStart + n*charItemSlotStep, nil
 }
 
+// templateInitialItems 从 0x1E 模板物品区读出「新号初始物品」（itemID → 件数）。
+//
+// 模板是官服角色的抓包快照，物品区写满（1413 样本 90 条，含 5 瓶清水）。
+// 按用户定下的边界：模板只在建角那一刻作为初始物品来源，必须一次性写进
+// 新账号存档；此后该账号的物品完全由自己的存档决定，模板不再参与。
+// 账本只记 itemID→数量，耐久在 0x77 补发时由装备表决定，与其余入包路径一致。
+func templateInitialItems(payload []byte) map[int]int {
+	out := map[int]int{}
+	n, err := charDataItemCount(payload)
+	if err != nil {
+		return out
+	}
+	for i := 0; i < n; i++ {
+		off := charItemSlotStart + i*charItemSlotStep
+		id := uint16(payload[off]) | uint16(payload[off+1])<<8
+		if id != 0 {
+			out[int(id)]++
+		}
+	}
+	return out
+}
+
+// charItemEntry 是 0x1E 物品区的一条 5 字节记录（与官方模板同格式）。
+type charItemEntry struct {
+	ID   uint16
+	Dura byte
+}
+
+// rebuildCharDataItemArea 用 entries 替换 0x1E 载荷里的物品区，返回新载荷。
+//
+// 物品区是变长的：[0x5:0x7] u16 条数 N，[0x7:0x7+5N] N 条记录，其后是装备区。
+// 替换后包长会变，但名字/称号/坐标/金钱都是按距包尾定位（jyproto/chardata_patch.go），
+// 装备区起点按条数动态算（charDataItemEquipOffset），交易之道按包尾算，全部安全。
+func rebuildCharDataItemArea(payload []byte, entries []charItemEntry) ([]byte, error) {
+	oldN, err := charDataItemCount(payload)
+	if err != nil {
+		return payload, err
+	}
+	if len(entries) > 0xFFFF {
+		return payload, fmt.Errorf("0x1E 物品条数 %d 超过 u16 上限", len(entries))
+	}
+	oldEnd := charItemSlotStart + oldN*charItemSlotStep
+	if oldEnd > len(payload) {
+		return payload, fmt.Errorf("0x1E 物品区 0x7..0x%X 越界（包长 %d）", oldEnd, len(payload))
+	}
+
+	out := make([]byte, 0, len(payload)-oldN*charItemSlotStep+len(entries)*charItemSlotStep)
+	out = append(out, payload[:charDataItemCountOff]...)
+	out = append(out, byte(len(entries)), byte(len(entries)>>8))
+	for _, e := range entries {
+		out = append(out, byte(e.ID), byte(e.ID>>8), 0, 0, e.Dura)
+	}
+	out = append(out, payload[oldEnd:]...)
+	return out, nil
+}
+
+// patchCharDataBackpack 按账号类型构造 0x1E 物品区（背包数据来源）。
+//
+// 新账号：模板物品区就是第一次背包，保留原样；applyBuildChar 已把这批物品 seed 进存档，
+// 下次登录走老号分支，数据来源就变成自己的存档。
+// 老账号：把存档 st.Items 按「一条记录 = 一件」展开，整段替换模板物品区；
+// 客户端直接从 0x1E 拿到背包，不用再靠 0x31 之后的 0x77 补发。
+// 标记仍由 patchCharDataMarks 在本函数之后插入。
+func patchCharDataBackpack(payload []byte, st *jyevents.State, newAccount bool) ([]byte, error) {
+	if newAccount {
+		return payload, nil
+	}
+	// 没有存档状态也必须清掉模板物品区，否则会出现「卖不掉、喝完又回来」的幽灵物品。
+	if st == nil || len(st.Items) == 0 {
+		return clearTemplateBagItems(payload)
+	}
+
+	type stack struct {
+		id    int
+		count int
+	}
+	stacks := make([]stack, 0, len(st.Items))
+	for id, n := range st.Items {
+		if id <= 0 || id > 0xFFFF || n <= 0 {
+			continue
+		}
+		stacks = append(stacks, stack{id, n})
+	}
+	sort.Slice(stacks, func(i, j int) bool { return stacks[i].id < stacks[j].id })
+
+	entries := make([]charItemEntry, 0, len(stacks))
+	for _, s := range stacks {
+		dura := loginItemDurability(uint32(s.id))
+		for i := 0; i < s.count; i++ {
+			entries = append(entries, charItemEntry{ID: uint16(s.id), Dura: dura})
+		}
+	}
+	if len(entries) > 0xFFFF {
+		return payload, fmt.Errorf("存档物品展开后 %d 条，超过 0x1E 上限", len(entries))
+	}
+	return rebuildCharDataItemArea(payload, entries)
+}
+
+// clearTemplateBagItems 把 0x1E 模板自带的物品记录全部清零（保留条数与槽位）。
+//
+// 模板是官服角色的抓包快照，物品区写满了 90 条，其中固定含 5 瓶清水。
+// 服务端账本里并没有这些东西，但客户端会把它们当成持有物：
+//   - 卖出页查服务端账本，所以看不见；
+//   - 喝掉只是客户端本地扣，重登时下一包 0x1E 又把它们写回来。
+//
+// 普通物品统一由 sendBackpackOnLogin 的 0x77 补发，标记由 patchCharDataMarks 写，
+// 所以这里只留空槽。旧布局（1199 模板）本来就带 0 槽，客户端能正常忽略全 0 记录；
+// 清槽不改变包长、条数和装备区起点，距包尾字段的位置也完全不变。
+func clearTemplateBagItems(payload []byte) ([]byte, error) {
+	n, err := charDataItemCount(payload)
+	if err != nil {
+		return payload, err
+	}
+	out := append([]byte(nil), payload...)
+	for i := 0; i < n; i++ {
+		off := charItemSlotStart + i*charItemSlotStep
+		for j := 0; j < charItemSlotStep; j++ {
+			out[off+j] = 0
+		}
+	}
+	return out, nil
+}
+
 // patchCharDataMarks 把存档里已有的标记补进 0x1E 物品区，返回新载荷与写入条数。
 //
 // 为什么是「插记录 + 加条数」而不是「找空槽覆盖」（2026-12-07 修正）：

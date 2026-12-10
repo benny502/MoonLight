@@ -7,13 +7,8 @@ import (
 	"jyserver/internal/jystore"
 )
 
-// SQLite 存档接入。
-//
-// 为什么不再只用 JSON：
-//   - 位置要**实时**写（客户端每 0.6 秒报一次移动），JSON 每次重写整个文件太浪费
-//   - 多人同时在线时 SQLite 有事务和行锁，不会互相覆盖
-//
-// 兼容：SQLite 里没有记录时，会退回读旧的 saves/<账号>.json。
+// SQLite 存档接入：位置实时写、状态按域增量写，账号之间互不覆盖。
+// SQLite 里没有记录时，账号保持空状态，由建角/初始物品流程填充。
 
 // posSaveInterval 是实时存位置的最小间隔（客户端 0.6 秒报一次，没必要每次都落库）。
 const posSaveInterval = 2 * time.Second
@@ -37,9 +32,12 @@ func kvToState(p *jystore.Player) *jyevents.State {
 		}
 	}
 	for k, v := range p.Attrs {
+		// 历史遗留的「学点」键不再迁移，直接丢弃（测试账号数据可承受）。
+		if k == "学点" {
+			continue
+		}
 		st.Attrs[k] = v
 	}
-	mergeLegacyStudyPoints(st.Attrs)
 	for k, v := range p.Skills {
 		if id, ok := parseKey(k); ok {
 			st.Skills[id] = v
@@ -51,7 +49,6 @@ func kvToState(p *jystore.Player) *jyevents.State {
 // playerFromSnapshot 把「一次状态快照」导出成存储层对象。
 //
 // 纯函数：不加锁、不读 Conn，可以在锁外安全遍历 snap（见 cloneStateLocked）。
-// 存档路径用它，保证 SQLite 与 JSON 看到的是同一瞬间的状态。
 func playerFromSnapshot(account uint32, name, title []byte,
 	mapID, x, y uint16, st *jyevents.State) *jystore.Player {
 	p := &jystore.Player{
@@ -82,7 +79,6 @@ func playerFromSnapshot(account uint32, name, title []byte,
 	for k, v := range st.Attrs {
 		p.Attrs[k] = v
 	}
-	mergeLegacyStudyPoints(p.Attrs)
 	for k, v := range st.Skills {
 		p.Skills[itoa(k)] = v
 	}
@@ -125,10 +121,8 @@ func (c *Conn) loadPlayerState() {
 		if err != nil {
 			c.log.Errorf("[#%d] 读 SQLite 失败: %v", c.id, err)
 		} else if ok {
-			_, hadLegacyStudy := pl.Attrs[attrStudyLegacy]
 			c.mu.Lock()
 			c.evState = kvToState(pl)
-			studyTotal := c.evState.Attrs[attrStudyPoints]
 			// 金钱以存档为准（2026-12-09）：旧实现每次都从 moneyDefault 重来，
 			// 于是商店买东西扣掉的银子重登就回来了。负数（历史上被事件扣穿过）
 			// 直接丢弃，回退 moneyDefault —— 这是当初不用存档值的唯一理由。
@@ -146,47 +140,7 @@ func (c *Conn) loadPlayerState() {
 			c.mu.Unlock()
 			c.log.Infof("[#%d] 载入 SQLite 存档：地图 %d 坐标 (%d,%d) 标记 %d 物品 %d 武学 %d",
 				c.id, pl.Map, pl.X, pl.Y, len(pl.Marks), len(pl.Items), len(pl.Skills))
-			if hadLegacyStudy {
-				// 旧档两账合并：写回权威值 + 合并标记，再删旧键。标记保证删键失败时
-				// 下次登录也不会把旧值重复加一遍。
-				c.saveAttrs(map[string]int{attrStudyPoints: studyTotal, attrStudyMerged: 1})
-				c.saveError("学点旧键迁移", setup.store.DeleteKV(c.account, "attr", attrStudyLegacy))
-				c.log.Infof("[#%d] 学点旧账已合并到学习点数：%d", c.id, studyTotal)
-			}
 			return
-		}
-	}
-	// 退回旧 JSON
-	if sv, ok := loadSave(setup.saveDir, c.account); ok {
-		_, hadLegacyStudy := sv.Attrs[attrStudyLegacy]
-		c.log.Infof("[#%d] 载入 JSON 存档（旧格式）：地图 %d 坐标 (%d,%d)", c.id, sv.Map, sv.X, sv.Y)
-		var migratedState *jyevents.State
-		c.mu.Lock()
-		c.evState = sv.toState()
-		c.adoptSavedMoneyLocked()
-		if hadLegacyStudy && setup.store == nil {
-			migratedState = cloneStateLocked(c.evState)
-		}
-		if sv.Map != 0 {
-			c.lastMap = uint16(sv.Map)
-			c.lastX, c.lastY = uint16(sv.X), uint16(sv.Y)
-		}
-		c.charName = sv.nameBytes()
-		c.charTitle = sv.titleBytes()
-		c.mu.Unlock()
-		if migratedState != nil {
-			// 没有数据库可迁时，直接重写 JSON，避免下次登录重复累加旧账。
-			sv.fromState(migratedState)
-			c.saveError("学点旧键迁移", writeSave(setup.saveDir, sv))
-		}
-		// JSON 只作旧档兜底：一旦数据库可用就一次性搬进去，
-		// 之后的变更全部走 SQLite 的增量入口，不再回写 JSON。
-		if setup.store != nil {
-			if err := setup.store.Save(stateToPlayer(c)); err != nil {
-				c.log.Errorf("[#%d] JSON 存档迁移到 SQLite 失败: %v", c.id, err)
-			} else {
-				c.log.Infof("[#%d] 旧 JSON 存档已迁移到 SQLite（之后不再写 JSON）", c.id)
-			}
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"testing"
 
+	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
 )
@@ -31,10 +32,13 @@ func longFramesByCmd(s *captureSock, cmd byte) [][]byte {
 // setupBuyTest 装一个只有鸡腿（31010，500 两）的客栈商店，返回连接与清理函数。
 func setupBuyTest(t *testing.T, money int) (*Conn, *captureSock, func()) {
 	t.Helper()
-	oldShops, oldNames, oldMoney, oldCfg := setup.shops, setup.shopNames, setup.money, cfg
+	oldShops, oldNames, oldMoney, oldCfg, oldTables := setup.shops, setup.shopNames, setup.money, cfg, setup.tables
 	setup.shops = map[uint16][]shopItem{59: {{ID: 31010, Price: 500}}}
 	setup.shopNames = map[uint16]string{59: "京城客栈掌柜"}
 	setup.money = int64(money)
+	setup.tables = &jydata.Tables{Equipment: map[uint32]*jydata.Equipment{
+		31010: {ItemID: 31010, Name: "鸡腿", Durability: 50, Price: 500},
+	}}
 	cfg.ItemRefresh1B = true
 
 	sock := &captureSock{}
@@ -44,7 +48,7 @@ func setupBuyTest(t *testing.T, money int) (*Conn, *captureSock, func()) {
 	c.shopID = 59
 
 	return c, sock, func() {
-		setup.shops, setup.shopNames, setup.money, cfg = oldShops, oldNames, oldMoney, oldCfg
+		setup.shops, setup.shopNames, setup.money, cfg, setup.tables = oldShops, oldNames, oldMoney, oldCfg, oldTables
 	}
 }
 
@@ -92,6 +96,11 @@ func TestBuy0ASuccessFrameOrder(t *testing.T) {
 	}
 	if id := uint32(r1b[0][0]) | uint32(r1b[0][1])<<8 | uint32(r1b[0][2])<<16 | uint32(r1b[0][3])<<24; id != 31010 {
 		t.Fatalf("0x1B 记录 id 应为 31010，实际 %d", id)
+	}
+	// 附加字段写卖出价（价格 500×60%=300）：卖出按钮靠它激活，
+	// 写 0 会导致买完当场点卖出无响应，必须关窗重开才能卖。
+	if extra := uint32(r1b[0][5]) | uint32(r1b[0][6])<<8 | uint32(r1b[0][7])<<16 | uint32(r1b[0][8])<<24; extra != 300 {
+		t.Fatalf("0x1B 附加 = %d，期望卖出价 300", extra)
 	}
 
 	// 0x1A「购买成功！」

@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"jyserver/internal/jyevents"
 	"jyserver/internal/jystore"
 )
 
@@ -19,9 +18,9 @@ func TestRealtimePositionSurvivesRelogin(t *testing.T) {
 	}
 	defer st.Close()
 
-	oldStore, oldDir := setup.store, setup.saveDir
-	setup.store, setup.saveDir = st, ""
-	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
+	oldStore := setup.store
+	setup.store = st
+	defer func() { setup.store = oldStore }()
 
 	logDir := t.TempDir()
 	lg, err := NewLogger(filepath.Join(logDir, "t.log"), false)
@@ -94,9 +93,9 @@ func TestFullStateThroughSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	oldStore, oldDir := setup.store, setup.saveDir
-	setup.store, setup.saveDir = st, ""
-	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
+	oldStore := setup.store
+	setup.store = st
+	defer func() { setup.store = oldStore }()
 
 	lg, err := NewLogger(filepath.Join(dir, "t.log"), false)
 	if err != nil {
@@ -139,78 +138,6 @@ func TestFullStateThroughSQLite(t *testing.T) {
 	}
 }
 
-// 数据库不可用时，首次进入游戏写一次 JSON 兜底；已有 JSON 不覆盖。
-func TestEnsureAccountSaveWritesJSONFallback(t *testing.T) {
-	dir := t.TempDir()
-	oldStore, oldDir := setup.store, setup.saveDir
-	setup.store, setup.saveDir = nil, dir
-	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
-
-	lg, err := NewLogger(filepath.Join(dir, "t.log"), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lg.Close()
-
-	c := &Conn{id: 6, account: 666, log: lg, entered: true, evState: jyevents.NewState()}
-	c.ensureAccountSave()
-	if _, ok := loadSave(dir, 666); !ok {
-		t.Fatal("数据库不可用时应该写一次 JSON 兜底")
-	}
-
-	// 再进一次不能把已有 JSON 覆盖成空状态。
-	c.mu.Lock()
-	c.evState.Marks[50505] = 1
-	c.mu.Unlock()
-	c.ensureAccountSave()
-	sv, ok := loadSave(dir, 666)
-	if !ok {
-		t.Fatal("JSON 兜底丢失")
-	}
-	if _, exists := sv.Marks["50505"]; exists {
-		t.Fatalf("已有 JSON 不应被覆盖: %+v", sv)
-	}
-}
-
-// 旧 JSON 在数据库恢复后一次性迁移，之后以 SQLite 为准。
-func TestJSONMigratesToSQLite(t *testing.T) {
-	dir := t.TempDir()
-	oldStore, oldDir := setup.store, setup.saveDir
-	setup.store, setup.saveDir = nil, dir
-	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
-
-	if err := writeSave(dir, &Save{
-		Account: 5555, Map: 2801, X: 3306, Y: 976,
-		Marks: map[string]int{"50505": 1},
-		Items: map[string]int{"40834": 2},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := jystore.Open(filepath.Join(dir, "jy.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	setup.store = st
-
-	lg, err := NewLogger(filepath.Join(dir, "t.log"), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lg.Close()
-
-	c := &Conn{id: 7, account: 5555, log: lg}
-	c.loadPlayerState()
-	pl, ok, err := st.Load(5555)
-	if err != nil || !ok {
-		t.Fatalf("JSON 未迁移到 SQLite: ok=%v err=%v", ok, err)
-	}
-	if pl.Marks["50505"] != 1 || pl.Items["40834"] != 2 || pl.Map != 2801 {
-		t.Fatalf("迁移内容不符: %+v", pl)
-	}
-}
-
 // 没走到 0x19 且没有任何变更入口被调用时，不该产生存档。
 // 旧实现靠断线全量写会把空状态盖到已有存档上（2026-11-28 真机「已学武学全消失」）。
 func TestNoSaveBeforeEntered(t *testing.T) {
@@ -220,9 +147,9 @@ func TestNoSaveBeforeEntered(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	oldStore, oldDir := setup.store, setup.saveDir
-	setup.store, setup.saveDir = st, ""
-	defer func() { setup.store, setup.saveDir = oldStore, oldDir }()
+	oldStore := setup.store
+	setup.store = st
+	defer func() { setup.store = oldStore }()
 
 	lg, err := NewLogger(filepath.Join(dir, "t.log"), false)
 	if err != nil {
