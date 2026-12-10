@@ -1068,6 +1068,9 @@ type serverSetup struct {
 	shopNames    map[uint16]string
 	events       *jyevents.Script
 	tables       *jydata.Tables // S2：10 张静态数据表（装备/武学/药品/掉落/MOB/…）
+	// sessionKey 是客户端登录换键后的密钥（0 = 自动识别）。
+	// 来源 config.ini 的 session_key；含义见 servercfg.go 里的注释。
+	sessionKey byte
 }
 
 var setup serverSetup
@@ -1134,16 +1137,36 @@ func handleLogin(c *Conn, args []byte) {
 		if err := c.send(jyproto.CmdLogin, buildLoginReplyExisting(pl.Name, pl.Title, baseAttrsOf(pl.Attrs))); err != nil {
 			c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
 		}
+		c.applyPresetSessionKey()
 		return
 	}
 	c.log.Infof("[#%d] 存档里没有角色 → 发新号应答，等客户端进摇点建角页", c.id)
 	if err := c.send(jyproto.CmdLogin, loginReplyNewChar); err != nil {
 		c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
 	}
+	c.applyPresetSessionKey()
 }
 
-// handleReady 处理 cmd=0x19（客户端准备就绪）。
-// 真实服务端的顺序：收到 0x19 之后才开始下发角色数据与场景初始化。
+// applyPresetSessionKey 在 0x01 应答发出后把收发密钥切到预设值。
+//
+// 客户端收到登录应答就会换键，换出来的值由应答里那 4 字节决定（见
+// servercfg.SessionKey 的注释）。应答本身必须用旧键 0x9F 发完才能切，
+// 所以调用点都在 c.send(CmdLogin, …) 之后。
+//
+// 配 0（默认）时什么也不做，仍然走 serve() 里的 GuessKey 自动识别。
+// 配了但客户端实际换的不是这个值时也不会崩：GuessKey 先试 current，
+// 失败才扫 256 个值，只是多花一次搜索。
+func (c *Conn) applyPresetSessionKey() {
+	if setup.sessionKey == 0 {
+		return
+	}
+	c.keyIn = setup.sessionKey
+	c.keyOut = setup.sessionKey
+	c.log.Infof("[#%d] 会话密钥预设 0x%02X（0x01 应答 4 字节固定 → 客户端换键值恒定，不搜索）",
+		c.id, setup.sessionKey)
+}
+
+// handleReady 处理 cmd=0x19（客户端准备就绪）。// 真实服务端的顺序：收到 0x19 之后才开始下发角色数据与场景初始化。
 func handleReady(c *Conn, args []byte) {
 	c.log.Infof("[#%d] 客户端就绪，开始下发角色数据与场景", c.id)
 

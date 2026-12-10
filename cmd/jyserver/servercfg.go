@@ -58,6 +58,19 @@ type serverConfig struct {
 	DefaultMobID  uint32          // 战斗默认怪：服务端尚未刷怪时的临时 mob 来源
 	Source        string          // 实际读到的配置文件；空串表示全部走默认值
 
+	// SessionKey 是客户端登录换键后的 XOR 密钥（0 = 自动识别，扫 256 个值）。
+	//
+	// 客户端收到 0x01 登录应答后会把密钥换掉，值由应答里那 4 字节算出
+	// （反汇编 0x009EA572 / 0x009EA68A / 0x009EB04D 三处同一段公式）：
+	//
+	//	key = (v + 0xA3) mod 0xD9
+	//
+	// 其中 v 来自客户端内部结构，服务端拿不到；但**只要 0x01 应答的 4 字节固定，
+	// key 就恒定**——本服应答写死 A2 BC 28 37，实测 12 次登录全部换到 0x7D。
+	// 所以配成 7D 之后，登录应答一发出就直接切键，不必再暴力搜索。
+	// 换客户端版本导致 key 变化时，把这个值改掉即可；配 0 则退回自动识别。
+	SessionKey byte
+
 	// 战斗消耗与状态恢复（文档 48）
 	TickSeconds  int  // 状态定时器间隔（秒），0 = 关闭
 	JingRegen    int  // 每拍回多少精（饱食 > 0 时）
@@ -414,6 +427,13 @@ func applyConfig(data []byte) {
 		case strings.EqualFold(string(key), "web_bind"):
 			if val != "" {
 				cfg.WebBind = val
+			}
+		case strings.EqualFold(string(key), "session_key"):
+			// 十六进制，例如 session_key=7D。0 或不写 = 自动识别。
+			v := strings.TrimSpace(val)
+			v = strings.TrimPrefix(strings.TrimPrefix(v, "0x"), "0X")
+			if n, err := strconv.ParseUint(v, 16, 8); err == nil {
+				cfg.SessionKey = byte(n)
 			}
 		case strings.EqualFold(string(key), "log_level"):
 			// 无效值保持默认，别因为写错一个字就让日志全开或全关。

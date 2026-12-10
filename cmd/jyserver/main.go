@@ -431,8 +431,11 @@ func (c *Conn) serve() {
 		if n > 0 {
 			cipher := buf[:n]
 
-			// 客户端登录后会自行更换发送密钥（实测 0x9F → 0x94）。
-			// 密钥只有 1 字节，暴力试 256 个值就能跟上。
+			// 兜底：客户端登录后会自行更换收发密钥（初始 0x9F → 登录后换掉）。
+			// 换键值由 0x01 应答里那 4 字节决定，应答固定 ⇒ 密钥恒定，
+			// 正常情况已在 handleLogin 里由 applyPresetSessionKey 直接切好，
+			// 根本走不到这里。只有 config.ini 没配 session_key（=0）
+			// 或客户端版本换了导致预设值失效时，才靠这里扫 256 个值跟上。
 			if k, changed, ok := jyproto.GuessKey(cipher, c.keyIn); ok && changed {
 				// 实证：同一时刻两个方向用的是同一个会话密钥
 				//（官服抓包里 C→S 和 S→C 的密钥始终相同），
@@ -691,6 +694,10 @@ func main() {
 	setup.replyFail, _ = parseHex("00 00")
 	setup.money = moneyDefault
 	setup.saveDir = saveDirName
+	// 登录换键后的会话密钥：0 = 自动识别（扫 256 个值）。
+	// 客户端每次收到 0x01 应答都会换键，而换出来的值只由应答里那 4 字节决定，
+	// 所以应答固定 ⇒ 密钥恒定。见 servercfg.SessionKey 的注释。
+	setup.sessionKey = cfg.SessionKey
 
 	dir := dataDir()
 	if dir == "" {
@@ -720,6 +727,12 @@ func main() {
 	log.Infof("=== JY 服务端启动 ===")
 	logBuildStamp(log)
 	log.Infof("  监听 %s:%d  初始密钥 0x%02X  记账金钱 %d 两", *bind, gamePort, serverKey, moneyDefault)
+	// 登录换键：预设了就直说，配 0 时明确提示走搜索，免得日后看日志的人以为是 bug。
+	if setup.sessionKey != 0 {
+		log.Infof("  会话密钥 0x%02X（config.ini session_key；0x01 应答后直接切，不搜索）", setup.sessionKey)
+	} else {
+		log.Infof("  会话密钥 自动识别（config.ini 未配 session_key，每次登录扫 256 个值）")
+	}
 	log.Infof("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
 		dir, len(setup.shops), len(setup.masters), len(setup.masterSkills), setup.events.Len())
 	// S2：14/14 表逐表对账（固定顺序，便于人工核对私服原表行数）
