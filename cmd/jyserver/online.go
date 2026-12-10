@@ -43,6 +43,27 @@ func onlineCount() int {
 	return len(online.conns)
 }
 
+// onlineByAccount 按账号查在线连接（玩家间交易等跨玩家交互用）。
+//
+// 只返回已通过登录校验且已进入游戏的连接；找不到返回 nil。
+// 锁顺序与 broadcastMap 一致：online.mu 内只短暂取目标 o.mu 读字段，不调 send。
+func onlineByAccount(account uint32) *Conn {
+	if account == 0 {
+		return nil
+	}
+	online.mu.Lock()
+	defer online.mu.Unlock()
+	for _, o := range online.conns {
+		o.mu.Lock()
+		ok := o.authed && o.entered && o.account == account
+		o.mu.Unlock()
+		if ok {
+			return o
+		}
+	}
+	return nil
+}
+
 // broadcastSameMap 把一帧发给「同一地图的其他玩家」，返回实际发送人数。
 //
 // 对应私服 `发同一场景人员封包(封包, 地图, 取回客户)`：

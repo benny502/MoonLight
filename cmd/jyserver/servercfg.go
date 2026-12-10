@@ -71,6 +71,17 @@ type serverConfig struct {
 	// 换客户端版本导致 key 变化时，把这个值改掉即可；配 0 则退回自动识别。
 	SessionKey byte
 
+	// TradeEnabled：玩家间交易总开关（0x1C/0x1D/0x1E/0x1F）。
+	TradeEnabled bool
+	// TradeSendItemFrames：成交后用 0x77 把收到的物品推给客户端。
+	//
+	// 私服结算调用的是 `物品保存`（只写账本，不发 0x77），只有 `物品保存加发封包`
+	// 才发 —— 也就是说成交时是**客户端自己**按 0x20 同步到的内容增减背包。
+	// 所以默认关闭，照私服的帧序走。
+	// 万一某版客户端不自行处理（表现为成交后背包不变、要重登才看到），
+	// 打开它即可用 0x77 补发；但客户端若也自行处理，会变成双份。
+	TradeSendItemFrames bool
+
 	// 战斗消耗与状态恢复（文档 48）
 	TickSeconds  int  // 状态定时器间隔（秒），0 = 关闭
 	JingRegen    int  // 每拍回多少精（饱食 > 0 时）
@@ -272,6 +283,9 @@ func defaultServerConfig() serverConfig {
 		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
 		EquipReplyMode:   "6e", // 真服实测：0x61 后回 0x6E + 上行 3 字节回声
 		EquipLoginResend: true, // 登录逐槽补发装备表（真服靠 0x1E，Go 服走 0x6E）
+
+		TradeEnabled:        true,  // 玩家间交易默认开
+		TradeSendItemFrames: false, // 照私服帧序：成交不补 0x77，由客户端自行增减
 
 		// 消点提升上限：数值全部来自 17:44 真服抓包，不臆测。
 		LearnCapSync:    "relative",
@@ -597,6 +611,10 @@ func applyConfig(data []byte) {
 			default:
 				cfg.EquipLoginResend = true
 			}
+		case strings.EqualFold(string(key), "trade_enabled"):
+			cfg.TradeEnabled = truthy(val)
+		case strings.EqualFold(string(key), "trade_send_item_frames"):
+			cfg.TradeSendItemFrames = truthy(val)
 		case strings.EqualFold(string(key), "learn_cap_sync"):
 			switch strings.ToLower(strings.TrimSpace(val)) {
 			case "0", "off", "false", "no":

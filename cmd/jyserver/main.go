@@ -418,6 +418,9 @@ func (c *Conn) serve() {
 		// 所有状态变更已在各自入口增量落盘，断线不再做全量覆盖。
 		c.sock.Close()
 		onlineRemove(c) // 从在线表注销，之后不再参与同图广播
+		// 掉线时撤销正在进行的交易，否则该账号的交易槽会永久占住，
+		// 双方都再也发不起新交易（trade.go）。
+		tradeForget(c.account)
 		c.log.Infof("[#%d] 连接关闭（%s）", c.id, c.sock.RemoteAddr())
 		// 兜底：任何 panic 都只结束这条连接，不能让整个服务端退出
 		if r := recover(); r != nil {
@@ -689,6 +692,12 @@ func main() {
 		// 注意这与 0xE4/0x77/0xE8 的怪物掉落是两套协议。
 		cmdDropReq0D:   handleDrop0D,
 		cmdPickupReq0F: handlePickup0F,
+		// 玩家间交易（2026-12-10，照私服 交易.ecode 的帧格式，结算逻辑重写，见 trade.go）。
+		// 四个命令字与私服一致：0x1C 发起 / 0x1E 放物品 / 0x1F 报钱 / 0x1D 确认。
+		cmdTradeReq1C:   handleTrade1C,
+		cmdTradePut1E:   handleTrade1E,
+		cmdTradeMoney1F: handleTrade1F,
+		cmdTradeAck1D:   handleTrade1D,
 	}
 	// 登录成功的 0x01 应答不再用写死常量：新号/老号两条由 newchar.go 生成。
 	setup.replyFail, _ = parseHex("00 00")
