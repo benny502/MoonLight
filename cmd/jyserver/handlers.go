@@ -609,16 +609,10 @@ func handleTeleport5D(c *Conn, args []byte) {
 		c.log.Infof("[#%d] 换图请求 0x5D → 地图 %d (%d,%d) 800ms 内重复，忽略", c.id, mp, x, y)
 		return
 	}
-	// 关菜单兜底：下发 NPC 菜单后 2 秒内，客户端可能因为「離開」而顺手发一次换图
-	//（角色走到门口）。实测这会把人弹出地图，所以这段时间内的换图请求直接忽略。
-	c.mu.Lock()
-	menuAgo := time.Since(c.menuSentAt)
-	c.mu.Unlock()
-	if !c.menuSentAt.IsZero() && menuAgo < 2*time.Second {
-		c.log.Infof("[#%d] 换图请求 0x5D → 地图 %d 被拦下（刚下发菜单 %v 前，疑似關菜單副作用）",
-			c.id, mp, menuAgo.Round(time.Millisecond))
-		return
-	}
+	// 曾经在这里加过「下发菜单后 2 秒内忽略 0x5D」的兜底，理由是猜客户端关菜单
+	// 会顺手发换图。2026-12-11 实机证明它误伤真实传送：点传送点（0x07）后紧接的
+	// 0x5D 被拦，客户端卡 20 秒靠自己重发才进去。没有确证的副作用不该靠拦包兜底，
+	// 已移除；换图只保留上面的防振荡去重（那条有实机依据）。
 
 	// 默认**原样回显** —— 官服实测就是回显：
 	//   C→S 0x5D f2 0a 6e 00 72 01 05（地图 2802 坐标 110,370）
@@ -828,11 +822,7 @@ func handleClick6B(c *Conn, args []byte) {
 
 	if err := c.send(cmdMenuAck7D, buildPage7D(replyPage, opts)); err != nil {
 		c.log.Errorf("[#%d] 回 0x7D 失败: %v", c.id, err)
-		return
 	}
-	c.mu.Lock()
-	c.menuSentAt = time.Now()
-	c.mu.Unlock()
 }
 
 // moneyCost 是事件里"要花多少钱"：把 属:金钱:-N 的 N 累加起来。
@@ -1222,6 +1212,12 @@ func handleReady(c *Conn, args []byte) {
 	// 用两条 0x76 补发（见 farm.go）。没练过则不刷。
 	c.sendFarmOnLogin()
 
+	// 伐木/捕鱼/采矿等级熟练度：同农夫，0x1E 不含这三门，用 0x76 补发（见 gather.go）。
+	c.sendCollectOnLogin()
+
+	// 打铁等级熟练度：合成技能会涨打铁，同样要补发（见 synth.go）。
+	c.sendSynthOnLogin()
+
 	// 0x02 空载荷：客户端 handler 的循环立刻退出，等价于无操作
 	if err := c.send(cmdEntityStat, nil); err != nil {
 		c.log.Errorf("[#%d] 发 0x02 失败: %v", c.id, err)
@@ -1578,9 +1574,6 @@ func (c *Conn) sendPage(id uint16, opts []uint16, tag string) {
 		c.log.Errorf("[#%d] 发页面 id=%d 失败: %v", c.id, id, err)
 		return
 	}
-	c.mu.Lock()
-	c.menuSentAt = time.Now()
-	c.mu.Unlock()
 	c.log.Infof("[#%d] 发对话页 0x7D（%s，id=%d，选项=%v）", c.id, tag, id, opts)
 }
 
@@ -1592,9 +1585,6 @@ func (c *Conn) sendDialogID(id uint16, tag string) {
 		c.log.Errorf("[#%d] 发对话 id=%d 失败: %v", c.id, id, err)
 		return
 	}
-	c.mu.Lock()
-	c.menuSentAt = time.Now()
-	c.mu.Unlock()
 	c.log.Infof("[#%d] 发对话 0x7D（%s，id=%d，无选项）", c.id, tag, id)
 }
 

@@ -222,6 +222,16 @@ const (
 	AttrIDArmorPow     byte = 0x30 // 防具强度
 	AttrIDConstitution byte = 0x24 // 根骨
 
+	// 富源/定力/机敏 0x21/0x22/0x23 —— 私服 `辅助.ecode:改变自身属性`
+	// 逐项发 `F5 B3 3B 00 7B <id> 01 <u32>`，七维 id 连续：
+	// 臂力 1E / 胆识 1F / 悟性 20 / 富源 21 / 定力 22 / 机敏 23 / 根骨 24。
+	// 2026-12-11 用户穿「粗布披风」（定力 +1）面板定力不变，根因就是本服
+	// sendEquipAttrRefresh 漏了这三项。穿装备的装备表七维增减本来就已进账本，
+	// 只差下发这一帧。
+	AttrIDFortune   byte = 0x21 // 富源（私服写作福源）
+	AttrIDConstancy byte = 0x22 // 定力
+	AttrIDAgility   byte = 0x23 // 机敏
+
 	// 臂力 0x1E —— 2026-12-08 客户端实测确证。
 	// 先由「七维 attrID = 0x1D + 序号」的规律推出（胆识第2=0x1F、悟性第3=0x20、
 	// 根骨第7=0x24 三个抓包确证点全中），再由用户穿破龙帽 25025（臂力-5）
@@ -262,6 +272,9 @@ type equipAttrSnapshot struct {
 	Strength     int // 臂力（推断 attrID，见 AttrIDStrength 注释）
 	Courage      int // 胆识
 	Wisdom       int // 悟性（含装备增减）
+	Fortune      int // 富源（含装备增减）
+	Constancy    int // 定力（含装备增减）
+	Agility      int // 机敏（含装备增减）
 	ShenMax      int // 神上限（悟性派生）
 	WeaponPow    int // 武器强度
 	ArmorPow     int // 防具强度
@@ -298,6 +311,9 @@ func (c *Conn) sendEquipAttrRefresh(s equipAttrSnapshot) error {
 	entries := []AttrEntry{
 		{ID: AttrIDCourage, Value: int64(clampPanelAttr(s.Courage, 255))},
 		{ID: AttrIDWisdom, Value: int64(clampPanelAttr(s.Wisdom, 255))},
+		{ID: AttrIDFortune, Value: int64(clampPanelAttr(s.Fortune, 255))},
+		{ID: AttrIDConstancy, Value: int64(clampPanelAttr(s.Constancy, 255))},
+		{ID: AttrIDAgility, Value: int64(clampPanelAttr(s.Agility, 255))},
 		{ID: AttrIDShenMax, Value: int64(clampPanelAttr(s.ShenMax, math.MaxInt32))},
 		{ID: AttrIDWeaponPow, Value: int64(clampPanelAttr(s.WeaponPow, math.MaxInt32))},
 		{ID: AttrIDArmorPow, Value: int64(clampPanelAttr(s.ArmorPow, math.MaxInt32))},
@@ -307,9 +323,10 @@ func (c *Conn) sendEquipAttrRefresh(s equipAttrSnapshot) error {
 	if err := c.send(cmdAttr7B, buildAttrAck7B(entries...)); err != nil {
 		return fmt.Errorf("下发装备属性刷新 0x7B: %w", err)
 	}
-	c.log.Infof("[#%d] 装备属性刷新 0x7B：胆识%d 悟性%d(账%d) 神上限%d 武器强度%d 防具强度%d 根骨%d 臂力%d",
+	c.log.Infof("[#%d] 装备属性刷新 0x7B：胆识%d 悟性%d(账%d) 富源%d 定力%d 机敏%d 神上限%d 武器强度%d 防具强度%d 根骨%d 臂力%d",
 		c.id,
 		clampPanelAttr(s.Courage, 255), clampPanelAttr(s.Wisdom, 255), s.Wisdom,
+		clampPanelAttr(s.Fortune, 255), clampPanelAttr(s.Constancy, 255), clampPanelAttr(s.Agility, 255),
 		clampPanelAttr(s.ShenMax, math.MaxInt32), s.WeaponPow, s.ArmorPow,
 		clampPanelAttr(s.Constitution, 255), clampPanelAttr(s.Strength, 255))
 	return nil

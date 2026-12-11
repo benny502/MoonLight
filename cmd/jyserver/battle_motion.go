@@ -56,7 +56,6 @@ const (
 	cmdBattleInitD2 = 0xD2 // 5B：初始化标记
 	cmdBattleDoneDB = 0xDB // 1B：初始化结束
 	cmdBattleFxEF   = 0xEF // S→C：<u32 玩家 eid><u8 状态码>
-	cmdBattlePing83 = 0x83 // 战后每 4 秒一次的心跳，真服无回包
 )
 
 const (
@@ -326,6 +325,3 @@ func handleBattleDoneDB(c *Conn, args []byte) {
 	}
 	c.log.Debugf("[#%d] 0xDB 战斗初始化结束 len=%d（真服不回包）", c.id, len(args))
 }
-
-// handleBattlePing83 处理 C→S 0x83：战后每 4 秒的心跳，真服无任何回包。
-func handleBattlePing83(c *Conn, args []byte) {}

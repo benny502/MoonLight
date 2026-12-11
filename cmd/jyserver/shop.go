@@ -165,6 +165,9 @@ func (c *Conn) sendShopSellList1B() {
 // 私服两条样本：寿桃 31007 价格 4 → 附加 2，钓竿 45001 价格 20 → 附加 12，
 // 都是装备表价格的 60%（`宝典.txt`：交易之道 60%~90%，每 10 级升一档）。
 // 这里先按起始档 60% 发，等级加成以后确证了再补；查不到价格时发 0。
+// 另加最低 1 两：装备表里 17408 件可交易物品有 17135 件价格写成 1，
+// 60% 向下取整为 0；客户端卖出页 0x1B 附加价为 0 时点击物品无反应
+// （2026-12-11 木剑 12048 实测，木刀 11001 价 100→60 可卖），所以给个下限。
 func loginItemSellPrice(itemID uint32) uint32 {
 	if setup.tables == nil {
 		return 0
@@ -174,6 +177,9 @@ func loginItemSellPrice(itemID uint32) uint32 {
 		return 0
 	}
 	v := uint64(eq.Price) * 3 / 5
+	if v == 0 {
+		v = 1
+	}
 	if v > 0xFFFFFFFF {
 		return 0xFFFFFFFF
 	}

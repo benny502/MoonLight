@@ -109,6 +109,15 @@ type serverConfig struct {
 	FarmRateCap           int // 成功率上限（%），默认 99
 	FarmRateLevelPerLevel int // 每多少级 +1%，默认 2（即 0.5%/级）
 
+	// 采集技能 伐木/捕鱼/采矿（见 gather.go，逐条照私服）。
+	CollectEnabled       bool
+	CollectSkillExpMul   int // 每次采集涨「悟性 × 本值」点熟练度
+	CollectSkillNeedBase int // 升到 L 级所需熟练度 = L² × 本值（私服 base=1）
+	CollectMinGap        int // 两次采集最小间隔（秒），私服 4 秒，留余量默认 3
+
+	// 合成技能（烧炭等，见 synth.go）
+	SynthEnabled bool
+
 	// 战斗消耗与状态恢复（文档 48）
 	TickSeconds  int  // 状态定时器间隔（秒），0 = 关闭
 	JingRegen    int  // 每拍回多少精（饱食 > 0 时）
@@ -326,6 +335,13 @@ func defaultServerConfig() serverConfig {
 		FarmSkillNeedBase:     10,   // need(L) = L² × 10
 		FarmRateCap:           99,   // 成功率上限 99%（私服 `随机(1,100) < 100` 的实际值）
 		FarmRateLevelPerLevel: 2,    // 每 2 级 +1%
+
+		CollectEnabled:       true, // 采集技能默认开
+		CollectSkillExpMul:   1,    // 每次采集 = 悟性 × 1 点熟练度（私服技能倍数）
+		CollectSkillNeedBase: 1,    // 私服 _Lib0Cmd27(L,2) = L²，无倍率
+		CollectMinGap:        3,    // 私服 4 秒，留 1 秒余量
+
+		SynthEnabled: true, // 合成技能（烧炭）默认开
 
 		// 消点提升上限：数值全部来自 17:44 真服抓包，不臆测。
 		LearnCapSync:    "relative",
@@ -689,6 +705,22 @@ func applyConfig(data []byte) {
 			if n, ok := parseNonNeg(val); ok && n > 0 {
 				cfg.FarmRateLevelPerLevel = n
 			}
+		case strings.EqualFold(string(key), "collect_enabled"):
+			cfg.CollectEnabled = truthy(val)
+		case strings.EqualFold(string(key), "collect_skill_exp_mul"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CollectSkillExpMul = n
+			}
+		case strings.EqualFold(string(key), "collect_skill_need_base"):
+			if n, ok := parseNonNeg(val); ok && n > 0 {
+				cfg.CollectSkillNeedBase = n
+			}
+		case strings.EqualFold(string(key), "collect_min_gap"):
+			if n, ok := parseNonNeg(val); ok && n > 0 {
+				cfg.CollectMinGap = n
+			}
+		case strings.EqualFold(string(key), "synth_enabled"):
+			cfg.SynthEnabled = truthy(val)
 		case strings.EqualFold(string(key), "learn_cap_sync"):
 			switch strings.ToLower(strings.TrimSpace(val)) {
 			case "0", "off", "false", "no":

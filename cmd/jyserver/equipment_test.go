@@ -164,6 +164,9 @@ func TestEquipAttrRefresh7B(t *testing.T) {
 	wantOn := buildAttrAck7B(
 		AttrEntry{ID: AttrIDCourage, Value: 24},
 		AttrEntry{ID: AttrIDWisdom, Value: 28},
+		AttrEntry{ID: AttrIDFortune, Value: 0},
+		AttrEntry{ID: AttrIDConstancy, Value: 0},
+		AttrEntry{ID: AttrIDAgility, Value: 0},
 		AttrEntry{ID: AttrIDShenMax, Value: 375},
 		AttrEntry{ID: AttrIDWeaponPow, Value: 110},
 		AttrEntry{ID: AttrIDArmorPow, Value: 0},
@@ -200,6 +203,9 @@ func TestEquipAttrRefresh7B(t *testing.T) {
 	wantOff := buildAttrAck7B(
 		AttrEntry{ID: AttrIDCourage, Value: 24},
 		AttrEntry{ID: AttrIDWisdom, Value: 27},
+		AttrEntry{ID: AttrIDFortune, Value: 0},
+		AttrEntry{ID: AttrIDConstancy, Value: 0},
+		AttrEntry{ID: AttrIDAgility, Value: 0},
 		AttrEntry{ID: AttrIDShenMax, Value: 367},
 		AttrEntry{ID: AttrIDWeaponPow, Value: 0},
 		AttrEntry{ID: AttrIDArmorPow, Value: 0},
@@ -528,5 +534,58 @@ func TestEquipAttrRefreshClampsNegativeAttr(t *testing.T) {
 	handleUnequipItem16(c, []byte{0x01, 0x01})
 	if got := c.evState.Attrs["悟性"]; got != 5 {
 		t.Errorf("脱大锅盖后悟性 = %d，期望还原初始 5（账本真值被夹断会丢）", got)
+	}
+}
+
+// TestEquipAttrRefresh7BSevenAttrs 回归：穿「粗布披风」(20001, 定力+1) 后，
+// 0x7B 必须带齐七维的富源 0x21 / 定力 0x22 / 机敏 0x23。
+// 2026-12-11 用户实测穿上后属性栏定力不变，根因是这三项漏在下发帧之外。
+// 私服 `辅助.ecode:改变自身属性` 逐项发 `7B 21/22/23 01 <u32>`，id 已确证。
+func TestEquipAttrRefresh7BSevenAttrs(t *testing.T) {
+	c, sock, done := withItemEquipConn(t)
+	defer done()
+
+	setup.tables.Equipment[20001] = &jydata.Equipment{
+		ItemID: 20001, Name: "粗布披风", Defense: 5, Constancy: 1,
+	}
+	c.evState.Items[20001] = 1
+	c.evState.Attrs["臂力"] = 25
+	c.evState.Attrs["胆识"] = 18
+	c.evState.Attrs["悟性"] = 30
+	c.evState.Attrs["富源"] = 16
+	c.evState.Attrs["机敏"] = 15
+	c.evState.Attrs["根骨"] = 19
+	c.evState.Attrs["定力"] = 22 // 穿上 +1 → 23
+
+	// 0x15 穿：pos=04 披风，itemID 20001=0x4E21，耐久 30
+	handleEquipItem15(c, []byte{0x01, 0x04, 0x21, 0x4E, 0x00, 0x00, 0x1E})
+
+	if got := c.evState.Attrs["定力"]; got != 23 {
+		t.Fatalf("账本定力 = %d，期望 22+1=23", got)
+	}
+
+	frames := framesByCmd(sock, cmdAttr7B)
+	if len(frames) != 1 {
+		t.Fatalf("穿披风后 0x7B 帧数 = %d，期望 1", len(frames))
+	}
+	// 按 id 逐项查，顺序不在这里断言（另有用例钉死帧序）。
+	want := map[byte]int32{
+		AttrIDCourage: 18, AttrIDWisdom: 30,
+		AttrIDFortune: 16, AttrIDConstancy: 23, AttrIDAgility: 15,
+		AttrIDConstitution: 19, AttrIDStrength: 25, AttrIDArmorPow: 5,
+	}
+	p := frames[0]
+	for len(p) >= 6 {
+		id, val := p[0], int32(binary.LittleEndian.Uint32(p[2:6]))
+		if w, ok := want[id]; ok {
+			if val != w {
+				t.Errorf("0x7B 属性 %02X = %d，期望 %d", id, val, w)
+			}
+			delete(want, id)
+		}
+		p = p[6:]
+	}
+	for id := range want {
+		t.Errorf("0x7B 缺属性 %02X", id)
 	}
 }

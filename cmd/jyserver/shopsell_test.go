@@ -145,3 +145,21 @@ func TestShopSellList1BFrameBytes(t *testing.T) {
 		t.Fatalf("附加 = %d，期望卖出价 2", extra)
 	}
 }
+
+// 装备表价为 1 的物品（如木剑 12048）60% 取整后是 0，
+// 客户端卖出页收到 0 就不会把物品放进卖出栏，必须给最低 1 两。
+func TestLoginItemSellPriceMinOne(t *testing.T) {
+	_, _, cleanup := setupShopSellTest(t, nil)
+	defer cleanup()
+	setup.tables.Equipment[12048] = &jydata.Equipment{ItemID: 12048, Name: "木剑", Price: 1}
+
+	if got := loginItemSellPrice(12048); got != 1 {
+		t.Fatalf("价格 1 的木剑卖出价 = %d，期望最低 1", got)
+	}
+	if got := loginItemSellPrice(31007); got != 2 {
+		t.Fatalf("价格 4 的寿桃卖出价 = %d，期望 2（60%%）", got)
+	}
+	if got := loginItemSellPrice(45001); got != 12 {
+		t.Fatalf("价格 20 的钓竿卖出价 = %d，期望 12（60%%）", got)
+	}
+}

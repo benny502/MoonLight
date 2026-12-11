@@ -241,7 +241,6 @@ type Conn struct {
 	last5DX, last5DY uint16
 
 	// 0x7D 菜单/对话状态
-	menuSentAt  time.Time // 上次下发 NPC 菜单的时间（关菜单可能触发一次换图）
 	uiCloseAt   time.Time // 上次收到「关闭对话框」(0x24 05 02) 的时间
 	moneyNow    int       // 服务端自己的金钱账（基准 = moneyDefault）
 	moneyInit   bool
@@ -301,6 +300,9 @@ type Conn struct {
 	// farmLoopSeq 每次 0x5C 01（开始锄地）自增，用于判断收获后客户端有没有继续锄地
 	// （见 armFarmIdleReset：客户端背包没种子时会静默退出循环，一个包都不发）。
 	farmLoopSeq uint32
+
+	// 采集技能（见 gather.go）：伐木/捕鱼/采矿共用的上次采集时间（防加速）。
+	collectLastAt time.Time
 
 	// 存档（见 save.go）：全部按变更域增量写，无定时全量落盘。
 }
@@ -686,10 +688,11 @@ func main() {
 		cmdBattleFleeF9:   handleBattleFleeF9,   // 0xF9 认输 → 01
 		cmdBattleLeaveE5:  handleBattleLeaveE5,  // 0xE5 离场 → 四连
 		// 站位初始化段（0xE3 之后客户端补发，真服无独立回包；见 battle_motion.go）
-		cmdBattleGridD9: handleBattleGridD9,
-		cmdBattleInitD2: handleBattleInitD2,
-		cmdBattleDoneDB: handleBattleDoneDB,
-		cmdBattlePing83: handleBattlePing83, // 0x83 战后心跳，真服无回包（静默，避免刷「未实现」）
+		cmdBattleGridD9:  handleBattleGridD9,
+		cmdBattleInitD2:  handleBattleInitD2,
+		cmdBattleDoneDB:  handleBattleDoneDB,
+		cmdStatusQuery82: handleStatusQuery82, // C→S 0x82 状态查询 → 回 0xA1(01)/0xA2（见 status_query.go）
+		cmdStatusEnd83:   handleStatusEnd83,   // C→S 0x83 状态结束 → 回 0xA1(03)，真帧已证伪「无回包」
 		// 物品装备：0x15 穿 / 0x16 脱（2026-12-07 真帧定案，见 equipment.go）。
 		cmdEquipItem15:   handleEquipItem15,
 		cmdUnequipItem16: handleUnequipItem16,
@@ -711,7 +714,15 @@ func main() {
 		// 0x5B 种下 / 0x5C 锄地（01 开始 02 收获）/ 0x5A 停止。
 		cmdFarmPlant5B: handleFarm5B,
 		cmdFarmHoe5C:   handleFarm5C,
-		cmdFarmStop5A:  handleFarm5A,
+		// 0x5A 由 gather.go 统一分流：13 字节采集技能帧（伐木/捕鱼/采矿）
+		// 按子命令处理；5 字节帧仍交 handleFarm5A 做农夫停止。
+		cmdFarmStop5A: handleCollect5A,
+
+		// 合成技能（打铁/烧炭/矿类/织布/厨师）：C→S 0x1B，前 2 字节是配方号（见 synth.go）。
+		// 与 S→C 0x1B「新物品标记」同号不同方向，互不冲突。
+		cmdSynth1B: handleSynth1B,
+		// 技能工具上报：客户端使用任一生活技能工具时发 <u32 物品ID><u8 耐久>，服务端只认不处理（见 cmd5F.go）。
+		cmdSkillTool5F: handleSkillTool5F,
 	}
 	// 登录成功的 0x01 应答不再用写死常量：新号/老号两条由 newchar.go 生成。
 	setup.replyFail, _ = parseHex("00 00")
@@ -760,6 +771,17 @@ func main() {
 			cfg.TradeSkillExpMul, cfg.TradeSkillNeedBase, cfg.TradeSkillMaxLevel)
 	} else {
 		log.Infof("  回收（卖 NPC）关闭：0x99 23 不处理，交易之道不增长")
+	}
+	if cfg.CollectEnabled {
+		log.Infof("  采集技能（伐木/捕鱼/采矿）开启：0x5A 按子命令分流，采集 +悟性×%d 熟练度，need=L²×%d，间隔 %ds",
+			cfg.CollectSkillExpMul, cfg.CollectSkillNeedBase, cfg.CollectMinGap)
+	} else {
+		log.Infof("  采集技能关闭：0x5A 采集帧不处理（5 字节农夫停止帧仍生效）")
+	}
+	if cfg.SynthEnabled {
+		log.Infof("  合成技能（打铁/铸剑/工匠/烧炭/矿类/织布/裁缝/厨师/猎人）开启：0x1B 前 2 字节配方号，%d 条配方，每次 1 神", len(synthRecipes))
+	} else {
+		log.Infof("  合成技能关闭：0x1B 不处理")
 	}
 	log.Infof("  数据 %s：商人 %d 个 / 师傅 %d 位 / 武功 %d 条 / 事件 %d 条",
 		dir, len(setup.shops), len(setup.masters), len(setup.masterSkills), setup.events.Len())
