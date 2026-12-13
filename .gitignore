@@ -13,7 +13,9 @@
 *.exe~
 *.exe.bak
 
-# SQLite 运行时边角文件 / 旧存档备份（jy.db 与旧账号 JSON 仍跟踪）
+# SQLite 存档：真实库含账号与角色数据，一律不进版本库。
+# 仓库里只放空模板 saves/jy.db.template（只有表结构、零行数据）。
+saves/*.db
 saves/*.db-wal
 saves/*.db-shm
 saves/backup_*/
