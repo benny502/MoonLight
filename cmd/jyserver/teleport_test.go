@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"testing"
-	"time"
 )
 
 // 0x08 必须与官服实测字节一致：f1 0a 3e 12 22 06 01（地图 2801、x 4670、y 1570）
@@ -33,7 +32,6 @@ func TestTeleport5DNotBlockedAfterMenu(t *testing.T) {
 	sock := &captureSock{}
 	c := &Conn{id: 1, log: &Logger{}, sock: sock, account: 1}
 	c.evState = nil
-	c.lastSceneAt = time.Time{} // 绕开防振荡，专测菜单兜底
 
 	// 真实样本：15114 (450,690) flag=07
 	args, _ := hex.DecodeString("0a3bc201b20207920100000a")

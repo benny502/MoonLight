@@ -519,8 +519,6 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	_ = c.send(cmdSceneOK, nil) // 31 场景就绪（最后）
 
 	c.mu.Lock()
-	c.prevMap = c.lastMap
-	c.lastSceneAt = time.Now()
 	c.lastMap = mapID
 	c.lastX, c.lastY = x, y
 	worldMap := !c.battleActive
@@ -539,18 +537,6 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	if n := c.sendGroundDrops(mapID); n > 0 {
 		c.log.Debugf("[#%d] 补发地上丢弃物 %d 件（地图 %d）", c.id, n, mapID)
 	}
-}
-
-// bounceBlocked 判断这次换图请求是不是「刚落地就想弹回上一张图」的振荡。
-//
-// 客户端落到门上会立刻发反向 0x5D（实测 20ms），这里给它 1 秒冷静期。
-func (c *Conn) bounceBlocked(mp uint16) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.prevMap != 0 && mp == c.prevMap && time.Since(c.lastSceneAt) < time.Second {
-		return true
-	}
-	return false
 }
 
 // handleEnter08 处理 **C→S `0x08`** —— 客户端"请求落地/进入地图"。
@@ -592,10 +578,6 @@ func handleTeleport5D(c *Conn, args []byte) {
 	if len(args) > 6 {
 		flag = args[6] // 官服实测：0x08 的末字节就是这个
 	}
-	if c.bounceBlocked(mp) {
-		c.log.Infof("[#%d] 换图请求 0x5D → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
-		return
-	}
 	// 客户端会把同一个换图请求连发两次（实测间隔 120ms）。两次都回整串落地序列
 	// 会让客户端重载两次场景（看起来就是「闪一下/被弹一下」），所以去重。
 	c.mu.Lock()
@@ -612,7 +594,7 @@ func handleTeleport5D(c *Conn, args []byte) {
 	// 曾经在这里加过「下发菜单后 2 秒内忽略 0x5D」的兜底，理由是猜客户端关菜单
 	// 会顺手发换图。2026-12-11 实机证明它误伤真实传送：点传送点（0x07）后紧接的
 	// 0x5D 被拦，客户端卡 20 秒靠自己重发才进去。没有确证的副作用不该靠拦包兜底，
-	// 已移除；换图只保留上面的防振荡去重（那条有实机依据）。
+	// 已移除；换图只保留上面的 0x5D 去重（那条有实机依据）。
 
 	// 默认**原样回显** —— 官服实测就是回显：
 	//   C→S 0x5D f2 0a 6e 00 72 01 05（地图 2802 坐标 110,370）
@@ -658,10 +640,6 @@ func handleBoundary6F(c *Conn, args []byte) {
 		return
 	}
 
-	if c.bounceBlocked(mp) {
-		c.log.Infof("[#%d] 换图请求 0x6F → 地图 %d 被防振荡拦下（刚落地就想弹回）", c.id, mp)
-		return
-	}
 	c.sendSceneEntry(mp, x, y, 0x01)
 }
 
