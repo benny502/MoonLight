@@ -162,3 +162,13 @@ func TestBuildPage7D(t *testing.T) {
 		t.Fatalf("得到 % x，期望 % x", got, want)
 	}
 }
+
+// pageOptions 是测试断言用的「按 @18 跳过的剩余选项」视图。
+//
+// 2026-12-13 定案：这条推导**不用于构造 0x7D 回包** —— 回包选项数一律走
+// lastNOptions(List, 事件表 type)，见 handleClick6B。它只在
+// `PathN == len(List)-type` 时与私服一致，探针页（type=0）会多算。
+// 留在测试里只为校验 parseClick6B 的解析结果。
+func (r clickReq) pageOptions() []uint16 {
+	return append([]uint16(nil), r.List[r.PathN:]...)
+}

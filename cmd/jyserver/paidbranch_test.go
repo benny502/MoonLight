@@ -2,8 +2,8 @@ package main
 
 // 文档 72 §34/§35：拜师标记 50505 的真实协议载体。
 //
-// 旧版 paidBranchPage/stage（0x7D 改写）已推翻：真机证明 0x7D 只改显示文本，
-// 客户端点「我想学武」仍发页1；官服服务端根本不改写对话页。
+// 旧版曾用改写 0x7D 的办法模拟"已付费树"，已推翻：真机证明 0x7D 改不了客户端
+// 本地对话树，客户端点「我想学武」仍发页1；官服服务端根本不改写对话页。
 // 真正机制：
 //   付款当场 S→C 0x77 [50505][C8][01]  （pay_snapshot.log 18:06:02.779）
 //   重登恢复 S→C 0x1E 物品区带 50505   （relogin_snapshot.log 18:10:00.491 @0x214）
@@ -19,11 +19,16 @@ import (
 )
 
 // 用真表形状构造会扣 300 的 (2824,3)。
+//
+// 2026-12-13 起 0x6B 的选项数由 type 列决定（私服 `奖励数`），所以这里必须
+// 把用例用到的页一并声明，否则表缺项会退化成「默认回 1 个」。
 func paidBranchEvents(t *testing.T) *jyevents.Script {
 	t.Helper()
 	sc, err := jyevents.Load(strings.NewReader(
 		"//map,_,eventid,name,type,need,excl,result,enabled\n" +
-			"2824,0,3,拜师,2, , ,属:金钱:-300;标记:50505:1,1\n"))
+			"2824,0,1,,1, , , ,1\n" +
+			"2824,0,3,拜师,3, , ,属:金钱:-300;标记:50505:1,1\n" +
+			"2824,0,5,,2, , , ,1\n"))
 	if err != nil {
 		t.Fatalf("构造 (2824,3) 事件失败: %v", err)
 	}
@@ -98,8 +103,9 @@ func TestPaidEventAlreadyHasMarkNoResend(t *testing.T) {
 	}
 }
 
-// 0x6B 永远原样回显客户端请求的页/选项——服务端不改写对话树。
-// 无论客户端本地是付款树（页1/2）还是已付费树（页4/5），都只回显。
+// 0x6B 的页号永远是客户端请求的那一页——服务端不改写对话树。
+// 选项数按事件表 type 倒取（2026-12-13 起），所以三条真帧分别对应
+// type=1 / 表缺项默认 1 / type=2，服务端只照表回，不替客户端选树。
 func TestClick6BAlwaysEchoesRequestedPage(t *testing.T) {
 	savedSetup := setup
 	defer func() { setup = savedSetup }()
