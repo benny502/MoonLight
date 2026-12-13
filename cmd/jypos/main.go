@@ -26,7 +26,6 @@ func main() {
 	bindMap := flag.Uint("bind-map", 0, "手动绑定：地图 id")
 	bindNpc := flag.Uint("bind-npc", 0, "手动绑定：NPC 编号（0x6B 的 @8）")
 	bindMaster := flag.Uint("bind-master", 0, "手动绑定：师傅 ID（师傅.csv 的 ID）")
-	bindLabel := flag.String("bind-label", "", "手动绑定：显示名")
 	clearClicks := flag.Bool("clear-clicks", false, "清空所有点击映射（坐标匹配时代留下的错误记录）")
 	flag.Parse()
 
@@ -53,11 +52,11 @@ func main() {
 		return
 	}
 	if *bindMap > 0 && *bindNpc > 0 && *bindMaster > 0 {
-		if err := st.PutClick(uint16(*bindMap), uint32(*bindNpc), "master", uint32(*bindMaster), *bindLabel); err != nil {
+		if err := st.PutClick(uint16(*bindMap), uint32(*bindNpc), jystore.ClickKindMaster, uint32(*bindMaster)); err != nil {
 			fmt.Fprintf(os.Stderr, "绑定失败: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("已绑定：地图 %d NPC %d → master %d「%s」\n", *bindMap, *bindNpc, *bindMaster, *bindLabel)
+		fmt.Printf("已绑定：地图 %d NPC %d → master %d\n", *bindMap, *bindNpc, *bindMaster)
 		return
 	}
 
@@ -76,9 +75,9 @@ func main() {
 			fmt.Println("还没有记录。在游戏里点一次 NPC，服务端就会记住它的 id。")
 			return
 		}
-		fmt.Printf("%-8s %-10s %-8s %-10s %-6s %s\n", "地图", "点击id", "类型", "目标ID", "次数", "名字")
+		fmt.Printf("%-8s %-10s %-8s %-10s %s\n", "地图", "点击id", "类型", "目标ID", "次数")
 		for _, ct := range cs {
-			fmt.Printf("%-8d %-10d %-8s %-10d %-6d %s\n", ct.Map, ct.ClientID, ct.Kind, ct.TargetID, ct.Hits, ct.Label)
+			fmt.Printf("%-8d %-10d %-8s %-10d %d\n", ct.Map, ct.ClientID, ct.Kind, ct.TargetID, ct.Hits)
 		}
 		return
 	}
