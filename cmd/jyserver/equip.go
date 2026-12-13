@@ -45,7 +45,7 @@ package main
 //   - `逆向分析-06-静态接口清单.md` §命令 0x61 —— 标注「抓包未出现」，本次是首次实测
 //   - `_re/out/decomp2/s2c_61_FUN_00661afc.c` —— S→C 0x61 是**实体外观/装备块**，
 //     循环读 `u32 实体id + u16 值` 并查名字表；它不是 3 字节回声，
-//     所以绝不能把上行 args 原样当服务端确认帧的正式实现（echo 仅供实验）。
+//     所以确认帧不能复用 0x61，必须另发 0x6E（载荷才是上行 args 的原样回声）。
 //
 // ✅ 服务端确认帧已定案（2026-11-29 13:03 真服抓包，文档 51 §1.5）：
 //
@@ -292,14 +292,6 @@ func handleEquip61(c *Conn, args []byte) {
 	case "none":
 		c.log.Debugf("[#%d] 0x61 已落库但**未下发确认帧**（equip_reply_mode=none）："+
 			"客户端重开灯笼会回退", c.id)
-	case "echo":
-		// 旧实验：回 S→C 0x61。真服抓包已证伪（0x61 是实体外观块，不是确认帧），
-		// 保留仅供对照，不要在生产配置里用。
-		if err := c.send(cmdEquip61, append([]byte(nil), args...)); err != nil {
-			c.log.Errorf("[#%d] 0x61 实验回声下发失败: %v", c.id, err)
-		} else {
-			c.log.Infof("[#%d] 实验模式 echo：回了 0x61（真服实测应为 0x6E，仅作对照）", c.id)
-		}
 	default: // "6e" —— 定案实现
 		if err := c.send(cmdEquipAck6E, append([]byte(nil), args...)); err != nil {
 			c.log.Errorf("[#%d] 0x6E 装备确认帧下发失败: %v", c.id, err)

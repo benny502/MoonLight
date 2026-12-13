@@ -51,24 +51,6 @@ func TestEquip61ParsesAndStores(t *testing.T) {
 	}
 }
 
-// TestEquip61EchoMode 旧实验开关（真服抓包已证伪）：echo 回的是 0x61，
-// 仅保留做对照，生产配置不该使用。
-func TestEquip61EchoMode(t *testing.T) {
-	c, sock, done := withEquipConn(t)
-	defer done()
-	cfg.EquipReplyMode = "echo"
-
-	handleEquip61(c, equipSample)
-
-	frames := framesByCmd(sock, cmdEquip61)
-	if len(frames) != 1 {
-		t.Fatalf("echo 模式应回 1 帧 0x61，实际 %d", len(frames))
-	}
-	if string(frames[0]) != string(equipSample) {
-		t.Fatalf("回声载荷应为 % X，实际 % X", equipSample, frames[0])
-	}
-}
-
 // TestEquip61NoneMode 关掉回包时一帧都不发（复现定案前的旧行为）。
 func TestEquip61NoneMode(t *testing.T) {
 	c, sock, done := withEquipConn(t)
@@ -333,7 +315,7 @@ func TestEquip61Slot15NoAck(t *testing.T) {
 		t.Fatalf("槽15 不该回 0x6E，实际 % X", acks)
 	}
 	if frames := framesByCmd(sock, cmdEquip61); len(frames) != 0 {
-		t.Fatalf("槽15 也不该走 echo 回 0x61，实际 % X", frames)
+		t.Fatalf("槽15 一帧确认都不该回，实际回了 0x61 % X", frames)
 	}
 }
 

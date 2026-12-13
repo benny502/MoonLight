@@ -165,7 +165,7 @@ type serverConfig struct {
 	CostAttackShen int // 同上，扣神
 
 	// 武功灯笼 0x61（文档 51）：真服实测确认帧 = S→C 0x6E + 上行 3 字节原样回声。
-	// 6e   = 定案实现（默认）；none = 只落库不回包；echo = 旧实验回 0x61（已证伪）。
+	// 6e = 定案实现（默认）；none = 只落库不回包（复现定案前的旧行为）。
 	EquipReplyMode string
 	// 登录时用 0x6E 逐槽补发存档里的灯笼装备表（文档 51 §1.6）。
 	// 真服靠 0x1E 回填，但 Go 服 1413 模板与真服 1965 布局不通用，故走 0x6E。
@@ -657,8 +657,6 @@ func applyConfig(data []byte) {
 			switch strings.ToLower(strings.TrimSpace(val)) {
 			case "none":
 				cfg.EquipReplyMode = "none"
-			case "echo":
-				cfg.EquipReplyMode = "echo" // 旧实验：回 0x61，真服实测已证伪
 			default:
 				cfg.EquipReplyMode = "6e" // 定案实现
 			}
