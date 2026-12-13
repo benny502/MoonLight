@@ -531,6 +531,11 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	c.log.Debugf("[#%d] 已下发落地序列：地图 %d (%d,%d) flag=0x%02X",
 		c.id, mapID, x, y, flag)
 
+	// 押镖途中每次落地官服都紧跟一帧 0x86(镖车)：官服 escort6 抓包里 9 次换图，
+	// 每次 0x08 后同毫秒都有一条 0x86 带同一个镖车号。客户端靠它把镖车/NPC
+	// 带到新地图并继续跟随，漏发就会「人过去了，镖车留在上一张图」。
+	c.resendEscort86()
+
 	// 进地图补发地上物品（私服 `进地图发地上物品封包`）：
 	// 落地序列（0x31 场景就绪）之后才能画地面物件，所以放最后。
 	// 顺序上 0x31 仍是「就绪」的收尾信号，这里发的都是同图物件，不改变其语义。
@@ -650,6 +655,13 @@ func handleBoundary6F(c *Conn, args []byte) {
 //   - 0x88 是点实体的唯一响应
 //   - 对话框正文由客户端本地按 id 查表渲染
 func handleClick71(c *Conn, args []byte) {
+	// 钱庄存物品前的问价也是 0x71，靠载荷长度区分：
+	// 官服 `71 62 92 00 00 C8`（5B）→ `88 62 92 00 00 C8 14 00 00 00`（9B，费用）。
+	// 点实体是 2~3B，回 6B 0x88。别把问价当点击，否则 runEvent 会拿物品 id 查事件表。
+	if len(args) == 5 {
+		handleBankFeeQuery71(c, args)
+		return
+	}
 	if err := c.send(cmdReply88, []byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00}); err != nil {
 		c.log.Errorf("[#%d] 回 0x88 失败: %v", c.id, err)
 		return

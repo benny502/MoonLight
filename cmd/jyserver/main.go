@@ -661,6 +661,12 @@ func main() {
 		cmdShop09:        handleShop09,        // 请求商品列表
 		cmdBuy0A:         handleBuy0A,         // 购买
 		cmdSell32:        handleSell32,        // 卖出：官服真帧 N×9B <u32 id><u8 耐久><u32 卖出价>（recycle.go）
+		cmdBankMoney21:   handleBankMoney21,   // 钱庄存/取钱：官服 0x21 → 0x26（bank.go）
+		cmdBankItem22:    handleBankItem22,    // 钱庄存/取物品：官服 0x22 → 0x27（bank.go）
+		cmdBankQuery23:   handleBankQuery23,   // 钱庄查询：官服 0x23 → 0x28（bank.go）
+		cmdEscortStart40: handleEscortStart40, // 押镖询问 0x40 → 0x4D（escort.go，官服帧序）
+		cmdEscortTake41:  handleEscortTake41,  // 交镖 0x41 → 0x48 + 0x86
+		cmdEscortPick43:  handleEscortPick43,  // 接镖 0x43 → 0x4C + 0x86
 		cmdLearn5E:       handleLearn5E,       // 消点（向师傅投入学习点数）
 		cmdNeigong62:     handleNeigong62,     // 修炼内功（官服五帧回包，文档 64）
 		cmdRestReq57:     handleRest57,        // 客栈住店三步握手（03/01/02）
