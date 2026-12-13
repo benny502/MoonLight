@@ -59,35 +59,35 @@ func buildLegacyDB(t *testing.T, path string) {
 	}
 	if _, err := db.Exec(
 		`INSERT INTO players(account,name,title,map,x,y,drama_seq,updated_at)
-		 VALUES(101750,?,?,2802,493,445,7,'2026-12-13T00:00:00Z')`,
+		 VALUES(123456,?,?,2802,493,445,7,'2026-12-13T00:00:00Z')`,
 		[]byte{0xB4, 0xFA}, []byte{0xA4, 0x6A}); err != nil {
 		t.Fatalf("写旧 players 失败: %v", err)
 	}
 	kvs := [][4]any{
-		{101750, "mark", "50505", 1},
-		{101750, "mark2", "60046", 2},
-		{101750, "item", "12048", 3},
-		{101750, "skill", "8006", 5},
-		{101750, "attr", "熟练度_8006", 23},
-		{101750, "attr", "物品装备_1", 22006},
-		{101750, "attr", "物品装备耐久_1", 100},
-		{101750, "attr", "装备武功_13", 8015},
-		{101750, "attr", "金钱", 87705},
-		{101750, "attr", "悟性", 20},
+		{123456, "mark", "50505", 1},
+		{123456, "mark2", "60046", 2},
+		{123456, "item", "12048", 3},
+		{123456, "skill", "8006", 5},
+		{123456, "attr", "熟练度_8006", 23},
+		{123456, "attr", "物品装备_1", 22006},
+		{123456, "attr", "物品装备耐久_1", 100},
+		{123456, "attr", "装备武功_13", 8015},
+		{123456, "attr", "金钱", 87705},
+		{123456, "attr", "悟性", 20},
 		// 生理状态在旧库里是 12 个 vit.* 键，一起写（运行期 saveVitals 也是整组写）
-		{101750, "attr", "vit.jing", 260},
-		{101750, "attr", "vit.jing_max", 260},
-		{101750, "attr", "vit.qi", 108},
-		{101750, "attr", "vit.qi_max", 108},
-		{101750, "attr", "vit.shen", 308},
-		{101750, "attr", "vit.shen_max", 308},
-		{101750, "attr", "vit.nei", 1},
-		{101750, "attr", "vit.nei_max", 1},
-		{101750, "attr", "vit.food", 100},
-		{101750, "attr", "vit.food_max", 100},
-		{101750, "attr", "vit.water", 92},
-		{101750, "attr", "vit.water_max", 100},
-		{101750, "attr", "伐木", 3},
+		{123456, "attr", "vit.jing", 260},
+		{123456, "attr", "vit.jing_max", 260},
+		{123456, "attr", "vit.qi", 108},
+		{123456, "attr", "vit.qi_max", 108},
+		{123456, "attr", "vit.shen", 308},
+		{123456, "attr", "vit.shen_max", 308},
+		{123456, "attr", "vit.nei", 1},
+		{123456, "attr", "vit.nei_max", 1},
+		{123456, "attr", "vit.food", 100},
+		{123456, "attr", "vit.food_max", 100},
+		{123456, "attr", "vit.water", 92},
+		{123456, "attr", "vit.water_max", 100},
+		{123456, "attr", "伐木", 3},
 	}
 	for _, kv := range kvs {
 		if _, err := db.Exec(`INSERT INTO player_kv(account,kind,key,val) VALUES(?,?,?,?)`,
@@ -95,7 +95,7 @@ func buildLegacyDB(t *testing.T, path string) {
 			t.Fatalf("写旧 kv %v 失败: %v", kv, err)
 		}
 	}
-	if _, err := db.Exec(`INSERT INTO account_auth(account,password_hash,created_at) VALUES(101750,'h1','2026-12-01T00:00:00Z')`); err != nil {
+	if _, err := db.Exec(`INSERT INTO account_auth(account,password_hash,created_at) VALUES(123456,'h1','2026-12-01T00:00:00Z')`); err != nil {
 		t.Fatalf("写旧口令失败: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO npc_click(map,client_id,kind,target_id,label,hits,updated_at)
@@ -118,7 +118,7 @@ func TestMigrateLegacySchema(t *testing.T) {
 	}
 	defer st.Close()
 
-	p, ok, err := st.Load(101750)
+	p, ok, err := st.Load(123456)
 	if err != nil || !ok {
 		t.Fatalf("迁移后读不到账号: ok=%v err=%v", ok, err)
 	}
@@ -174,7 +174,7 @@ func TestMigrateLegacySchema(t *testing.T) {
 		}
 	}
 
-	if hash, ok, err := st.AuthPassword(101750); err != nil || !ok || hash != "h1" {
+	if hash, ok, err := st.AuthPassword(123456); err != nil || !ok || hash != "h1" {
 		t.Fatalf("口令搬运错: hash=%q ok=%v err=%v", hash, ok, err)
 	}
 
@@ -214,7 +214,7 @@ func TestMigrateLegacySchema(t *testing.T) {
 		t.Fatalf("二次打开失败: %v", err)
 	}
 	defer st2.Close()
-	if p2, ok, _ := st2.Load(101750); !ok || p2.Marks["50505"] != 1 {
+	if p2, ok, _ := st2.Load(123456); !ok || p2.Marks["50505"] != 1 {
 		t.Fatalf("二次打开后数据丢失: %+v", p2)
 	}
 }
