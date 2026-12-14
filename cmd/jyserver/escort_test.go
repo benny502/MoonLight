@@ -65,8 +65,11 @@ func TestEscortStart40CartWork(t *testing.T) {
 	}
 }
 
-// 护送（第三类）暂时禁用：0x40 不回档位表，只给提示。
+// 护送（第三类）关闭时：0x40 不回档位表，只给提示。
 func TestEscortStart40NPCWorkDisabled(t *testing.T) {
+	if escortNPCEnabled {
+		t.Skip("护送已启用，本测试只覆盖关闭状态")
+	}
 	c, sock, done := escortTestConn(t)
 	defer done()
 
@@ -174,8 +177,65 @@ func TestEscortPick43CartWork(t *testing.T) {
 	}
 }
 
-// 护送（第三类）暂时禁用：0x43 直接拒绝，不发 0x4C / 0x86。
+// 护送启用时：接镖要发 0x4C + 0x86，随后 0x2A 建组 + 6 条 0x2F 加成员。
+// 帧结构对齐官服 escort6：0x2A = <u32 组ID><u16 7><"X2">，0x2F = 01 <u32 成员><u32 组>。
+func TestEscortPick43NPCSendsParty(t *testing.T) {
+	if !escortNPCEnabled {
+		t.Skip("护送未启用")
+	}
+	c, sock, done := escortTestConn(t)
+	defer done()
+	c.lastMap = 2804
+
+	handleEscortPick43(c, []byte{escortWorkNPC, 0xB8, 0x0B, 0, 0, 0x69, 0, 0, 0, 0xA3})
+
+	if len(framesByCmd(sock, cmdEscortCart4C)) != 1 {
+		t.Fatal("护送接镖应回 0x4C")
+	}
+	if len(framesByCmd(sock, cmdEscortState86)) != 1 {
+		t.Fatal("护送接镖应回 0x86")
+	}
+
+	groups := framesByCmd(sock, cmdEscortParty2A)
+	if len(groups) != 1 {
+		t.Fatalf("护送接镖应发一条 0x2A，实际 %d 条", len(groups))
+	}
+	p := groups[0]
+	if len(p) != 8 {
+		t.Fatalf("0x2A 应 8 字节（u32 组ID + u16 成员数 + \"X2\"），实际 %d", len(p))
+	}
+	if got := binary.LittleEndian.Uint32(p[0:4]); got != escortPartyGroup {
+		t.Fatalf("0x2A 组 ID 应 %08X，实际 %08X", escortPartyGroup, got)
+	}
+	if got := binary.LittleEndian.Uint16(p[4:6]); got != uint16(len(escortPartyMembers)+1) {
+		t.Fatalf("0x2A 成员数应 %d（含自己），实际 %d", len(escortPartyMembers)+1, got)
+	}
+	if string(p[6:]) != escortPartyName {
+		t.Fatalf("0x2A 组名应 %q，实际 %q", escortPartyName, string(p[6:]))
+	}
+
+	joins := framesByCmd(sock, cmdEscortJoin2F)
+	if len(joins) != len(escortPartyMembers) {
+		t.Fatalf("0x2F 应 %d 条，实际 %d 条", len(escortPartyMembers), len(joins))
+	}
+	for i, q := range joins {
+		if len(q) != 9 || q[0] != 0x01 {
+			t.Fatalf("第 %d 条 0x2F 应为 9 字节且首字节 01，实际 % X", i+1, q)
+		}
+		if got := binary.LittleEndian.Uint32(q[1:5]); got != escortPartyMembers[i] {
+			t.Fatalf("第 %d 条 0x2F 成员应 %08X，实际 %08X", i+1, escortPartyMembers[i], got)
+		}
+		if got := binary.LittleEndian.Uint32(q[5:9]); got != escortPartyGroup {
+			t.Fatalf("第 %d 条 0x2F 组应 %08X，实际 %08X", i+1, escortPartyGroup, got)
+		}
+	}
+}
+
+// 护送（第三类）关闭时：0x43 直接拒绝，不发 0x4C / 0x86。
 func TestEscortPick43NPCWorkDisabled(t *testing.T) {
+	if escortNPCEnabled {
+		t.Skip("护送已启用，本测试只覆盖关闭状态")
+	}
 	c, sock, done := escortTestConn(t)
 	defer done()
 	c.lastMap = 2804

@@ -39,6 +39,9 @@ const (
 	cmdEscortReward48 = 0x48 // S→C 交镖结算
 	cmdEscortState86  = 0x86 // S→C 镖车状态广播
 
+	cmdEscortParty2A = 0x2A // S→C 护送建组（与 C→S 的槽位表同号不同向）
+	cmdEscortJoin2F  = 0x2F // S→C 护送加队
+
 	escortWorkParcel = 0x02 // 第一类：镖局包裹
 	escortWorkCart   = 0x03 // 第二类：镖局镖车
 	escortWorkNPC    = 0x04 // 第三类：护送 NPC
@@ -46,11 +49,18 @@ const (
 	escortOtherReward = 500 // 名声/历练每单固定增量（用户定案）
 
 	// escortNPCEnabled 护送（第三类）开关。
-	// 客户端生成护送 NPC 的机制尚未定位：官服 C86B/C92D 只出提示不出实体，
-	// loginp.exe 记录表里的护送号（tpl=0）会被客户端显示成「獲得打工物品」+ 空名字，
-	// 110~126 段的「護衛鏢車大隊」则会生成镖车。0x2A/0x2F 已确认是通用地图 NPC 编组
-	// （换图就下发），不是护送专用。机制确认前先关掉，避免给玩家错误的任务。
-	escortNPCEnabled = false
+	//
+	// 2026-12-14 复查 escort6 官服抓包后改判：接护送（0x43 在 23:47:55.141）后
+	// 179ms 出现 0x2A、232ms 后连发 6 条 0x2F，而换图要到 23:48:00 才发生 ——
+	// 0x2A/0x2F 是**接镖触发**，不是换图触发的通用编组（上一轮判断错了）。
+	// 配合 0x2F 的客户端文案「加入你方隊伍」，护送 NPC 走的是组队机制：
+	// 0x86 只负责提示文字，实体靠 0x2A 建组 + 0x2F 加成员带出来。
+	escortNPCEnabled = true
+
+	// escortPartyReplay 照抄回放开关：接镖时把官服 escort6 那 7 帧原样发一遍
+	// （0x2A 组 0x00038344 + 6 条 0x2F 成员）。先用死值确认机制，
+	// 有效后再换成本服自己的实体 ID 规则。
+	escortPartyReplay = true
 
 	attrEscortWork    = "押镖类型"
 	attrEscortCart    = "押镖车"   // 0 = 无镖车
@@ -306,6 +316,47 @@ var escortRoutes = map[uint16]map[byte][5]escortRoute{
 	},
 }
 
+// 护送队伍帧的官服原值（escort6 抓包 23:47:55.320 起）。
+//
+// 6 个成员 ID 在整份抓包里**只出现在 0x2F**，没有 0x60 创建帧 ——
+// 说明客户端不需要服务端新建实体，收到 0x2F 自己把队友挂出来。
+var (
+	escortPartyGroup   uint32 = 0x00038344
+	escortPartyMembers        = []uint32{0x0004E796, 0x0001E643, 0x00048D06, 0x000499C6, 0x000329C6, 0x0001A72A}
+)
+
+// escortPartyName 是 0x2A 尾部的组名（官服抓包为 ASCII "X2"，无长度前缀，到包尾为止）。
+const escortPartyName = "X2"
+
+// sendEscortParty 下发护送队伍：0x2A 建组 + 每条 0x2F 加一名成员。
+// 0x2A = <u32 组ID><u16 成员数><组名>，成员数含玩家自己（6 名 NPC + 1 = 7）。
+// 0x2F = 01 <u32 成员ID><u32 组ID>。
+func (c *Conn) sendEscortParty() {
+	if !escortPartyReplay {
+		return
+	}
+	p := make([]byte, 6+len(escortPartyName))
+	binary.LittleEndian.PutUint32(p[0:4], escortPartyGroup)
+	binary.LittleEndian.PutUint16(p[4:6], uint16(len(escortPartyMembers)+1))
+	copy(p[6:], escortPartyName)
+	if err := c.send(cmdEscortParty2A, p); err != nil {
+		c.log.Errorf("[#%d] 护送 0x2A 下发失败: %v", c.id, err)
+		return
+	}
+	for _, id := range escortPartyMembers {
+		q := make([]byte, 9)
+		q[0] = 0x01
+		binary.LittleEndian.PutUint32(q[1:5], id)
+		binary.LittleEndian.PutUint32(q[5:9], escortPartyGroup)
+		if err := c.send(cmdEscortJoin2F, q); err != nil {
+			c.log.Errorf("[#%d] 护送 0x2F 下发失败: %v", c.id, err)
+			return
+		}
+	}
+	c.log.Infof("[#%d] 护送队伍已下发：组 %08X 成员 %d 名（含自己）",
+		c.id, escortPartyGroup, len(escortPartyMembers)+1)
+}
+
 // escortRouteFor 按出发地图、工作类型、档位取镖车号与目的地。
 // 档位越界时取第一档；未收录地图沿用各工作类型的官服抓包样本镖车，目的地按 1312 兜底。
 func escortRouteFor(workType byte, mapID uint16, tier int) (uint16, int) {
@@ -345,15 +396,21 @@ func (c *Conn) broadcastEscortState(cart uint16) {
 // 包裹（02）接镖当场虽然发 0 cart=0，但运输途中同样带真实镖车号。
 func (c *Conn) resendEscort86() {
 	c.mu.Lock()
-	cart := 0
+	cart, work := 0, 0
 	if c.evState != nil {
 		cart = c.evState.Attrs[attrEscortCart]
+		work = c.evState.Attrs[attrEscortWork]
 	}
 	c.mu.Unlock()
 	if cart == 0 {
 		return
 	}
 	c.broadcastEscortState(uint16(cart))
+	// 官服 escort6：接镖 2 分 34 秒后整组（0x2A + 6 条 0x2F）重发过一次，
+	// 与 0x86 同时重发，应该是为了让客户端在新地图重建队友。
+	if work == escortWorkNPC {
+		c.sendEscortParty()
+	}
 }
 
 // handleEscortStart40 处理 C→S 0x40 —— 按工作类型下发档位表。
@@ -439,6 +496,11 @@ func handleEscortPick43(c *Conn, args []byte) {
 		initialCart = 0
 	}
 	c.broadcastEscortState(initialCart)
+	// 护送（04）：官服在 0x86 之后 179ms 发 0x2A、再 232ms 连发 6 条 0x2F。
+	// 0x86 只让客户端弹提示文字，实体要靠组队帧带出来。
+	if workType == escortWorkNPC {
+		c.sendEscortParty()
+	}
 	c.log.Infof("[#%d] 接镖：类型 %d 档位 %d 报酬 %d 镖车 %04X 目的地 %d 金钱 %d",
 		c.id, workType, tierIndex+1, reward, cart, destMap, money)
 }
