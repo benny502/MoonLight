@@ -189,11 +189,21 @@ func TestEscortPick43NPCSendsParty(t *testing.T) {
 
 	handleEscortPick43(c, []byte{escortWorkNPC, 0xB8, 0x0B, 0, 0, 0x69, 0, 0, 0, 0xA3})
 
-	if len(framesByCmd(sock, cmdEscortCart4C)) != 1 {
+	// 护送类 0x4C/0x86 必须带客户端任务表里的认单号，否则物品名为空且不认单。
+	want, _ := escortRouteFor(escortWorkNPC, 2804, escortTierIndex(escortWorkNPC, 3000))
+	cs := framesByCmd(sock, cmdEscortCart4C)
+	if len(cs) != 1 {
 		t.Fatal("护送接镖应回 0x4C")
 	}
-	if len(framesByCmd(sock, cmdEscortState86)) != 1 {
+	if got := binary.LittleEndian.Uint16(cs[0][0:2]); got != want {
+		t.Fatalf("护送 0x4C 应带认单号 %04X，实际 %04X", want, got)
+	}
+	ss := framesByCmd(sock, cmdEscortState86)
+	if len(ss) != 1 {
 		t.Fatal("护送接镖应回 0x86")
+	}
+	if got := binary.LittleEndian.Uint16(ss[0][4:6]); got != want {
+		t.Fatalf("护送 0x86 应带认单号 %04X，实际 %04X", want, got)
 	}
 
 	groups := framesByCmd(sock, cmdEscortParty2A)
@@ -344,17 +354,18 @@ func TestEscortRouteTablePerTier(t *testing.T) {
 				// 档位表里有重复报酬时按首次命中，跳过后面的同值档
 				gotTier := escortTierIndex(workType, reward)
 				exp := routes[gotTier]
+				wantCart := exp.cart
 				if got := c.evState.Attrs[attrEscortDestMap]; got != exp.dest {
 					t.Errorf("地图 %d 类型 %d 档 %d 目的地应 %d，实际 %d", from, workType, tier+1, exp.dest, got)
 				}
-				if got := uint16(c.evState.Attrs[attrEscortCart]); got != exp.cart {
-					t.Errorf("地图 %d 类型 %d 档 %d 镖车应 %04X，实际 %04X", from, workType, tier+1, exp.cart, got)
+				if got := uint16(c.evState.Attrs[attrEscortCart]); got != wantCart {
+					t.Errorf("地图 %d 类型 %d 档 %d 下发号应 %04X，实际 %04X", from, workType, tier+1, wantCart, got)
 				}
 				frames := framesByCmd(sock, cmdEscortCart4C)
-				if len(frames) != 1 || binary.LittleEndian.Uint16(frames[0][0:2]) != exp.cart {
-					t.Errorf("地图 %d 类型 %d 档 %d 0x4C 应带 %04X，实际 % X", from, workType, tier+1, exp.cart, frames)
+				if len(frames) != 1 || binary.LittleEndian.Uint16(frames[0][0:2]) != wantCart {
+					t.Errorf("地图 %d 类型 %d 档 %d 0x4C 应带 %04X，实际 % X", from, workType, tier+1, wantCart, frames)
 				}
-				wantScan := exp.cart
+				wantScan := wantCart
 				if workType == escortWorkParcel { // 包裹接镖当场仍回 cart=0
 					wantScan = 0
 				}
@@ -372,33 +383,27 @@ func TestEscortRouteTablePerTier(t *testing.T) {
 // 否则客户端会按载荷模板生成镖车而不是护送 NPC。
 // 下面这份名单是从客户端表里导出的全部护送记录号（少婦/富豪/官紳，含京城↔四地、四地互送、揚州→京城）。
 var escortNPCCartTable = map[uint16]string{
-	0xBCCA: "西夏到大理的少婦", 0xBCCB: "西夏到華山的少婦", 0xBCCC: "西夏到衡山的少婦",
-	0xBCCD: "大理到西夏的少婦", 0xBCCE: "大理到華山的少婦", 0xBCCF: "大理到衡山的少婦",
-	0xBCD0: "華山到大理的少婦", 0xBCD1: "華山到西夏的少婦", 0xBCD2: "華山到衡山的少婦",
-	0xBCD3: "衡山到大理的少婦", 0xBCD4: "衡山到西夏的少婦", 0xBCD5: "衡山到華山的少婦",
-	0xBCD6: "西夏到大理的富豪", 0xBCD7: "西夏到華山的富豪", 0xBCD8: "西夏到衡山的富豪",
-	0xBCD9: "大理到西夏的富豪", 0xBCDA: "大理到華山的富豪", 0xBCDB: "大理到衡山的富豪",
-	0xBCDC: "華山到大理的富豪", 0xBCDD: "華山到西夏的富豪", 0xBCDE: "華山到衡山的富豪",
-	0xBCDF: "衡山到大理的富豪", 0xBCE0: "衡山到西夏的富豪", 0xBCE1: "衡山到華山的富豪",
-	0xBCE2: "西夏到大理的官紳", 0xBCE3: "西夏到華山的官紳", 0xBCE4: "西夏到衡山的官紳",
-	0xBCE5: "大理到西夏的官紳", 0xBCE6: "大理到華山的官紳", 0xBCE7: "大理到衡山的官紳",
-	0xBCE8: "華山到大理的官紳", 0xBCE9: "華山到西夏的官紳", 0xBCEA: "華山到衡山的官紳",
-	0xBCEB: "衡山到大理的官紳", 0xBCEC: "衡山到西夏的官紳", 0xBCED: "衡山到華山的官紳",
-	0xBD83: "西夏到大理的官紳", 0xBD84: "西夏到華山的官紳", 0xBD85: "西夏到衡山的官紳",
-	0xBD86: "大理到華山的官紳", 0xBD87: "大理到衡山的官紳", 0xBD88: "大理到西夏的官紳",
-	0xBDD2: "京城到華山的官紳", 0xBDD3: "京城到衡山的官紳", 0xBDD4: "京城到西夏的官紳",
-	0xBDD5: "京城到大理的官紳", 0xBDD6: "華山到京城的官紳", 0xBDD7: "衡山到京城的官紳",
-	0xBDD8: "西夏到京城的官紳", 0xBDD9: "大理到京城的官紳", 0xBDDA: "華山到西夏的官紳",
-	0xBDDB: "華山到大理的官紳", 0xBDDC: "華山到衡山的官紳", 0xBDDD: "衡山到西夏的官紳",
-	0xBDDE: "衡山到大理的官紳", 0xBDDF: "衡山到華山的官紳", 0xBDE0: "京城到華山的官紳",
-	0xBDE1: "京城到衡山的官紳", 0xBDE2: "京城到西夏的官紳", 0xBDE3: "京城到大理的官紳",
-	0xBDE4: "華山到京城的官紳", 0xBDE5: "衡山到京城的官紳", 0xBDE6: "西夏到京城的官紳",
-	0xBDE7: "大理到京城的官紳", 0xBDE8: "京城到華山的富豪", 0xBDE9: "京城到衡山的富豪",
-	0xBDEA: "京城到西夏的富豪", 0xBDEB: "京城到大理的富豪", 0xBDEC: "華山到京城的富豪",
-	0xBDED: "衡山到京城的富豪", 0xBDEE: "西夏到京城的富豪", 0xBDEF: "大理到京城的富豪",
-	0xBDF0: "京城到華山的少婦", 0xBDF1: "京城到衡山的少婦", 0xBDF2: "京城到西夏的少婦",
-	0xBDF3: "京城到大理的少婦", 0xBDF4: "華山到京城的少婦", 0xBDF5: "衡山到京城的少婦",
-	0xBDF6: "西夏到京城的少婦", 0xBDF7: "大理到京城的少婦", 0xBEAC: "揚州到京城的官紳",
+	// 官紳：四地互送（C804~C809）+ 京城↔四地两套（C853~C868）
+	0xC804: "西夏到大理的官紳", 0xC805: "西夏到華山的官紳", 0xC806: "西夏到衡山的官紳",
+	0xC807: "大理到華山的官紳", 0xC808: "大理到衡山的官紳", 0xC809: "大理到西夏的官紳",
+	0xC853: "京城到華山的官紳", 0xC854: "京城到衡山的官紳", 0xC855: "京城到西夏的官紳",
+	0xC856: "京城到大理的官紳", 0xC857: "華山到京城的官紳", 0xC858: "衡山到京城的官紳",
+	0xC859: "西夏到京城的官紳", 0xC85A: "大理到京城的官紳", 0xC85B: "華山到西夏的官紳",
+	0xC85C: "華山到大理的官紳", 0xC85D: "華山到衡山的官紳", 0xC85E: "衡山到西夏的官紳",
+	0xC85F: "衡山到大理的官紳", 0xC860: "衡山到華山的官紳", 0xC861: "京城到華山的官紳",
+	0xC862: "京城到衡山的官紳", 0xC863: "京城到西夏的官紳", 0xC864: "京城到大理的官紳",
+	0xC865: "華山到京城的官紳", 0xC866: "衡山到京城的官紳", 0xC867: "西夏到京城的官紳",
+	0xC868: "大理到京城的官紳",
+	// 富豪：只有京城↔四地
+	0xC869: "京城到華山的富豪", 0xC86A: "京城到衡山的富豪", 0xC86B: "京城到西夏的富豪",
+	0xC86C: "京城到大理的富豪", 0xC86D: "華山到京城的富豪", 0xC86E: "衡山到京城的富豪",
+	0xC86F: "西夏到京城的富豪", 0xC870: "大理到京城的富豪",
+	// 少婦：只有京城↔四地
+	0xC871: "京城到華山的少婦", 0xC872: "京城到衡山的少婦", 0xC873: "京城到西夏的少婦",
+	0xC874: "京城到大理的少婦", 0xC875: "華山到京城的少婦", 0xC876: "衡山到京城的少婦",
+	0xC877: "西夏到京城的少婦", 0xC878: "大理到京城的少婦",
+	// 揚州：只有到京城
+	0xC92D: "揚州到京城的官紳",
 }
 
 func TestEscortNPCCartsAreInClientTable(t *testing.T) {
@@ -454,6 +459,52 @@ func TestEscortNPCWrongDestMap(t *testing.T) {
 
 	if c.moneyNow != 100 {
 		t.Fatal("错误目的地不应结算")
+	}
+}
+
+// 重登恢复：登录后首次落地要把 0x4C 一起重放（客户端靠它重建「运镖进行中」），
+// 包裹类的 0x86 必须发 0 才会被画成包裹而不是镖车；之后换图只补 0x86。
+func TestEscortResumeOnLogin(t *testing.T) {
+	c, sock, done := escortTestConn(t)
+	defer done()
+
+	c.evState.Attrs[attrEscortWork] = escortWorkParcel
+	c.evState.Attrs[attrEscortCart] = 0xB80A
+	c.evState.Attrs[attrEscortDestMap] = 2804
+	c.moneyNow = 5120545
+	c.evState.Attrs["金钱"] = 5120545
+
+	c.sendSceneEntry(3302, 510, 1070, 0x05)
+
+	carts := framesByCmd(sock, cmdEscortCart4C)
+	if len(carts) != 1 {
+		t.Fatalf("重登首次落地应重放 1 帧 0x4C，实际 %d", len(carts))
+	}
+	if got := binary.LittleEndian.Uint16(carts[0][0:2]); got != 0xB80A {
+		t.Fatalf("0x4C 镖车应为 B80A，实际 %04X", got)
+	}
+	if carts[0][4] != 0x20 {
+		t.Fatalf("0x4C[4] 应为 0x20，实际 %02X", carts[0][4])
+	}
+	if got := binary.LittleEndian.Uint32(carts[0][5:9]); got != 5120545 {
+		t.Fatalf("0x4C 金钱应为 5120545，实际 %d", got)
+	}
+	states := framesByCmd(sock, cmdEscortState86)
+	if len(states) != 1 || binary.LittleEndian.Uint16(states[0][4:6]) != 0 {
+		t.Fatalf("包裹类重登 0x86 应发 0，实际 % X", states)
+	}
+
+	// 第二次落地（换图）：不再发 0x4C，0x86 带真实镖车号（与官服一致）。
+	c.sendSceneEntry(2804, 584, 530, 0x07)
+	if n := len(framesByCmd(sock, cmdEscortCart4C)); n != 1 {
+		t.Fatalf("换图不该重复 0x4C，实际共 %d 帧", n)
+	}
+	states = framesByCmd(sock, cmdEscortState86)
+	if len(states) != 2 {
+		t.Fatalf("换图应补 1 帧 0x86，实际共 %d 帧", len(states))
+	}
+	if got := binary.LittleEndian.Uint16(states[1][4:6]); got != 0xB80A {
+		t.Fatalf("换图 0x86 应带真实镖车 B80A，实际 %04X", got)
 	}
 }
 

@@ -150,20 +150,23 @@ func (c *Conn) runEvent(ent uint32) { c.runEventOn(eventMapDefault, ent) }
 
 // buildSkill70 构造 S→C 0x70 武学面板更新包（12 字节）。
 //
-// 客户端 handler FUN_0067a600 的读法（已反编译坐实）：
+// 客户端 handler FUN_0067a600 的读法（反汇编坐实）：
 //
-//	u16 @0 → 全局 DAT+0x52（含义待定，先填技能 id，实测不对再改）
-//	u16 @2 → 全局 DAT+0x4a（含义待定，先填 0）
+//	u16 @0 → 玩家 +0x52 = 当前学点（与 0x7B attr 0x28 同一字段，FUN_007fe004 case 0x28）
+//	u16 @2 → 玩家 +0x4a = 当前精（与 0x7B attr 0x16 同一字段，FUN_007fe004 case 0x16）
 //	u16 @4 → 技能 id（8001~8015=基本技能，其它=进阶表 50 项×9 字节）
 //	u16 @6 → 等级
 //	u32 @8 → 熟练度
 //
+// ⚠️ @0/@2 不是填充位，而是覆盖写入客户端全局角色对象：@2 填 0 会把当前精清零
+// （2026-12-14 小游戏「精被扣光」的直接原因），@0 填技能 id 会把学点改成技能号。
+// 调用方必须传服务端当前的学点与精（用 skill70PanelState 取）。
+//
 // 技能 id 与 `武学系数.csv` 的 ID 一致（师傅.csv 的「武功代码」就是它）。
-func buildSkill70(skillID uint16, level uint16, exp uint32) []byte {
-	a, b := skillID, uint16(0)
+func buildSkill70(skillID, study, jing, level uint16, exp uint32) []byte {
 	p := make([]byte, 12)
-	p[0], p[1] = byte(a), byte(a>>8)
-	p[2], p[3] = byte(b), byte(b>>8)
+	p[0], p[1] = byte(study), byte(study>>8)
+	p[2], p[3] = byte(jing), byte(jing>>8)
 	p[4], p[5] = byte(skillID), byte(skillID>>8)
 	p[6], p[7] = byte(level), byte(level>>8)
 	p[8] = byte(exp)
@@ -171,6 +174,29 @@ func buildSkill70(skillID uint16, level uint16, exp uint32) []byte {
 	p[10] = byte(exp >> 16)
 	p[11] = byte(exp >> 24)
 	return p
+}
+
+// skill70PanelState 取 0x70 前两个字段要回填的当前学点与当前精。
+//
+// 客户端 FUN_0067a600 直接把它们写进 +0x52 / +0x4a，所以每次发 0x70 都必须带真实值，
+// 否则一次刷新就会把客户端面板的学点或精改错。两项客户端的字段都是 u16，这里夹住。
+func (c *Conn) skill70PanelState() (study, jing uint16) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.vitalsLocked() // 顺带保证 evState 非空
+	study = clampU16(studyPointsOf(c.evState.Attrs))
+	jing = clampU16(v.Jing)
+	return study, jing
+}
+
+func clampU16(v int) uint16 {
+	if v < 0 {
+		return 0
+	}
+	if v > 0xffff {
+		return 0xffff
+	}
+	return uint16(v)
 }
 
 // handleLearn5E 处理 C→S 0x5E —— 消点（向师傅学武 / 投入学习点数）。
@@ -534,7 +560,9 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	// 押镖途中每次落地官服都紧跟一帧 0x86(镖车)：官服 escort6 抓包里 9 次换图，
 	// 每次 0x08 后同毫秒都有一条 0x86 带同一个镖车号。客户端靠它把镖车/NPC
 	// 带到新地图并继续跟随，漏发就会「人过去了，镖车留在上一张图」。
-	c.resendEscort86()
+	// 登录后第一次落地还要额外重放 0x4C，否则客户端本地没有「运镖进行中」，
+	// 任务栏空白、交镖入口不出现（见 syncEscortOnScene）。
+	c.syncEscortOnScene()
 
 	// 进地图补发地上物品（私服 `进地图发地上物品封包`）：
 	// 落地序列（0x31 场景就绪）之后才能画地面物件，所以放最后。
@@ -784,6 +812,26 @@ func handleClick6B(c *Conn, args []byte) {
 		return
 	}
 
+	// 5100（灵鹫宫前院）页 0 是客户端踩点自动触发页：表里 type=1，按表回
+	// 选项 4 后客户端关框又踩回页 18，形成无限循环（jyserver.log
+	// 21:40 / 21:55 / 22:28 三次复现）。官服 2026-12-15 抓包
+	// （official_sect_20261215.pcap 95.286s）对 5100/0 固定回
+	// `7D 00 00 00 00`（页 0 + 选项 0「離開」），本服照此规避。
+	//
+	// 页 18 不再拦：官服同批抓包 95.197s 对 5100/18 回**空载荷** `7D len=0`，
+	// 与通用 type=0 探针分支一致。私服 JYPanda 把 18/0 一起回 4 字节是私服
+	// 行为，不照搬。页 0 这一页事件本身无副作用，故不执行事件表、也不发
+	// 0x7B 刷新。
+	if req.MapID == 5100 && req.PageID == 0 {
+		c.log.Infof("[#%d] 0x6B 5100 自动触发页=0 → 回 0x7D 00 00 00 00（页0+选项0，跳过事件与候选页探测）",
+			c.id)
+		c.sendAck82(0x09)
+		if err := c.send(cmdMenuAck7D, buildPage7D(0, []uint16{0})); err != nil {
+			c.log.Errorf("[#%d] 回 0x7D 失败: %v", c.id, err)
+		}
+		return
+	}
+
 	// 页 ID 永远是客户端请求的那一页，服务端不改写对话树。
 	// 对话树由客户端本地持有物列表决定 —— 拜师标记 50505 通过 0x77 入包 /
 	// 0x1E 物品区在付款当场与重登时写入，客户端自己会发已付费树的页4/页5 请求。
@@ -812,9 +860,25 @@ func handleClick6B(c *Conn, args []byte) {
 	// 「紛爭連連」；改回零选项后客户端按自己的对话树跳到正确拜师页（用户实测通过）。
 	// 三条数据自证：2400/70 type=0 → 官服回 len=0；2400/5 type=1 → `05 00 06 00`；
 	// 1311/6 type=3 → `[8,9,10]`，全部吻合。
+	// 事件表没有这一页时，私服默认回 1 个选项（见上方原文）。但有一类
+	// **踩点自动触发页**必须回零选项：客户端走到门口/事件区会自己发 page=0 的
+	// 0x6B（层级 -1、列表带一个候选），玩家并没有打开任何菜单。若照默认值回
+	// 一个选项，客户端就把候选渲染成菜单 → 关框 → 原地再踩 → 再发，无限循环，
+	// 走路与换图帧永远发不出来（2026-12-15 jyserver.log 00:17:46~53 实测：
+	// 灵鹫宫 5101 页0 列表[156]，坐标卡在 (2916,2978) 反复关开框）。
+	// 私服 JYPanda 对这种自动页回 `7D <事件值>`（只有页 ID、零选项），客户端
+	// 收到即关框继续走路。判据：页 0 且事件表无此项 —— 5100 的 0/18 两页已在
+	// 上面单独拦截，这里补上其余地图的页 0 踩点。
+	tableMiss := false
 	nOpts := 1 // 事件表没有这一页时的默认值（私服「默认回 1 个」）
 	if e, ok := eventByID(req.MapID, uint32(req.PageID)); ok {
 		nOpts = e.Type
+	} else {
+		tableMiss = true
+	}
+	gateProbe := tableMiss && req.PageID == 0
+	if gateProbe {
+		nOpts = 0
 	}
 	opts := lastNOptions(req.List, nOpts)
 
@@ -832,7 +896,7 @@ func handleClick6B(c *Conn, args []byte) {
 	//
 	// 私服此处发的是「页ID + 零选项」，官服发真空包；两者同进 0x647F64 的
 	// 「选项数==0」分支，本服取官服形式（已实测通过）。
-	probe := nOpts == 0 && len(req.List) > 0
+	probe := nOpts == 0 && len(req.List) > 0 && !gateProbe
 	// ⚠️ 绝不能给空选项兜底 [1,1]（2026-12-05 18:30 官服 L1 定案，文档72 §36）。
 	// 官服在「不需要」这类选页事件（层级0、列表空）回的 0x7D 只有页ID：
 	//   C→S 0x6B 页31(49) 层级0 列表=[] → S→C 0x7D len=2 payload=31 00
@@ -855,7 +919,10 @@ func handleClick6B(c *Conn, args []byte) {
 	// 事件被守卫/前置条件挡下时，私服回 `F5 B3 07 00 7D <事件值>`——只有页 ID、
 	// 零选项，客户端收到就关框（文档72 §36）。本服原先仍原样回显选项，
 	// 玩家点了会看到对话框重绘一遍，误以为事件又触发了。
-	if !c.execClickEvent(req.MapID, req.PageID) {
+	// 探针页官服只回空 0x7D，不执行事件、不发 0x7B 金钱刷新
+	// （official_sect_20261215.pcap 95.197s 5100/18、60.110s 5101/141 实证）。
+	// 事件表里 type=0 的行结果列全为空，跳过没有副作用。
+	if !probe && !c.execClickEvent(req.MapID, req.PageID) {
 		// 守卫/前置条件挡下：私服发 `7D 事件值16`（只有页 ID、零选项）后直接返回，
 		// 客户端据此关框。这条不是探针页，不能回空载荷 —— 否则客户端会去试候选页。
 		opts = nil
@@ -863,7 +930,15 @@ func handleClick6B(c *Conn, args []byte) {
 	}
 
 	var page7D []byte
-	if probe {
+	if gateProbe {
+		// 踩点自动触发页：必须和 5100 的 0/18 规避回**同一个包** —— 页0 + 选项0
+		// 「離開」（4 字节 `00 00 00 00`）。上一版回「页0 + 零选项」（2 字节
+		// `00 00`），客户端不认，继续发 0x24 05 01/02 + 0x6B 探测，原地打转。
+		// 只有给出明确的「離開」选项，客户端才关框、继续走路触发换图。
+		page7D = buildPage7D(0, []uint16{0})
+		c.log.Infof("[#%d] 门口踩点页 map=%d 页=%d → 回 7D 00 00 00 00（页0+选项0 離開）",
+			c.id, req.MapID, req.PageID)
+	} else if probe {
 		// 空载荷 0x7D：不告诉客户端「下一页是谁」，由它自己按对话树挑。
 		page7D = nil
 		c.log.Infof("[#%d] 分支页 map=%d 页=%d（奖励数 0）→ 回空载荷 0x7D，由客户端自选候选页",
@@ -980,12 +1055,26 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) bool {
 
 	// 同上：事件引擎写 st 的 5 张 map，必须在 c.mu 内执行；
 	// 顺带把「回写金钱」放进同一锁段，避免中间被 tick 插入读到半更新状态。
+	var derived []jyevents.Change
 	c.mu.Lock()
 	text, changes, executed := applyEventResult(st, e)
 	if !executed {
 		c.mu.Unlock()
 		c.log.Infof("[#%d] 执行事件 map=%d 页=%d → %s", c.id, mapID, pageID, text)
 		return false
+	}
+	// 门技累计经验（属:门技:N）换算出的面板等级/熟练度要写回账本并落库，
+	// 否则本次会话显示正确、重登后 0x1E 模板又把面板冲回 0/0。
+	for _, ch := range changes {
+		if ch.Domain == "attr" && !ch.Delete && (ch.Key == "门技" || ch.Key == "門技") {
+			level, prof := doorSkillPanelAttrs(ch.Val)
+			st.Attrs["门技等级"] = level
+			st.Attrs["门技熟练度"] = prof
+			derived = append(derived,
+				jyevents.Change{Domain: "attr", Key: "门技等级", Val: level},
+				jyevents.Change{Domain: "attr", Key: "门技熟练度", Val: prof},
+			)
+		}
 	}
 	if v, ok := st.Attrs["金钱"]; ok {
 		c.moneyNow = v
@@ -1011,13 +1100,41 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) bool {
 	}
 	c.mu.Unlock()
 
+	if len(derived) > 0 {
+		changes = append(changes, derived...)
+	}
+
 	// 同一次事件里的标记/物品/属性分别落到各自保存入口，不做全量覆盖。
 	c.saveEventChanges(changes)
 
 	c.log.Infof("[#%d] 执行事件 map=%d 页=%d → %s（余 %d 两）", c.id, mapID, pageID, text, money)
 	// 私服真机顺序：选页事件先来一条 0x7B（客户端靠它刷新金钱显示），
 	// 再走 0x14 sub=08 的持有物变更（金钱/标记），最后是事件文本。
-	_ = c.sendAttrRefresh(map[string]int{"金钱": money})
+	//
+	// 加入门派事件（如 5101/55）还要当场刷新角色属性栏的门派/师承：
+	// 私服 事件程序.ecode:563/574 在写 school/master 后立刻发 0x7B 0x41/0x42；
+	// 官服 FUN_007fe004 同样把这两个 id 写进客户端门派(u8)/师承(u32)字段。
+	// 只挑这两个键，避免把原本「仅金钱」的路径扩大到其它属性。
+	attrRefresh := map[string]int{"金钱": money}
+	for _, ch := range changes {
+		if ch.Domain != "attr" || ch.Delete {
+			continue
+		}
+		if ch.Key == "门派" || ch.Key == "門派" || ch.Key == "师承" || ch.Key == "師承" ||
+			ch.Key == "门技等级" || ch.Key == "門技等級" ||
+			ch.Key == "门技熟练度" || ch.Key == "門技熟練度" {
+			attrRefresh[ch.Key] = ch.Val
+		}
+		// 门技走的是同一份私服事件执行器的 加门技：账本 Attrs["门技"] 是累计经验，
+		// 面板显示的是换算后的等级/熟练度，分别走 0x7B 0x49/0x4A。
+		// 账本值本身保持原样，不下发成 attr id。
+		if ch.Key == "门技" || ch.Key == "門技" {
+			level, prof := doorSkillPanelAttrs(ch.Val)
+			attrRefresh["门技等级"] = level
+			attrRefresh["门技熟练度"] = prof
+		}
+	}
+	_ = c.sendAttrRefresh(attrRefresh)
 	// 官服真帧顺序（pay_snapshot.log 18:06:02）：
 	//   0x7B 金钱 → 0x77 标记入包 → 0x7D 对话页。
 	// 50505 这类有 L1 证据的标记走 0x77 物品入包，客户端据此当场翻对话树；
@@ -1108,6 +1225,43 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) bool {
 			c.log.Infof("[#%d] 事件物品入包 %d ×%d —— %s", c.id, op.id, op.count, bagReopenHint)
 		}
 		c.log.Infof("[#%d] 事件物品入包：item=%d ×%d 耐久=%d", c.id, op.id, op.count, op.dura)
+	}
+
+	// 新增武功要当场下发已学武学整表（0xAA/0x70）。
+	// 依据 docs/技能系统.md §6：「sendSkillList 在登录时调用，也在拜师新增武功后调用；
+	// 消点后不调用」——加入门派事件（如 5101/55 写 武功:3600:1 / 3604:1）属于新增场景，
+	// 客户端靠这张表把门派武功加进武学面板与消点窗口（0 级也要显示）。
+	// 消点路径（handleLearn5E）靠 0x68 自己回显、不能调本帧，两者不要混。
+	// 这里放在所有物品/标记帧之后：saveEventChanges 已落库，sendSkillList 能读到新等级。
+	hasNewSkill := false
+	for _, ch := range changes {
+		if ch.Domain == "skill" {
+			hasNewSkill = true
+			break
+		}
+	}
+	if hasNewSkill {
+		// 官服 2026-12-15 拜师抓包（official_sect_20261215.pcap，5101/55）：
+		// 在 0x7B 门派/师承/门技之后、0x7D 对话页之前，对每门新武功单发一帧
+		// S→C 0x80 = <u16 武功><u16 等级><u32 熟练度>，样本两门熟练度均为 1。
+		// 0x68 是「消点回执」（官服拜师全程没有），此前按私服 辅助.ecode 发 0x68
+		// 虽能触发读条动画，但协议不符；改发官服 0x80。
+		for _, ch := range changes {
+			if ch.Domain != "skill" || ch.Delete || ch.Val <= 0 {
+				continue
+			}
+			skillID, err := strconv.Atoi(ch.Key)
+			if err != nil {
+				continue
+			}
+			row := skillRow{ID: uint16(skillID), Level: uint16(ch.Val), Exp: 1}
+			if err := c.send(cmdSkillOne80, buildSkillListAA([]skillRow{row})); err != nil {
+				c.log.Errorf("[#%d] 新增武功 0x80 帧发送失败: %v", c.id, err)
+			}
+			c.log.Debugf("[#%d] 新增武功 %d 级%d → 0x80（熟练度1）",
+				c.id, skillID, ch.Val)
+		}
+		c.sendSkillList()
 	}
 
 	// 2026-12-09 用户定案：事件匹配/执行结果只在日志里记，不再发系统文本给玩家。
@@ -1291,6 +1445,9 @@ func handleReady(c *Conn, args []byte) {
 	// 是「新绝对值 − 登录时记住的旧值」，基准错了第一次击杀就弹天文数字
 	// （用户实测「得到学点 44756」= 52768 − 模板基准 8012）。见 attrsend.go。
 	c.sendLoginScoreBurst()
+	// 门技面板（0x49/0x4A）不在 0x1E 模板里维护，重登必须靠 0x7B 补回，
+	// 否则灵鹫宫「定性」等门派技能会显示 0/0。
+	c.sendLoginDoorSkill()
 	// 存档已有标记要同步给客户端：客户端本地标记重登即空，不发就会走付款分支
 	// （paidMarkOf 只在账本侧拦扣钱，改不了客户端对话树）。见 sendLoginMarks。
 	c.sendLoginMarks()
@@ -1364,6 +1521,7 @@ func handleClientInit(c *Conn, args []byte) {
 	// 服务端从未下发过的旧值）。等客户端回报"初始化完成"再推一次绝对值，
 	// 才能保证之后第一次击杀的差值等于本次真实增量。
 	c.sendLoginScoreBurst()
+	c.sendLoginDoorSkill()
 }
 
 // buildCharPayload 用当前客户端的 1413 字节新布局构造 0x1E 载荷。
@@ -1444,6 +1602,15 @@ func (c *Conn) sendCharData() {
 		// 外观：头像/造型/生日/性别，同样是建角时存下来的。
 		// 不写这一段，客户端就按模板默认值显示成男角色（2026-12-08 实测问题）。
 		for _, k := range appearanceAttrKeys {
+			if v, ok := st.Attrs[k]; ok {
+				attrPatch[k] = v
+			}
+		}
+		// 门派/师承：加入门派事件写入 school/master 后（如灵鹫宫 5101/55），
+		// 必须随 0x1E 下发，角色面板的门派/师承栏才会显示真实值。
+		// 这是重登级别的下发——0x1E 是登录期一次性帧，中途不能重发（会崩客户端），
+		// 所以当场不刷面板，重登后正确。与武馆拜师标记 50505 的对话树翻转无关。
+		for _, k := range []string{"门派", "师承"} {
 			if v, ok := st.Attrs[k]; ok {
 				attrPatch[k] = v
 			}

@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
+
+	"jyserver/internal/jyevents"
 )
 
 // TestBuildSkillListAA 对齐客户端 FUN_0066226c 的读法：
@@ -90,5 +93,41 @@ func TestSplitSkillRowsNilState(t *testing.T) {
 	basics, advanced, skipped := splitSkillRows(nil, nil, nil)
 	if len(basics) != 0 || len(advanced) != 0 || len(skipped) != 0 {
 		t.Fatalf("空状态应全空，实际 %v / %v / %v", basics, advanced, skipped)
+	}
+}
+
+// TestSendSkillList70CarriesStudyAndJing 登录/学武整表里的 0x70 必须把 @0 填当前学点、
+// @2 填当前精：客户端 FUN_0067a600 会覆盖写入 +0x52（学点）与 +0x4a（当前精），
+// 以前填技能 id 和 0，会把客户端学点改成技能号、把精清零。
+func TestSendSkillList70CarriesStudyAndJing(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	cfg = defaultServerConfig()
+	setup.tables = nil // 不查表即所有键都视为有效武学
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock, evState: jyevents.NewState()}
+	c.evState.Skills[8006] = 3
+	c.evState.Attrs[skillExpKey(8006)] = 12
+	c.evState.Attrs[attrStudyPoints] = 45678
+	c.evState.Attrs[kVitJingMax] = 500
+	c.evState.Attrs[kVitJing] = 234
+
+	c.sendSkillList()
+
+	frames := framesByCmd(sock, 0x70)
+	if len(frames) != 1 {
+		t.Fatalf("应发 1 帧 0x70，实际 %d", len(frames))
+	}
+	f := frames[0]
+	want := buildSkill70(8006, 45678, 234, 3, 12)
+	if string(f) != string(want) {
+		t.Fatalf("0x70 载荷应为 % X，实际 % X", want, f)
+	}
+	if got := int(binary.LittleEndian.Uint16(f[0:2])); got != 45678 {
+		t.Fatalf("0x70 @0 应为当前学点 45678，实际 %d", got)
+	}
+	if got := int(binary.LittleEndian.Uint16(f[2:4])); got != 234 {
+		t.Fatalf("0x70 @2 应为当前精 234，实际 %d", got)
 	}
 }

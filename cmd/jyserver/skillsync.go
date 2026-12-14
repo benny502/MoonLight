@@ -177,8 +177,10 @@ func (c *Conn) sendSkillList() {
 			c.log.Errorf("[#%d] 发 0xAA 武学列表失败: %v", c.id, err)
 		}
 	}
+	// 0x70 的 @0/@2 会被客户端直接写进学点/精字段，必须带当前真实值。
+	study, jing := c.skill70PanelState()
 	for _, r := range basics {
-		if err := c.send(0x70, buildSkill70(r.ID, r.Level, r.Exp)); err != nil {
+		if err := c.send(0x70, buildSkill70(r.ID, study, jing, r.Level, r.Exp)); err != nil {
 			c.log.Errorf("[#%d] 发 0x70 技能 %d 失败: %v", c.id, r.ID, err)
 			break
 		}

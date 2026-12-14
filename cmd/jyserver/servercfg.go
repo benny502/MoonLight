@@ -143,6 +143,7 @@ type serverConfig struct {
 	// 只把入口预留好；实测后填 config.ini 即可，不用改代码。
 	StartJing, StartQi, StartShen int // 新角色登录时的当前值（0 = 用上限；调试用）
 	CostMoveJing                  int // 每次 0x06 移动报点扣精
+	CostMiniGameJing              int // 每次 C→S 0x6E 月影舞步小游戏成功扣精（用户定案暂定 10）
 	CostLearnJing                 int // 每投 1 点学点扣精（fixed 模型）
 	CostLearnShen                 int // 每投 1 点学点扣神（fixed 模型，官服实测 0）
 	// 消点扣精模型：
@@ -316,6 +317,10 @@ func defaultServerConfig() serverConfig {
 		RestFee:       10,
 		ItemUseCheck:  false,
 		ItemRefresh1B: true,
+		// 0x6E 月影舞步小游戏：客户端在本地把精扣到见底且不上报消耗量，
+		// 服务端必须自己扣一次并回 0x7B 绝对值，否则面板停在错误值。
+		// 用户 2026-12-14 定案：暂定每次成功 -10（官服真值未取证）。
+		CostMiniGameJing: 10,
 		// 扣精规则未实测 → 默认 0，行为与之前完全一致（不猜数值）。
 		EquipReplyMode:   "6e", // 真服实测：0x61 后回 0x6E + 上行 3 字节回声
 		EquipLoginResend: true, // 登录逐槽补发装备表（真服靠 0x1E，Go 服走 0x6E）
@@ -600,6 +605,10 @@ func applyConfig(data []byte) {
 		case strings.EqualFold(string(key), "cost_move_jing"):
 			if n, ok := parseNonNeg(val); ok {
 				cfg.CostMoveJing = n
+			}
+		case strings.EqualFold(string(key), "cost_minigame_jing"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.CostMiniGameJing = n
 			}
 		case strings.EqualFold(string(key), "cost_learn_jing"):
 			if n, ok := parseNonNeg(val); ok {
@@ -1027,7 +1036,7 @@ func describeConfig() string {
 	}
 	return fmt.Sprintf("日志 %s / 伤害公式 绝对伤害(普攻加算 P×0.44 / 特技乘算 P×0.44×W×gL×gC / 压制封顶1 / 劣势R^0.2) / 打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
 		" / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
-		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
+		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 小游戏%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d，阈值 %d%% 实测表 %v）"+
 		" / 修炼内功 %s（每次 +%d 熟练度，-%d 内力）"+
 		" / 主动进战斗 %v（刷怪表 %v，场景eid优先 %v，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s，敌人受击 hp %d/%d击） / 来源 %s",
@@ -1036,7 +1045,7 @@ func describeConfig() string {
 		cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
 		cfg.StartJing, cfg.StartQi, cfg.StartShen,
-		cfg.CostMoveJing, cfg.CostLearnJing, cfg.CostLearnShen, learnJingText(),
+		cfg.CostMoveJing, cfg.CostMiniGameJing, cfg.CostLearnJing, cfg.CostLearnShen, learnJingText(),
 		cfg.CostAttackJing, cfg.CostAttackQi, cfg.CostAttackShen,
 		cfg.EquipReplyMode, cfg.EquipLoginResend,
 		cfg.LearnCapSync, cfg.LearnCapSkill,

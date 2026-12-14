@@ -115,6 +115,18 @@ var attrSlots = map[string]attrSlot{
 	"性别":  {720, 1, false},
 	"生日月": {724, 1, false},
 	"生日日": {723, 1, false},
+
+	// 门派/师承：加入门派事件（如灵鹫宫 5101/55）写入 school/master 后，登录 0x1E
+	// 必须带上这两个字段，角色面板的门派/师承栏才会显示真实值——否则重登后仍是「无」。
+	// 与武馆拜师（标记 50505，面板保持无、靠 0x77 翻对话树）是两条独立链路，勿混。
+	//
+	// 偏移由 0x1E 字段链逐段对齐钉死（docs/登录流程.md §字段链、逆向分析-72 §32/§33）：
+	//   性别(720,1) → 门派(719,1) → 00 → 师承(717,u16) → 00×6 → 历练(709,u32)。
+	// 锚点：性别 720、历练 709 是三份真模板互证的定宽槽；中间只有门派/师承能自洽填满，
+	// 1413 真模板同段 `01 03 01 00 00 00...` 与「新号无门派」一致。宽度按本客户端字段链
+	// （门派 u8 / 师承 u16），不是已拜师号 1518 字节包里的 u32——那是不同布局，勿套。
+	"门派": {719, 1, false},
+	"师承": {717, 2, false},
 }
 
 // appearanceAttrKeys 是外观相关的 0x1E 槽位键，顺序固定（日志稳定）。
@@ -198,6 +210,21 @@ const (
 	AttrIDCombat byte = 0x2B // combat_exp
 	AttrIDKill   byte = 0x37 // kill_val
 	AttrIDMoney  byte = 0x3C // jy_money
+
+	// 加入门派事件的当场刷新。官服 FUN_007fe004 的 0x7B 分发里：
+	//	case 278(attr 0x41) → BYTE [ebx+0x23]，门派 u8
+	//	case 279(attr 0x42) → DWORD [ebx+0x154]，师承 u32
+	// 私服 `辅助.ecode:1510/1512` 把这两个 id 明确记作「门派」「师承」，
+	// 事件执行器 `事件程序.ecode:563/574` 也在写 school/master 后立刻发这两条。
+	// 0x1E 登录槽仍在，这里只负责同一会话内面板即时更新。
+	AttrIDSect   byte = 0x41 // 门派
+	AttrIDMaster byte = 0x42 // 师承
+
+	// 门技面板的等级/熟练度。私服 `辅助.ecode:1521/1523` 把
+	// `改变自身属性("门技等级")` / `("门技熟练度")` 映射到 0x49 / 0x4A；
+	// 官服 FUN_007fe004 case 286/287 也确实对这两个 id 有写入分支。
+	AttrIDDoorSkillLevel byte = 0x49 // 门技等级
+	AttrIDDoorSkillExp   byte = 0x4A // 门技熟练度
 )
 
 // 装备变更时官服下发的六个 attrID（2026-12-08 官服真帧定案，equip2.pcap）。
@@ -260,6 +287,14 @@ var attrIDByName = map[string]byte{
 	"实战经验":          AttrIDCombat,
 	"杀气":            AttrIDKill,
 	"金钱":            AttrIDMoney,
+	"门派":            AttrIDSect,
+	"門派":            AttrIDSect,
+	"师承":            AttrIDMaster,
+	"師承":            AttrIDMaster,
+	"门技等级":          AttrIDDoorSkillLevel,
+	"門技等級":          AttrIDDoorSkillLevel,
+	"门技熟练度":         AttrIDDoorSkillExp,
+	"門技熟練度":         AttrIDDoorSkillExp,
 	// 内力单独发也无副作用：2026-11-29 17:44 真服抓包定案
 	// 0x1B = 当前内力、0x1C = 内力上限（旧注释「0x1C 当前值 / 0x1D 上限」是错的）。
 	// 但「精/气/神」成对维护，统一由 vitals.go 的 sendVitals / sendVitalsCaps 发，
@@ -353,9 +388,70 @@ func buildAttrAck7B(entries ...AttrEntry) []byte {
 	return out
 }
 
+// doorSkillPanelAttrs 把账本里的「门技」经验换成面板的等级/熟练度。
+//
+// 平方阶梯来自私服 `辅助.ecode:1266-1294` 的 加门技（`_Lib0Cmd27(n,2)`）：
+//
+//	while 熟练度 > (等级+1)²: 等级++; 熟练度 -= 等级²
+//
+// 但不采用私服那份实现的 ×10000 放大：按放大后的阈值，任何 ≥34 的门技经验
+// 都会直接冲到 100 级封顶，用户实测 `属:门技:200` 一发就跳 100 即由此而来，
+// 与官服表现不符。本服用原始经验走同一套平方阶梯，等级同样封顶 100。
+// 这是本服工程选择，仍需官服门技真帧最终复核；账本 Attrs["门技"] 保留原值。
+func doorSkillPanelAttrs(exp int) (level int, proficiency int) {
+	if exp <= 0 {
+		return 0, 0
+	}
+	remain := int64(exp)
+	for level < 100 {
+		next := int64(level+1) * int64(level+1)
+		if remain <= next {
+			break
+		}
+		level++
+		remain -= int64(level) * int64(level)
+	}
+	if level >= 100 {
+		return 100, 0
+	}
+	return level, int(remain)
+}
+
+// doorSkillPanelOf 解析账本当前应显示的门技面板值。
+//
+// 两种来源并存：
+//   - 入门事件直接写面板：Attrs["门技等级"] / Attrs["门技熟练度"]（如 1 级 0 熟练）；
+//   - 训练事件 `属:门技:N` 往累计经验 Attrs["门技"] 里加分，面板由 doorSkillPanelAttrs 换算。
+//
+// 只要累计经验 > 0，就按经验换算（与事件路径当场下发的值一致）；否则回落到显式面板字段。
+// 两者都没有时 ok=false，不补发 0x7B。
+func doorSkillPanelOf(attrs map[string]int) (level, prof int, ok bool) {
+	if attrs == nil {
+		return 0, 0, false
+	}
+	for _, k := range []string{"门技", "門技"} {
+		if exp, has := attrs[k]; has && exp > 0 {
+			lv, pr := doorSkillPanelAttrs(exp)
+			return lv, pr, true
+		}
+	}
+	has := false
+	for _, k := range []string{"门技等级", "門技等級"} {
+		if v, exists := attrs[k]; exists {
+			level, has = v, true
+		}
+	}
+	for _, k := range []string{"门技熟练度", "門技熟練度"} {
+		if v, exists := attrs[k]; exists {
+			prof, has = v, true
+		}
+	}
+	return level, prof, has
+}
+
 // attrsTo7B 把「属性名→绝对值」转成 0x7B 条目；未知属性名跳过并在第二返回值里报出。
 func attrsTo7B(attrs map[string]int) ([]AttrEntry, []string) {
-	order := []byte{AttrIDCombat, AttrIDStudy, AttrIDKill, AttrIDMoney, AttrIDHP, AttrIDNei}
+	order := []byte{AttrIDCombat, AttrIDStudy, AttrIDKill, AttrIDMoney, AttrIDSect, AttrIDMaster, AttrIDDoorSkillLevel, AttrIDDoorSkillExp, AttrIDHP, AttrIDNei}
 	byID := make(map[byte]int64, len(attrs))
 	var unknown []string
 	for name, v := range attrs {
@@ -433,6 +529,29 @@ func (c *Conn) sendLoginScoreBurst() {
 		return
 	}
 	c.log.Infof("[#%d] 登录补发成绩（客户端「得到」弹窗的基准值）：%s", c.id, describeAttrs(attrs))
+}
+
+// sendLoginDoorSkill 在登录时用 0x7B 0x49/0x4A 补发门技面板等级/熟练度。
+//
+// 0x1E 模板里门技两块默认是 0；若登录不补这一帧，事件刷出来的门技会在重登后
+// 被模板冲回 0/0（2026-12-14 实测：灵鹫宫「定性」重登变 0/0）。
+func (c *Conn) sendLoginDoorSkill() {
+	c.mu.Lock()
+	var level, prof int
+	var ok bool
+	if c.evState != nil {
+		level, prof, ok = doorSkillPanelOf(c.evState.Attrs)
+	}
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	attrs := map[string]int{"门技等级": level, "门技熟练度": prof}
+	if err := c.sendAttrRefresh(attrs); err != nil {
+		c.log.Errorf("[#%d] 登录补发门技 0x7B 失败: %v", c.id, err)
+		return
+	}
+	c.log.Infof("[#%d] 登录补发门技：等级 %d / 熟练度 %d", c.id, level, prof)
 }
 
 // sendAttrChange 把 evState.Attrs 中的属性写进 0x1E 载荷并整包重发。

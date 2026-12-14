@@ -79,7 +79,7 @@ var (
 	escortCarts = map[byte]uint16{
 		escortWorkParcel: 0xB7FD,
 		escortWorkCart:   0xB821,
-		escortWorkNPC:    0xBDF2, // 京城護衛到西夏的少婦（兜底）
+		escortWorkNPC:    0xC873, // 京城護衛到西夏的少婦（兜底，与兜底目的地 1312 一致）
 	}
 )
 
@@ -191,12 +191,12 @@ var escortRoutes = map[uint16]map[byte][5]escortRoute{
 			{mapDali, escortCartOf(81)},     // 京城到大理的鏢車
 			{mapXixia, escortCartOf(88)},    // 京城到西夏的鏢車隊
 		},
-		escortWorkNPC: { // 护送 NPC：号取自 loginp.exe 记录表（tpl=0 → 生成 NPC，不是镖车）
-			{mapHuashan, 0xBDF0},  // 京城護衛到華山的少婦
-			{mapHengshan, 0xBDF1}, // 京城護衛到衡山的少婦
-			{mapXixia, 0xBDF2},    // 京城護衛到西夏的少婦
-			{mapDali, 0xBDF3},     // 京城護衛到大理的少婦
-			{mapHuashan, 0xBDE8},  // 京城護衛到華山的富豪（第 5 档复用華山）
+		escortWorkNPC: { // 护送认单号（客户端任务表 C853~C878）：号本身决定路线文字与身份
+			{mapHuashan, 0xC871},  // 京城護衛到華山的少婦
+			{mapHengshan, 0xC872}, // 京城護衛到衡山的少婦
+			{mapXixia, 0xC873},    // 京城護衛到西夏的少婦
+			{mapDali, 0xC874},     // 京城護衛到大理的少婦
+			{mapHuashan, 0xC869},  // 京城護衛到華山的富豪（第 5 档复用華山）
 		},
 	},
 	mapXixia: { // 西夏
@@ -215,11 +215,11 @@ var escortRoutes = map[uint16]map[byte][5]escortRoute{
 			{mapHengshan, escortCartOf(2)}, // 西夏運到衡山的鏢車
 		},
 		escortWorkNPC: {
-			{mapDali, 0xBCCA},     // 西夏護衛到大理的少婦
-			{mapHuashan, 0xBCCB},  // 西夏護衛到華山的少婦
-			{mapHengshan, 0xBCCC}, // 西夏護衛到衡山的少婦
-			{mapJing, 0xBDF6},     // 西夏護衛到京城的少婦
-			{mapDali, 0xBCD6},     // 西夏護衛到大理的富豪（第 5 档复用大理）
+			{mapDali, 0xC804},     // 西夏護衛到大理的官紳
+			{mapHuashan, 0xC805},  // 西夏護衛到華山的官紳
+			{mapHengshan, 0xC806}, // 西夏護衛到衡山的官紳
+			{mapJing, 0xC877},     // 西夏護衛到京城的少婦
+			{mapJing, 0xC86F},     // 西夏護衛到京城的富豪（第 5 档复用京城）
 		},
 	},
 	mapDali: { // 大理
@@ -238,11 +238,11 @@ var escortRoutes = map[uint16]map[byte][5]escortRoute{
 			{mapHengshan, escortCartOf(5)}, // 大理運到衡山的鏢車
 		},
 		escortWorkNPC: {
-			{mapXixia, 0xBCCD},    // 大理護衛到西夏的少婦
-			{mapHuashan, 0xBCCE},  // 大理護衛到華山的少婦
-			{mapHengshan, 0xBCCF}, // 大理護衛到衡山的少婦
-			{mapJing, 0xBDF7},     // 大理護衛到京城的少婦
-			{mapXixia, 0xBCD9},    // 大理護衛到西夏的富豪（第 5 档复用西夏）
+			{mapXixia, 0xC809},    // 大理護衛到西夏的官紳
+			{mapHuashan, 0xC807},  // 大理護衛到華山的官紳
+			{mapHengshan, 0xC808}, // 大理護衛到衡山的官紳
+			{mapJing, 0xC878},     // 大理護衛到京城的少婦
+			{mapJing, 0xC870},     // 大理護衛到京城的富豪（第 5 档复用京城）
 		},
 	},
 	mapHuashan: { // 華山
@@ -261,11 +261,11 @@ var escortRoutes = map[uint16]map[byte][5]escortRoute{
 			{mapHengshan, escortCartOf(8)}, // 華山運到衡山的鏢車
 		},
 		escortWorkNPC: {
-			{mapDali, 0xBCD0},     // 華山護衛到大理的少婦
-			{mapXixia, 0xBCD1},    // 華山護衛到西夏的少婦
-			{mapHengshan, 0xBCD2}, // 華山護衛到衡山的少婦
-			{mapJing, 0xBDF4},     // 華山護衛到京城的少婦
-			{mapDali, 0xBCDC},     // 華山護衛到大理的富豪（第 5 档复用大理）
+			{mapDali, 0xC85C},     // 華山護衛到大理的官紳
+			{mapXixia, 0xC85B},    // 華山護衛到西夏的官紳
+			{mapHengshan, 0xC85D}, // 華山護衛到衡山的官紳
+			{mapJing, 0xC875},     // 華山護衛到京城的少婦
+			{mapJing, 0xC86D},     // 華山護衛到京城的富豪（第 5 档复用京城）
 		},
 	},
 	mapHengshan: { // 衡山山腳小茶店
@@ -284,11 +284,11 @@ var escortRoutes = map[uint16]map[byte][5]escortRoute{
 			{mapHuashan, escortCartOf(11)}, // 衡山運到華山的鏢車
 		},
 		escortWorkNPC: {
-			{mapDali, 0xBCD3},    // 衡山護衛到大理的少婦
-			{mapXixia, 0xBCD4},   // 衡山護衛到西夏的少婦
-			{mapHuashan, 0xBCD5}, // 衡山護衛到華山的少婦
-			{mapJing, 0xBDF5},    // 衡山護衛到京城的少婦
-			{mapDali, 0xBCDF},    // 衡山護衛到大理的富豪（第 5 档复用大理）
+			{mapDali, 0xC85F},    // 衡山護衛到大理的官紳
+			{mapXixia, 0xC85E},   // 衡山護衛到西夏的官紳
+			{mapHuashan, 0xC860}, // 衡山護衛到華山的官紳
+			{mapJing, 0xC876},    // 衡山護衛到京城的少婦
+			{mapJing, 0xC86E},    // 衡山護衛到京城的富豪（第 5 档复用京城）
 		},
 	},
 	mapYangzhou: { // 揚州：表里只有「護衛到京城 / 信件 / 大包裹」三条
@@ -307,11 +307,11 @@ var escortRoutes = map[uint16]map[byte][5]escortRoute{
 			{mapJing, escortCartOf(124)},
 		},
 		escortWorkNPC: { // 表里揚州護送只有「到京城」这一条
-			{mapJing, 0xBEAC}, // 揚州護衛到京城的官紳
-			{mapJing, 0xBEAC},
-			{mapJing, 0xBEAC},
-			{mapJing, 0xBEAC},
-			{mapJing, 0xBEAC},
+			{mapJing, 0xC92D}, // 揚州護衛到京城的官紳
+			{mapJing, 0xC92D},
+			{mapJing, 0xC92D},
+			{mapJing, 0xC92D},
+			{mapJing, 0xC92D},
 		},
 	},
 }
@@ -390,25 +390,66 @@ func (c *Conn) broadcastEscortState(cart uint16) {
 	}
 }
 
-// resendEscort86 在换图落地后补发一帧 0x86（身上有镖才发）。
-// 官服 escort6 抓包：9 次换图，每次 S→C 0x08 之后同毫秒都跟一条 0x86，
-// 带的还是接镖时那个镖车号。客户端用它把镖车/NPC 一起带到新地图。
-// 包裹（02）接镖当场虽然发 0 cart=0，但运输途中同样带真实镖车号。
-func (c *Conn) resendEscort86() {
+// syncEscortOnScene 在每次落地后同步押镖状态。
+//
+// 分两种情形：
+//   - 登录后第一次落地（escortResumed 还没置位）：客户端刚启动，本地没有任何
+//     「运镖进行中」的记录，只补 0x86 不够——它只会把镖车画出来，任务栏是空的，
+//     交镖入口也不会出现（实测重登后客户端一个 0x41 都不发）。所以这一刻要把
+//     接镖应答 0x4C 一起重放，让客户端重新拿到「打工物品」条目；包裹类也正是
+//     靠这一帧才会在物品栏里重新出现。
+//   - 之后的换图：客户端状态还在，只补 0x86（官服 escort6 九次换图都是如此），
+//     重发 0x4C 会重复弹出「获得打工物品」。
+func (c *Conn) syncEscortOnScene() {
 	c.mu.Lock()
-	cart, work := 0, 0
+	first := !c.escortResumed
+	c.escortResumed = true
+	cart, work, destMap := 0, 0, 0
 	if c.evState != nil {
 		cart = c.evState.Attrs[attrEscortCart]
 		work = c.evState.Attrs[attrEscortWork]
+		destMap = c.evState.Attrs[attrEscortDestMap]
 	}
+	// 0x4C 里的金钱是客户端算「获得金钱」差值的基准，必须是真实值。
+	// 登录时这里可能还没被任何业务入口初始化过，按全服惯例兜底。
+	if !c.moneyInit {
+		c.moneyNow = int(setup.money)
+		c.moneyInit = true
+	}
+	money := c.moneyNow
 	c.mu.Unlock()
+	// 只看镖车号：老存档可能只有 cart 没有 work（早期版本没写类型），
+	// 那种情况也要把 0x86 补回去，只是不发护送队伍帧。
 	if cart == 0 {
 		return
 	}
-	c.broadcastEscortState(uint16(cart))
+
+	if first {
+		// 0x4C：<u16 镖车> 00 00 <u8 0x20> <u32 金钱>，与接镖当场完全同构。
+		// 客户端据它重建「获得打工物品」条目（包裹类由此在物品栏重新出现）。
+		p := make([]byte, 9)
+		binary.LittleEndian.PutUint16(p[0:2], uint16(cart))
+		p[4] = 0x20
+		binary.LittleEndian.PutUint32(p[5:9], uint32(money))
+		if err := c.send(cmdEscortCart4C, p); err != nil {
+			c.log.Errorf("[#%d] 重登补发押镖 0x4C 失败: %v", c.id, err)
+			return
+		}
+		c.log.Infof("[#%d] 重登恢复押镖：类型 %d 镖车 %04X 目的地 %d",
+			c.id, work, cart, destMap)
+	}
+
+	// 官服：包裹(02)接镖当场 0x86 cart=0；镖车(03)/护送NPC(04)带真实镖车号。
+	// 首次重放要复刻「接镖当场」，包裹必须发 0，否则客户端会把它画成一辆镖车；
+	// 之后换图则与官服一致，包裹也带真实号（escort6 九次换图都是真实号）。
+	wire := uint16(cart)
+	if first && byte(work) == escortWorkParcel {
+		wire = 0
+	}
+	c.broadcastEscortState(wire)
 	// 官服 escort6：接镖 2 分 34 秒后整组（0x2A + 6 条 0x2F）重发过一次，
 	// 与 0x86 同时重发，应该是为了让客户端在新地图重建队友。
-	if work == escortWorkNPC {
+	if byte(work) == escortWorkNPC {
 		c.sendEscortParty()
 	}
 }
@@ -467,6 +508,8 @@ func handleEscortPick43(c *Conn, args []byte) {
 		c.moneyInit = true
 	}
 	// 档位决定目的地：第几档就走表里第几条路线（玩家选不同任务 = 送不同城市）。
+	// 路线表里的号就是客户端认单号（护送类为 C853~C878 / C92D），
+	// 号本身决定客户端显示的路线文字与护送身份，0x4C/0x86/交镖校验都用它。
 	cart, destMap := escortRouteFor(workType, c.lastMap, tierIndex)
 	c.evState.Attrs[attrEscortWork] = int(workType)
 	c.evState.Attrs[attrEscortCart] = int(cart)

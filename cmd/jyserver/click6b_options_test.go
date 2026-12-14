@@ -163,18 +163,91 @@ func TestEventTypeThreeRepliesThreeOptions(t *testing.T) {
 	}
 }
 
+// ---- 工具组包形状：@19 只带该页子页，@18=0 ----
+//
+// 真实帧（jyserver.log，5101/22）是 `已走=3 列表=[26 27 93 35 37 129]`，
+// 尾部 `[35 37 129]` 就是该页子页。辅助工具不持有祖先路径，只发子页、@18=0。
+// 服务端只按 type 从末尾倒取，所以两种形状结果必须一致。
+func TestToolShapeSameAsFullPath(t *testing.T) {
+	withEventTable(t)
+
+	// 真实客户端形状：带祖先路径
+	c1, s1 := newClickConn()
+	handleClick6B(c1, mkClick6B(5101, 22, -1, 3, []uint16{26, 27, 93, 35, 37, 129}, 0))
+	want := []byte{0x16, 0x00, 0x23, 0x00, 0x25, 0x00, 0x81, 0x00}
+	if got := onlyFrame7D(t, s1); !bytes.Equal(got, want) {
+		t.Fatalf("真实形状 0x7D = % X，want % X", got, want)
+	}
+
+	// 工具形状：只带子页，@18=0
+	c2, s2 := newClickConn()
+	handleClick6B(c2, mkClick6B(5101, 22, -1, 0, []uint16{35, 37, 129}, 0))
+	if got := onlyFrame7D(t, s2); !bytes.Equal(got, want) {
+		t.Fatalf("工具形状 0x7D = % X，want % X", got, want)
+	}
+}
+
+// ---- 5100 自动触发页：官服 2026-12-15 抓包定案 ----
+
+// 95.197s：5100/18（type=0，列表 [6,11,12]）→ 空载荷 0x7D，走通用探针分支。
+// 95.286s：5100/0（type=1，列表 [4]）→ `7D 00 00 00 00`（页0+选项0 離開）。
+// 私服 JYPanda 曾把 18/0 一起回 4 字节，官服不是这样，不能照搬。
+func TestLingjiuAutoTriggerPagesDismiss(t *testing.T) {
+	withEventTable(t)
+	for _, tc := range []struct {
+		page uint16
+		list []uint16
+		want []byte
+	}{
+		{18, []uint16{6, 11, 12}, nil},
+		{0, []uint16{4}, []byte{0x00, 0x00, 0x00, 0x00}},
+	} {
+		c, sock := newClickConn()
+		handleClick6B(c, mkClick6B(5100, tc.page, -1, 1, tc.list, 0))
+		if got := onlyFrame7D(t, sock); !bytes.Equal(got, tc.want) {
+			t.Fatalf("5100 页%d：0x7D = % X，want % X", tc.page, got, tc.want)
+		}
+		if n := len(framesByCmd(sock, 0x7B)); n != 0 {
+			t.Fatalf("5100 页%d 不应发 0x7B，实际 %d 帧", tc.page, n)
+		}
+	}
+}
+
 // ---- 表里没有该行：默认回 1 个，不能误判成探针 ----
 
 func TestTableMissRepliesLastOptionOnly(t *testing.T) {
 	withEventTable(t)
 	c, sock := newClickConn()
 
-	// 2500/999 不在事件表里 → 默认 1 个 = 列表最后一个 5。
+	// 2500/999 不在事件表里、且不是页 0 → 默认 1 个 = 列表最后一个 5。
 	raw := mkClick6B(2500, 999, -1, 8, []uint16{4, 5, 6, 7, 8, 9, 10, 11, 5}, 0)
 	handleClick6B(c, raw)
 
 	want := []byte{0xE7, 0x03, 0x05, 0x00}
 	if got := onlyFrame7D(t, sock); !bytes.Equal(got, want) {
 		t.Fatalf("表缺项应回 1 个选项 % X，实际 % X", want, got)
+	}
+}
+
+// ---- 踩点自动触发页（表缺项 + 页 0）：回纯页 ID 零选项，断开关框循环 ----
+
+func TestGateProbePageMissRepliesZeroOptions(t *testing.T) {
+	// 2026-12-15 灵鹫宫门口卡死真帧：5101 页 0，层级 -1，已走 1，列表 [156]。
+	// 事件表无 5101/0；旧实现回 `[00 00][9C 00]`（一个假选项 156），
+	// 客户端渲染成菜单→关框→原地再踩→再发，0x5D/0x6F 换图帧永远发不出来。
+	withEventTable(t)
+	c, sock := newClickConn()
+
+	raw := mkClick6B(5101, 0, -1, 1, []uint16{156}, 0)
+	handleClick6B(c, raw)
+
+	// 必须和 5100 规避同款：页0 + 选项0「離開」4 字节；只回页 ID（2 字节）
+	// 客户端会继续 0x24 05 01/02 + 0x6B 探测，原地打转不走路。
+	want := []byte{0x00, 0x00, 0x00, 0x00}
+	if got := onlyFrame7D(t, sock); !bytes.Equal(got, want) {
+		t.Fatalf("踩点页0 表缺项应回页0+选项0 % X，实际 % X", want, got)
+	}
+	if frames := framesByCmd(sock, 0x7B); len(frames) != 0 {
+		t.Fatalf("踩点页无副作用，不该发 0x7B，实际 %d 帧", len(frames))
 	}
 }

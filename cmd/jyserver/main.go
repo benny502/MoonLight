@@ -299,6 +299,10 @@ type Conn struct {
 	// 采集技能（见 gather.go）：伐木/捕鱼/采矿共用的上次采集时间（防加速）。
 	collectLastAt time.Time
 
+	// 押镖状态恢复（见 escort.go）：登录后首次落地时重放接镖应答，
+	// 把「运镖进行中」重新灌回客户端。只做一次，换图走轻量补发。
+	escortResumed bool
+
 	// 存档（见 save.go）：全部按变更域增量写，无定时全量落盘。
 }
 
@@ -671,6 +675,9 @@ func main() {
 		cmdNeigong62:     handleNeigong62,     // 修炼内功（官服五帧回包，文档 64）
 		cmdRestReq57:     handleRest57,        // 客栈住店三步握手（03/01/02）
 		cmdEquip61:       handleEquip61,       // 武功灯笼：指定使用/切换武功（文档 51，回 0x6E 确认帧）
+		// C→S 0x6E 与 S→C 0x6E 上下行同号、语义不同：
+		//   下行（equip.go）= 0x61 的 3B 确认帧；上行（minigame.go）= 7B 月影舞步小游戏上报。
+		cmdMiniGameReport6E: handleMiniGameReport6E,
 		// C->S 0x31：客户端场景初始化完成（与 S2C 0x31 同号，实测带本机 IP + 服务器名）
 		cmdSceneOK: handleClientInit,
 		// C1 战斗/掉落/拾取（逆向分析-42/43/44）

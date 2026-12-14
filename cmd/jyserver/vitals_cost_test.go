@@ -140,6 +140,10 @@ func TestApplyConfigVitalsCost(t *testing.T) {
 			t.Fatalf("扣精/初值默认必须全 0，得到 %d", n)
 		}
 	}
+	// 唯一例外：0x6E 小游戏扣精是用户定案的工程选择（暂定 10），不在「全 0」之列。
+	if cfg.CostMiniGameJing != 10 {
+		t.Fatalf("cost_minigame_jing 默认应为 10，得到 %d", cfg.CostMiniGameJing)
+	}
 
 	applyConfig([]byte(`
 [vitals]
@@ -147,6 +151,7 @@ start_jing=100
 start_qi=40
 start_shen=200
 cost_move_jing=1
+cost_minigame_jing=12
 cost_learn_jing=7
 cost_attack_jing=2
 cost_attack_qi=3
@@ -159,6 +164,7 @@ cost_attack_shen=4
 	}{
 		{"start_jing", cfg.StartJing, 100}, {"start_qi", cfg.StartQi, 40},
 		{"start_shen", cfg.StartShen, 200}, {"cost_move_jing", cfg.CostMoveJing, 1},
+		{"cost_minigame_jing", cfg.CostMiniGameJing, 12},
 		{"cost_learn_jing", cfg.CostLearnJing, 7}, {"cost_attack_jing", cfg.CostAttackJing, 2},
 		{"cost_attack_qi", cfg.CostAttackQi, 3}, {"cost_attack_shen", cfg.CostAttackShen, 4},
 	}

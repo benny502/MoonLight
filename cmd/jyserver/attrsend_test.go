@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
 )
 
@@ -239,4 +240,210 @@ func TestItemChangeFeedbackBig5(t *testing.T) {
 	if sub != jyproto.DialogSubSystem || len(text) == 0 {
 		t.Errorf("解析 0x14 失败: sub=%02X text=%d", sub, len(text))
 	}
+}
+
+// 加入门派事件（灵鹫宫 5101/55）写入的 school/master 必须落进 0x1E 的门派/师承槽，
+// 否则重登后角色面板门派/师承栏仍是「无」（123456 存档=36/36001 但旧 0x1E 两槽都是 0）。
+//
+// 偏移依据：0x1E 字段链「性别(720,1) → 门派(719,1) → 00 → 师承(717,u16) → 历练(709,u32)」，
+// 性别 720 / 历练 709 是三份真模板互证锚点；门派按本客户端 u8、师承 u16。
+func TestPatchCharAttrsSectAndMaster(t *testing.T) {
+	out, err := patchCharAttrs(jyproto.CharTemplateNew(), map[string]int{
+		"门派": 36,    // 灵鹫宫
+		"师承": 36001, // 师傅编号
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 门派 u8 @ len-719
+	if got := out[len(out)-719]; got != 36 {
+		t.Errorf("0x1E 门派 = %d，期望 36（灵鹫宫）", got)
+	}
+	// 师承 u16 @ len-717
+	if got := int(binary.LittleEndian.Uint16(out[len(out)-717:])); got != 36001 {
+		t.Errorf("0x1E 师承 = %d，期望 36001", got)
+	}
+	// 相邻锚点不能被碰：性别 720 保持 1、门派后一字节 718 保持 0、历练 709 保持 0。
+	if got := out[len(out)-720]; got != 1 {
+		t.Errorf("性别被污染：%d", got)
+	}
+	if got := out[len(out)-718]; got != 0 {
+		t.Errorf("门派/师承之间的 00 被污染：%d", got)
+	}
+	if got := binary.LittleEndian.Uint32(out[len(out)-709:]); got != 0 {
+		t.Errorf("历练被污染：%d", got)
+	}
+}
+
+// 加入门派事件必须当场发 0x7B 0x41/0x42，不能只靠重登时的 0x1E。
+// 官服 FUN_007fe004 case 278/279 分别写门派 u8 / 师承 u32；
+// 私服 事件程序.ecode:563/574 在写 school/master 后就是发这两条。
+func TestAttrsTo7BSectAndMaster(t *testing.T) {
+	entries, unknown := attrsTo7B(map[string]int{
+		"门派": 36,
+		"师承": 36001,
+	})
+	if len(unknown) != 0 {
+		t.Fatalf("门派/师承不应被当成未知属性：%v", unknown)
+	}
+	p := buildAttrAck7B(entries...)
+	want := []byte{
+		0x41, 0x01, 0x24, 0x00, 0x00, 0x00, // 门派 36
+		0x42, 0x01, 0xA1, 0x8C, 0x00, 0x00, // 师承 36001 = 0x8CA1
+	}
+	if len(p) != len(want) {
+		t.Fatalf("0x7B 长度 %d，期望 %d：% X", len(p), len(want), p)
+	}
+	for i := range want {
+		if p[i] != want[i] {
+			t.Fatalf("0x7B[%d]=%02X，期望 %02X；整包 % X", i, p[i], want[i], p)
+		}
+	}
+}
+
+// 门技事件（属:门技:200）账本只累加经验；面板要靠 0x7B 0x49/0x4A 下发
+// 私服 加门技 算出的等级/熟练度。换算规则见 attrsend.go doorSkillPanelAttrs。
+func TestDoorSkillPanelRefresh(t *testing.T) {
+	cases := []struct {
+		exp  int
+		lv   int
+		prof int
+	}{
+		{0, 0, 0},
+		{33, 4, 3},       // 33 − Σ1..4²(30) = 3
+		{200, 7, 60},     // 5101/38：200 − Σ1..7²(140) = 60，不再跳 100
+		{15000, 35, 90},  // 15000 − Σ1..35²(14910) = 90
+		{400000, 100, 0}, // 超大经验仍封顶 100
+	}
+	for _, tc := range cases {
+		lv, prof := doorSkillPanelAttrs(tc.exp)
+		if lv != tc.lv || prof != tc.prof {
+			t.Errorf("门技经验 %d → 等级%d/熟练%d，期望 %d/%d", tc.exp, lv, prof, tc.lv, tc.prof)
+		}
+	}
+
+	entries, unknown := attrsTo7B(map[string]int{"门技等级": 100, "门技熟练度": 0})
+	if len(unknown) != 0 {
+		t.Fatalf("门技等级/熟练度不应被当成未知属性：%v", unknown)
+	}
+	p := buildAttrAck7B(entries...)
+	want := []byte{
+		0x49, 0x01, 0x64, 0x00, 0x00, 0x00, // 门技等级 100
+		0x4A, 0x01, 0x00, 0x00, 0x00, 0x00, // 门技熟练度 0
+	}
+	if len(p) != len(want) {
+		t.Fatalf("门技 0x7B 长度 %d，期望 %d：% X", len(p), len(want), p)
+	}
+	for i := range want {
+		if p[i] != want[i] {
+			t.Fatalf("门技 0x7B[%d]=%02X，期望 %02X；整包 % X", i, p[i], want[i], p)
+		}
+	}
+}
+
+// doorSkillPanelOf：累计经验 > 0 时按经验换算（与事件当场下发一致）；
+// 否则回落到入门事件显式写入的面板字段；两者都没有则不补发。
+func TestDoorSkillPanelOf(t *testing.T) {
+	if lv, prof, ok := doorSkillPanelOf(map[string]int{"门技等级": 1, "门技熟练度": 0}); !ok || lv != 1 || prof != 0 {
+		t.Fatalf("显式面板字段 1/0，得到 %d/%d ok=%v", lv, prof, ok)
+	}
+	if lv, prof, ok := doorSkillPanelOf(map[string]int{"门技": 200, "门技等级": 1, "门技熟练度": 0}); !ok || lv != 7 || prof != 60 {
+		t.Fatalf("累计经验 200 应换算为 7/60，得到 %d/%d ok=%v", lv, prof, ok)
+	}
+	if _, _, ok := doorSkillPanelOf(map[string]int{"金钱": 1}); ok {
+		t.Fatal("没有门技字段时不应补发")
+	}
+}
+
+// sendLoginDoorSkill：登录补发 0x7B 0x49/0x4A，重登后门技面板不再被 0x1E 模板冲成 0/0。
+func TestSendLoginDoorSkillBurst(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+	cfg = defaultServerConfig()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock, evState: jyevents.NewState()}
+	c.evState.Attrs["门技"] = 200
+	c.evState.Attrs["门技等级"] = 1
+	c.evState.Attrs["门技熟练度"] = 0
+
+	c.sendLoginDoorSkill()
+
+	frames := framesByCmd(sock, cmdAttr7B)
+	if len(frames) != 1 {
+		t.Fatalf("应发 1 帧 0x7B，实际 %d", len(frames))
+	}
+	want := []byte{
+		0x49, 0x01, 0x07, 0x00, 0x00, 0x00, // 门技等级 7
+		0x4A, 0x01, 0x3C, 0x00, 0x00, 0x00, // 门技熟练度 60
+	}
+	if string(frames[0]) != string(want) {
+		t.Fatalf("门技补发 0x7B 应为 % X，实际 % X", want, frames[0])
+	}
+
+	// 没接触过门技的新号：一帧都不发。
+	emptySock := &captureSock{}
+	empty := &Conn{log: &Logger{}, sock: emptySock, evState: jyevents.NewState()}
+	empty.sendLoginDoorSkill()
+	if n := len(framesByCmd(emptySock, cmdAttr7B)); n != 0 {
+		t.Fatalf("无门技字段不该发 0x7B，实际 %d 帧", n)
+	}
+}
+
+// execClickEvent 的 属:门技:N 必须把换算后的等级/熟练度写回账本（供登录补发），
+// 不能只塞进 0x7B 的临时 attrRefresh。
+func TestDoorSkillExpPersistsPanelAttrs(t *testing.T) {
+	sc, err := jyevents.LoadFile("data/事件.csv")
+	if err != nil {
+		t.Fatalf("载入事件表失败: %v", err)
+	}
+	oldEvents, oldMoney := setup.events, setup.money
+	setup.events, setup.money = sc, 1000
+	defer func() { setup.events, setup.money = oldEvents, oldMoney }()
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock, evState: jyevents.NewState()}
+	c.moneyNow, c.moneyInit = 1000, true
+
+	c.execClickEvent(5101, 38) // 属:门技:200
+
+	if got := c.evState.Attrs["门技等级"]; got != 7 {
+		t.Fatalf("门技等级应写回 7，实际 %d", got)
+	}
+	if got := c.evState.Attrs["门技熟练度"]; got != 60 {
+		t.Fatalf("门技熟练度应写回 60，实际 %d", got)
+	}
+	frames := framesByCmd(sock, cmdAttr7B)
+	if len(frames) == 0 {
+		t.Fatal("事件后应下发 0x7B")
+	}
+	found := false
+	for _, f := range frames {
+		if len(f) >= 12 && bytesContains(f, []byte{0x49, 0x01, 0x07, 0x00, 0x00, 0x00}) &&
+			bytesContains(f, []byte{0x4A, 0x01, 0x3C, 0x00, 0x00, 0x00}) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("事件 0x7B 应含门技 7/60，实际 % X", frames)
+	}
+}
+
+func bytesContains(hay, needle []byte) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	for i := 0; i+len(needle) <= len(hay); i++ {
+		match := true
+		for j := range needle {
+			if hay[i+j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }

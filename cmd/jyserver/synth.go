@@ -85,6 +85,23 @@ package main
 //   - 与 S→C 0x1B（itemrefresh.go 的「新物品」标记）同命令字不同方向，不冲突。
 //   - 私服 `合成物品` 开头还有「身上总物品数 + 1 > 499」的拦截，本服 addItem
 //     不做上限检查（与采集/事件物品一致），这里不单独实现。
+//
+// 配方表的权威来源是客户端 `share/dat/cmpnent.dat`（2026-12-14 核实）：
+//   - 文件 107,952 字节 = 2076 条 × 52 字节，每条 26 个 u16：
+//     [0] 产物ID；[1..15] 五组材料（`u16 材料ID` + `u32 数量`，低 16 位在前）；
+//     [16] 子类标记（0x100×n，n∈0..10）；[17] **技能**；[18] 恒为 2；[19] 等级门槛。
+//   - **配方号 = 表内索引 + 1**（木刀索引 0 → 0x0001、匕首索引 119 → 0x0078、
+//     绿石矿索引 835 → 0x0344、青铜矿索引 836 → 0x0345）。
+//   - **[17] = 58929 + 10 × 技能槽**：58929 伐木 00、58939 工匠 01、58949 织布 02、
+//     58959 裁缝 03、58969 猎人 04、58979 采矿 05、58989 打铁 06、58999 铸剑 07、
+//     59029 厨师 0A。1354 条已实现配方与该映射零歧义，可据此判定任意一条配方的技能。
+//   - 表里另有 220 条材料全空的占位记录（[17]=0 或 59029），以及 169 条 [17] ∈
+//     {34545, 34555, 1905, 1906} 的制药类配方，均不属这九门，本服不实现。
+//
+// 私服 2022 版 `服务端.e` 的配方号与客户端**整体相差 6 位**（官服在 0x0715 前插了
+// 6 条精六/精七披风），另有 188 条零散错号、35 条材料数量/种类与客户端不符、
+// 1 条抄错产物（0x0794「(精九)透绿丝袄」抄成了 0x078D 的数据）。2026-12-14 已按
+// 客户端表全部校正，并补入 299 条客户端有、私服未实现的配方。
 
 import (
 	"encoding/binary"
@@ -103,7 +120,7 @@ const synthJingChance = 8
 // 返回值再 /5 才是私服的「几率」，所以 110 种取值映射到 0..22。
 var synthRoll = func() int { return rand.Intn(110) + 1 }
 
-// 合成用到的三门成长技能。只借用 collectDef 的 name/slot 两个字段，
+// 合成用到的九门成长技能。只借用 collectDef 的 name/slot 两个字段，
 // status 与 0x5A 劳作模式无关，这里留零值。
 var (
 	synthSkillWood    = collectDef{name: "伐木", slot: 0x00}
@@ -193,8 +210,8 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x02F0: {"熟牛肉", synthSkillCook, true, false, []synthMat{{44267, 1}, {44102, 1}, {44104, 1}}, 31001},
 	0x02F1: {"牛肉饼", synthSkillCook, true, false, []synthMat{{44267, 1}, {44202, 1}, {44104, 1}}, 31002},
 	0x02F2: {"熟羊肉", synthSkillCook, true, false, []synthMat{{44266, 1}, {44102, 1}, {44104, 1}}, 31003},
-	0x02F7: {"滷牛肉", synthSkillCook, true, false, []synthMat{{44267, 1}, {44103, 1}, {44104, 1}}, 31008},
-	0x02F9: {"鸡腿", synthSkillCook, true, false, []synthMat{{44259, 1}, {44102, 1}, {44104, 1}}, 31010},
+	0x02F7: {"滷牛肉", synthSkillCook, true, false, []synthMat{{44103, 1}, {44104, 1}, {44267, 2}}, 31008},
+	0x02F9: {"鸡腿", synthSkillCook, true, false, []synthMat{{44102, 1}, {44104, 1}, {44259, 2}}, 31010},
 	0x0302: {"炒白菜", synthSkillCook, true, false, []synthMat{{44212, 1}, {44102, 1}, {44104, 1}}, 31019},
 	0x0303: {"蒸豆腐", synthSkillCook, true, false, []synthMat{{44106, 1}, {33001, 1}}, 31020},
 	0x0304: {"炖鸡蛋", synthSkillCook, true, false, []synthMat{{44105, 1}, {33001, 1}, {44104, 1}}, 31021},
@@ -226,7 +243,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0301: {"八宝肥鸭", synthSkillCook, true, false,
 		[]synthMat{{32002, 2}, {44259, 2}, {44354, 2}, {31044, 1}, {31021, 1}}, 31018},
 	0x030F: {"岁寒三友", synthSkillCook, true, false,
-		[]synthMat{{44354, 2}, {44355, 2}, {44356, 2}, {31038, 1}}, 31032},
+		[]synthMat{{31038, 1}, {44353, 2}, {44354, 2}, {44355, 2}, {44356, 2}}, 31032},
 	0x0310: {"炒鸭掌友", synthSkillCook, true, false,
 		[]synthMat{{44259, 5}, {44354, 1}, {44102, 1}, {44103, 1}, {44104, 1}}, 31033},
 	0x0311: {"鸡舌羹", synthSkillCook, true, false,
@@ -268,26 +285,26 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0328: {"益寿首乌鸡汤", synthSkillCook, true, false,
 		[]synthMat{{40478, 1}, {40479, 1}, {40480, 1}, {40481, 1}}, 31051},
 	0x032A: {"汤圆（荤）", synthSkillCook, true, false,
-		[]synthMat{{44256, 1}, {44212, 1}, {44207, 1}}, 31061},
+		[]synthMat{{44207, 2}, {44212, 2}, {44256, 2}}, 31061},
 	0x032B: {"二十四桥明月夜", synthSkillCook, true, false,
 		[]synthMat{{44101, 2}, {32001, 4}, {32002, 3}, {44351, 1}, {44356, 1}}, 31060},
 	0x032C: {"南瓜派", synthSkillCook, true, false,
 		[]synthMat{{44103, 2}, {44233, 1}, {44207, 3}}, 31073},
 	0x04C7: {"鱼翅", synthSkillCook, true, false, []synthMat{{44058, 10}}, 31131},
-	0x1131: {"桃花饼", synthSkillCook, true, false,
-		[]synthMat{{44103, 1}, {44235, 1}, {44207, 1}}, 31141},
+	0x0606: {"桃花饼", synthSkillCook, true, false,
+		[]synthMat{{44103, 2}, {44207, 3}, {44235, 2}}, 31141},
 
 	// 药膳（材料在 5 万号段）
-	0x1869: {"十全大补鸡汤", synthSkillCook, true, false,
+	0x0608: {"十全大补鸡汤", synthSkillCook, true, false,
 		[]synthMat{{44269, 1}, {55007, 1}, {55012, 1}}, 31155},
-	// 私服这条的判断串写成 `09 06`、注释写 `6A 18`（0x186A）。两个键都认，
-	// 免得客户端按注释的号发过来落空；0x186A 在全表里没有别的配方占用。
+	// 私服这条的判断串写成 `09 06`、注释写 `6A 18`（0x186A）。2026-12-14 按客户端表
+	// 核实：cmpnent.dat 只有 0x0609 一条，0x186A 已超出表长 2076，是私服多写的一份，
+	// 已删除。
 	0x0609: {"龟苓膏", synthSkillCook, true, false, []synthMat{{55011, 2}, {55708, 2}}, 31156},
-	0x186A: {"龟苓膏", synthSkillCook, true, false, []synthMat{{55011, 2}, {55708, 2}}, 31156},
-	0x186B: {"养筋壮骨汤", synthSkillCook, true, false, []synthMat{{55015, 2}, {55707, 2}}, 31157},
-	0x186C: {"玉檬露", synthSkillCook, true, false, []synthMat{{55711, 2}, {55025, 2}}, 31158},
-	0x186D: {"冰清汤", synthSkillCook, true, false, []synthMat{{55714, 2}, {55027, 2}}, 31159},
-	0x186E: {"活血益精膏", synthSkillCook, true, false, []synthMat{{55708, 2}, {55016, 2}}, 31160},
+	0x060A: {"养筋壮骨汤", synthSkillCook, true, false, []synthMat{{55015, 2}, {55707, 2}}, 31157},
+	0x060B: {"玉檬露", synthSkillCook, true, false, []synthMat{{55711, 2}, {55025, 2}}, 31158},
+	0x060C: {"冰清汤", synthSkillCook, true, false, []synthMat{{55714, 2}, {55027, 2}}, 31159},
+	0x060D: {"活血益精膏", synthSkillCook, true, false, []synthMat{{55708, 2}, {55016, 2}}, 31160},
 
 	// 加工食材（干肉/火腿等，做菜要用）
 	0x032D: {"干肉", synthSkillCook, true, false, []synthMat{{44256, 1}, {44102, 1}}, 32001},
@@ -331,8 +348,8 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x01CA: {"月梦披风", synthSkillTailor, true, false, []synthMat{{44320, 3}, {44331, 3}}, 20011},                                         // L4716
 	0x01CB: {"金织披风", synthSkillTailor, true, false, []synthMat{{44324, 3}, {44325, 3}}, 20012},                                         // L4730
 	0x01CC: {"兽皮披风", synthSkillTailor, true, false, []synthMat{{44330, 1}, {44318, 3}}, 20013},                                         // L4744
-	0x01CD: {"羊毛披风", synthSkillTailor, true, false, []synthMat{{44331, 1}, {44327, 2}}, 20014},                                         // L4758
-	0x01CE: {"武神披风", synthSkillTailor, true, false, []synthMat{{44323, 1}, {44319, 3}}, 20015},                                         // L4772
+	0x01CD: {"羊毛披风", synthSkillTailor, true, false, []synthMat{{44327, 3}, {44331, 1}}, 20014},                                         // L4758
+	0x01CE: {"武神披风", synthSkillTailor, true, false, []synthMat{{44319, 4}, {44323, 1}}, 20015},                                         // L4772
 	0x01CF: {"玄天披风", synthSkillTailor, true, false, []synthMat{{44329, 2}, {44322, 3}}, 20016},                                         // L4786
 	0x01D0: {"乌金披风", synthSkillTailor, true, false, []synthMat{{44016, 1}, {44331, 4}}, 20017},                                         // L4800
 	0x01D1: {"白金披风", synthSkillTailor, true, false, []synthMat{{44017, 1}, {44331, 5}}, 20018},                                         // L4814
@@ -355,7 +372,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x01E4: {"(强化)梦雲披风", synthSkillTailor, true, false, []synthMat{{20027, 1}, {44333, 4}, {44335, 1}}, 20043},                         // L5064
 	0x01E5: {"(强化)破军披风", synthSkillTailor, true, false, []synthMat{{20028, 1}, {44333, 4}, {44335, 1}}, 20044},                         // L5080
 	0x01E6: {"(强化)破坛披风", synthSkillTailor, true, false, []synthMat{{20031, 1}, {44333, 4}, {44335, 1}}, 20046},                         // L5095
-	0x01E7: {"钢制护腕", synthSkillTailor, true, false, []synthMat{{44016, 1}, {44017, 2}, {44019, 1}}, 22001},                             // L5556
+	0x01E7: {"钢制护腕", synthSkillTailor, true, false, []synthMat{{44016, 1}, {44017, 2}, {44019, 2}}, 22001},                             // L5556
 	0x01E8: {"玉镯", synthSkillTailor, true, false, []synthMat{{44021, 3}}, 22002},                                                       // L5571
 	0x01E9: {"金丝镯", synthSkillTailor, true, false, []synthMat{{44020, 3}}, 22003},                                                      // L5584
 	0x01EA: {"铁项护手", synthSkillTailor, true, false, []synthMat{{44021, 2}, {44020, 1}}, 22004},                                         // L5597
@@ -366,7 +383,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x01EF: {"异芒护手", synthSkillTailor, true, false, []synthMat{{44021, 1}, {44020, 1}, {44019, 1}}, 22009},                             // L5670
 	0x01F2: {"紫凤护手", synthSkillTailor, true, false, []synthMat{{44015, 1}, {44017, 2}, {44019, 1}}, 22012},                             // L5685
 	0x01F4: {"水护腕", synthSkillTailor, true, false, []synthMat{{44016, 1}, {44017, 2}, {44020, 2}}, 22014},                              // L5700
-	0x01F5: {"祥瑞护腕", synthSkillTailor, true, false, []synthMat{{44018, 1}, {44019, 2}, {44020, 2}}, 22015},                             // L5715
+	0x01F5: {"祥瑞护腕", synthSkillTailor, true, false, []synthMat{{44018, 1}, {44019, 2}, {44020, 1}}, 22015},                             // L5715
 	0x01F6: {"霞光护腕", synthSkillTailor, true, false, []synthMat{{44021, 1}, {44019, 1}, {44020, 2}}, 22016},                             // L5730
 	0x01F7: {"地灵手环", synthSkillTailor, true, false, []synthMat{{44018, 1}, {44019, 2}, {44020, 1}}, 22017},                             // L5745
 	0x01F8: {"火灵手环", synthSkillTailor, true, false, []synthMat{{44018, 1}, {44019, 2}, {44020, 2}}, 22018},                             // L5760
@@ -431,13 +448,13 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0266: {"飘行靴", synthSkillTailor, true, false, []synthMat{{44330, 4}, {44327, 2}}, 26008},                                          // L6683
 	0x0267: {"鬼魅靴", synthSkillTailor, true, false, []synthMat{{44326, 3}, {44329, 1}, {44319, 2}}, 26009},                              // L6697
 	0x0268: {"幻化靴", synthSkillTailor, true, false, []synthMat{{44326, 3}, {44329, 2}, {44319, 1}}, 26010},                              // L6712
-	0x0269: {"神行靴", synthSkillTailor, true, false, []synthMat{{44311, 2}, {44324, 2}, {44325, 2}}, 26011},                              // L6727
+	0x0269: {"神行靴", synthSkillTailor, true, false, []synthMat{{44324, 2}, {44325, 2}, {44331, 2}}, 26011},                              // L6727
 	0x026A: {"草鞋", synthSkillTailor, true, false, []synthMat{{44330, 2}}, 26012},                                                       // L6742
 	0x026B: {"地灵靴", synthSkillTailor, true, false, []synthMat{{44321, 4}, {44329, 2}}, 26013},                                          // L6755
 	0x026C: {"龙舞靴", synthSkillTailor, true, false, []synthMat{{44320, 6}}, 26014},                                                      // L6769
 	0x026D: {"凤翔靴", synthSkillTailor, true, false, []synthMat{{44323, 6}}, 26015},                                                      // L6782
 	0x026E: {"溜冰靴", synthSkillTailor, true, false, []synthMat{{44156, 1}, {44321, 2}, {44318, 3}}, 26016},                              // L6795
-	0x026F: {"踏雪靴", synthSkillTailor, true, false, []synthMat{{44321, 2}, {44318, 2}, {44322, 1}}, 26017},                              // L6810
+	0x026F: {"踏雪靴", synthSkillTailor, true, false, []synthMat{{44318, 3}, {44321, 2}, {44322, 1}}, 26017},                              // L6810
 	0x0270: {"飞马靴", synthSkillTailor, true, false, []synthMat{{44326, 3}, {44319, 3}}, 26018},                                          // L6825
 	0x0271: {"布鞋", synthSkillTailor, true, false, []synthMat{{44330, 3}}, 26019},                                                       // L6839
 	0x027C: {"烈地靴", synthSkillTailor, true, false, []synthMat{{44015, 8}, {44324, 4}, {44325, 4}}, 26037},                              // L6852
@@ -482,7 +499,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x02A6: {"七彩霓裳", synthSkillTailor, true, false, []synthMat{{44331, 6}, {44330, 1}, {44319, 1}, {44325, 1}}, 27027},                 // L2975
 	0x02A7: {"蝶衣", synthSkillTailor, true, false, []synthMat{{44331, 6}, {44330, 2}, {44319, 2}, {44327, 1}}, 27028},                   // L2991
 	0x02A8: {"玉女彩装", synthSkillTailor, true, false, []synthMat{{44331, 10}, {44320, 4}, {44319, 1}}, 27029},                            // L3007
-	0x02A9: {"神剑轻装", synthSkillTailor, true, false, []synthMat{{44320, 4}, {44328, 5}}, 27030},                                         // L3022
+	0x02A9: {"神剑轻装", synthSkillTailor, true, false, []synthMat{{44320, 4}, {44328, 1}}, 27030},                                         // L3022
 	0x02AA: {"天蚕轻装", synthSkillTailor, true, false, []synthMat{{44320, 5}, {44326, 3}}, 27031},                                         // L3036
 	0x02AB: {"无极轻装", synthSkillTailor, true, false, []synthMat{{44320, 2}, {44326, 2}, {44331, 5}}, 27032},                             // L3050
 	0x02AC: {"玄天轻装", synthSkillTailor, true, false, []synthMat{{44320, 3}, {44326, 3}, {44331, 6}}, 27033},                             // L3065
@@ -490,7 +507,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x02AE: {"九黎轻装", synthSkillTailor, true, false, []synthMat{{44331, 10}, {44320, 5}, {44319, 6}}, 27035},                            // L3095
 	0x02AF: {"粗布道袍", synthSkillTailor, true, false, []synthMat{{44330, 3}, {44318, 6}}, 27036},                                         // L3110
 	0x02B0: {"八卦道袍", synthSkillTailor, true, false, []synthMat{{44329, 2}, {44317, 5}, {44330, 2}}, 27037},                             // L3124
-	0x02B1: {"五行道袍", synthSkillTailor, true, false, []synthMat{{44329, 3}, {44324, 3}}, 27038},                                         // L3139
+	0x02B1: {"五行道袍", synthSkillTailor, true, false, []synthMat{{44324, 1}, {44329, 3}}, 27038},                                         // L3139
 	0x02B2: {"神龙道袍", synthSkillTailor, true, false, []synthMat{{44331, 3}, {44330, 2}, {44325, 1}}, 27039},                             // L3153
 	0x02B3: {"太极道袍", synthSkillTailor, true, false, []synthMat{{44331, 4}, {44330, 3}, {44329, 1}}, 27040},                             // L3168
 	0x02B4: {"真武道袍", synthSkillTailor, true, false, []synthMat{{44331, 4}, {44330, 4}, {44329, 4}, {44324, 1}}, 27041},                 // L3183
@@ -498,7 +515,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x02B6: {"忍者服", synthSkillTailor, true, false, []synthMat{{44319, 1}, {44323, 5}, {44331, 4}}, 27043},                              // L3213
 	0x02B7: {"黑豹服", synthSkillTailor, true, false, []synthMat{{44331, 5}, {44324, 4}, {44325, 3}}, 27044},                              // L3228
 	0x02B8: {"迷彩服", synthSkillTailor, true, false, []synthMat{{44331, 7}, {44324, 10}, {44319, 1}}, 27045},                             // L3243
-	0x02B9: {"流雲服", synthSkillTailor, true, false, []synthMat{{44324, 5}, {44325, 8}, {44015, 2}}, 27046},                              // L3258
+	0x02B9: {"流雲服", synthSkillTailor, true, false, []synthMat{{44015, 1}, {44324, 5}, {44325, 8}}, 27046},                              // L3258
 	0x02BA: {"战鬥服", synthSkillTailor, true, false, []synthMat{{44324, 10}, {44331, 2}, {44329, 9}}, 27047},                             // L3273
 	0x02BB: {"沙弥装", synthSkillTailor, true, false, []synthMat{{44327, 1}, {44317, 1}}, 27048},                                          // L3288
 	0x02BC: {"达摩袈裟", synthSkillTailor, true, false, []synthMat{{44327, 10}, {44331, 5}}, 27049},                                        // L3302
@@ -683,155 +700,155 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0557: {"(精五)战魂服", synthSkillTailor, true, true, []synthMat{{27159, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27166},               // L4514
 	0x0558: {"(精五)龙王甲", synthSkillTailor, true, true, []synthMat{{27160, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27167},               // L4530
 	0x0559: {"(精五)透绿丝袄", synthSkillTailor, true, false, []synthMat{{27161, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27168},             // L4546
-	0x0715: {"(精六)破坛披风", synthSkillTailor, true, true, []synthMat{{20077, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20801},  // L18130
-	0x0716: {"(精六)破军披风", synthSkillTailor, true, true, []synthMat{{20078, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20802},  // L18152
-	0x0717: {"(精六)乌金披风", synthSkillTailor, true, true, []synthMat{{20079, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20803},  // L18174
-	0x0718: {"(精六)梦云披风", synthSkillTailor, true, true, []synthMat{{20080, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20804},  // L18196
-	0x0719: {"(精六)白金披风", synthSkillTailor, true, true, []synthMat{{20081, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20805},  // L18218
-	0x071A: {"(精七)破坛披风", synthSkillTailor, true, true, []synthMat{{20801, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20806},  // L18240
-	0x071B: {"(精七)破军披风", synthSkillTailor, true, true, []synthMat{{20802, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20807},  // L18262
-	0x071C: {"(精七)乌金披风", synthSkillTailor, true, true, []synthMat{{20803, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20808},  // L18284
-	0x071D: {"(精七)梦云披风", synthSkillTailor, true, true, []synthMat{{20804, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20809},  // L18306
-	0x071E: {"(精七)白金披风", synthSkillTailor, true, true, []synthMat{{20805, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20810},  // L18328
-	0x071F: {"(精八)破坛披风", synthSkillTailor, true, true, []synthMat{{20806, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20811},  // L18350
-	0x0720: {"(精八)破军披风", synthSkillTailor, true, true, []synthMat{{20807, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20812},  // L18372
-	0x0721: {"(精八)乌金披风", synthSkillTailor, true, true, []synthMat{{20808, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20813},  // L18394
-	0x0722: {"(精八)梦云披风", synthSkillTailor, true, true, []synthMat{{20809, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20814},  // L18416
-	0x0723: {"(精八)白金披风", synthSkillTailor, true, true, []synthMat{{20810, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20815},  // L18438
-	0x0724: {"(精九)破坛披风", synthSkillTailor, true, true, []synthMat{{20811, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20816},  // L18460
-	0x0725: {"(精九)破军披风", synthSkillTailor, true, true, []synthMat{{20812, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20817},  // L18482
-	0x0726: {"(精九)乌金披风", synthSkillTailor, true, true, []synthMat{{20813, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20818},  // L18504
-	0x0727: {"(精九)梦云披风", synthSkillTailor, true, true, []synthMat{{20814, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20819},  // L18526
-	0x0728: {"(精九)白金披风", synthSkillTailor, true, true, []synthMat{{20815, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20820},  // L18548
-	0x0729: {"(精十)破坛披风", synthSkillTailor, true, true, []synthMat{{20816, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20821},  // L18570
-	0x072A: {"(精十)破军披风", synthSkillTailor, true, true, []synthMat{{20817, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20822},  // L18592
-	0x072B: {"(精十)乌金披风", synthSkillTailor, true, true, []synthMat{{20818, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20823},  // L18614
-	0x072C: {"(精十)梦云披风", synthSkillTailor, true, true, []synthMat{{20819, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20824},  // L18636
-	0x072D: {"(精十)白金披风", synthSkillTailor, true, true, []synthMat{{20820, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20825},  // L18658
-	0x072E: {"(精六)圣火护腕", synthSkillTailor, true, true, []synthMat{{22086, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22801},              // L18680
-	0x072F: {"(精六)霸王护手", synthSkillTailor, true, true, []synthMat{{22087, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22802},              // L18701
-	0x0730: {"(精六)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22088, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22803},              // L18722
-	0x0731: {"(精六)战神护手", synthSkillTailor, true, true, []synthMat{{22089, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22804},              // L18743
-	0x0732: {"(精六)梦天护手", synthSkillTailor, true, true, []synthMat{{22090, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22805},              // L18764
-	0x0733: {"(精七)圣火护腕", synthSkillTailor, true, true, []synthMat{{22801, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22806},              // L18785
-	0x0734: {"(精七)霸王护手", synthSkillTailor, true, true, []synthMat{{22802, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22807},              // L18806
-	0x0735: {"(精七)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22803, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22808},              // L18827
-	0x0736: {"(精七)战神护手", synthSkillTailor, true, true, []synthMat{{22804, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22809},              // L18848
-	0x0737: {"(精七)梦天护手", synthSkillTailor, true, true, []synthMat{{22805, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22810},              // L18869
-	0x0738: {"(精八)圣火护腕", synthSkillTailor, true, true, []synthMat{{22806, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22811},              // L18890
-	0x0739: {"(精八)霸王护手", synthSkillTailor, true, true, []synthMat{{22807, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22812},              // L18911
-	0x073A: {"(精八)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22808, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22813},              // L18932
-	0x073B: {"(精八)战神护手", synthSkillTailor, true, true, []synthMat{{22809, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22814},              // L18953
-	0x073C: {"(精八)梦天护手", synthSkillTailor, true, true, []synthMat{{22810, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22815},              // L18974
-	0x073D: {"(精九)圣火护腕", synthSkillTailor, true, true, []synthMat{{22811, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22816},              // L18995
-	0x073E: {"(精九)霸王护手", synthSkillTailor, true, true, []synthMat{{22812, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22817},              // L19016
-	0x073F: {"(精九)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22813, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22818},              // L19037
-	0x0740: {"(精九)战神护手", synthSkillTailor, true, true, []synthMat{{22814, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22819},              // L19058
-	0x0741: {"(精九)梦天护手", synthSkillTailor, true, true, []synthMat{{22815, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22820},              // L19079
-	0x0742: {"(精十)圣火护腕", synthSkillTailor, true, true, []synthMat{{22816, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22821},              // L19100
-	0x0743: {"(精十)霸王护手", synthSkillTailor, true, true, []synthMat{{22817, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22822},              // L19121
-	0x0744: {"(精十)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22818, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22823},              // L19142
-	0x0745: {"(精十)战神护手", synthSkillTailor, true, true, []synthMat{{22819, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22824},              // L19163
-	0x0746: {"(精十)梦天护手", synthSkillTailor, true, true, []synthMat{{22820, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22825},              // L19184
-	0x0747: {"(精六)灭神盔", synthSkillTailor, true, true, []synthMat{{25075, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25801},   // L16811
-	0x0748: {"(精六)天魁帽", synthSkillTailor, true, true, []synthMat{{25076, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25802},   // L16920
-	0x0749: {"(精六)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25077, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25803}, // L17030
-	0x074A: {"(精六)玄木簪", synthSkillTailor, true, true, []synthMat{{25078, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25804},   // L17140
-	0x074B: {"(精六)飞翔帽", synthSkillTailor, true, true, []synthMat{{25079, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25805},   // L17250
-	0x074C: {"(精七)灭神盔", synthSkillTailor, true, true, []synthMat{{25801, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25806},   // L16832
-	0x074D: {"(精七)天魁帽", synthSkillTailor, true, true, []synthMat{{25082, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25807},   // L16942
-	0x074E: {"(精七)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25803, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25808}, // L17052
-	0x074F: {"(精七)玄木簪", synthSkillTailor, true, true, []synthMat{{25804, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25809},   // L17162
-	0x0750: {"(精七)飞翔帽", synthSkillTailor, true, true, []synthMat{{25805, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25810},   // L17272
-	0x0751: {"(精八)灭神盔", synthSkillTailor, true, true, []synthMat{{25806, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25811},   // L16854
-	0x0752: {"(精八)天魁帽", synthSkillTailor, true, true, []synthMat{{25087, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25812},   // L16964
-	0x0753: {"(精八)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25808, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25813}, // L17074
-	0x0754: {"(精八)玄木簪", synthSkillTailor, true, true, []synthMat{{25809, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25814},   // L17184
-	0x0755: {"(精八)飞翔帽", synthSkillTailor, true, true, []synthMat{{25810, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25815},   // L17294
-	0x0756: {"(精九)灭神盔", synthSkillTailor, true, true, []synthMat{{25811, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25816},   // L16876
-	0x0757: {"(精九)天魁帽", synthSkillTailor, true, true, []synthMat{{25812, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25817},   // L16986
-	0x0758: {"(精九)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25813, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25818}, // L17096
-	0x0759: {"(精九)玄木簪", synthSkillTailor, true, true, []synthMat{{25814, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25819},   // L17206
-	0x075A: {"(精九)飞翔帽", synthSkillTailor, true, true, []synthMat{{25815, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25820},   // L17316
-	0x075B: {"(精十)灭神盔", synthSkillTailor, true, true, []synthMat{{25816, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25821},   // L16898
-	0x075C: {"(精十)天魁帽", synthSkillTailor, true, true, []synthMat{{25817, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25822},   // L17008
-	0x075D: {"(精十)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25818, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25823}, // L17118
-	0x075E: {"(精十)玄木簪", synthSkillTailor, true, true, []synthMat{{25819, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25824},   // L17228
-	0x075F: {"(精十)飞翔帽", synthSkillTailor, true, true, []synthMat{{25820, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25825},   // L17338
-	0x0760: {"(精六)烈地靴", synthSkillTailor, true, true, []synthMat{{26090, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26801},               // L19205
-	0x0761: {"(精六)艮山靴", synthSkillTailor, true, true, []synthMat{{26091, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26802},               // L19226
-	0x0762: {"(精六)定心靴", synthSkillTailor, true, true, []synthMat{{26092, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26803},               // L19247
-	0x0763: {"(精六)修罗靴", synthSkillTailor, true, true, []synthMat{{26093, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26804},               // L19268
-	0x0764: {"(精六)飞马靴", synthSkillTailor, true, true, []synthMat{{26094, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26805},               // L19289
-	0x0765: {"(精七)烈地靴", synthSkillTailor, true, true, []synthMat{{26801, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26806},               // L19310
-	0x0766: {"(精七)艮山靴", synthSkillTailor, true, true, []synthMat{{26802, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26807},               // L19331
-	0x0767: {"(精七)定心靴", synthSkillTailor, true, true, []synthMat{{26803, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26808},               // L19352
-	0x0768: {"(精七)修罗靴", synthSkillTailor, true, true, []synthMat{{26804, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26809},               // L19373
-	0x0769: {"(精七)飞马靴", synthSkillTailor, true, true, []synthMat{{26805, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26810},               // L19394
-	0x076A: {"(精八)烈地靴", synthSkillTailor, true, true, []synthMat{{26806, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26811},               // L19415
-	0x076B: {"(精八)艮山靴", synthSkillTailor, true, true, []synthMat{{26807, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26812},               // L19436
-	0x076C: {"(精八)定心靴", synthSkillTailor, true, true, []synthMat{{26808, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26813},               // L19457
-	0x076D: {"(精八)修罗靴", synthSkillTailor, true, true, []synthMat{{26809, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26814},               // L19478
-	0x076E: {"(精八)飞马靴", synthSkillTailor, true, true, []synthMat{{26810, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26815},               // L19499
-	0x076F: {"(精九)烈地靴", synthSkillTailor, true, true, []synthMat{{26811, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26816},               // L19520
-	0x0770: {"(精九)艮山靴", synthSkillTailor, true, true, []synthMat{{26812, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26817},               // L19541
-	0x0771: {"(精九)定心靴", synthSkillTailor, true, true, []synthMat{{26813, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26818},               // L19562
-	0x0772: {"(精九)修罗靴", synthSkillTailor, true, true, []synthMat{{26814, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26819},               // L19583
-	0x0773: {"(精九)飞马靴", synthSkillTailor, true, true, []synthMat{{26815, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26820},               // L19604
-	0x0774: {"(精十)烈地靴", synthSkillTailor, true, true, []synthMat{{26816, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26821},               // L19625
-	0x0775: {"(精十)艮山靴", synthSkillTailor, true, true, []synthMat{{26817, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26822},               // L19646
-	0x0776: {"(精十)定心靴", synthSkillTailor, true, true, []synthMat{{26818, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26823},               // L19667
-	0x0777: {"(精十)修罗靴", synthSkillTailor, true, true, []synthMat{{26819, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26824},               // L19688
-	0x0778: {"(精十)飞马靴", synthSkillTailor, true, true, []synthMat{{26820, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26825},               // L19709
-	0x0779: {"(精六)幻甲", synthSkillTailor, true, true, []synthMat{{27162, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27801},    // L17360
-	0x077A: {"(精六)巽风战甲", synthSkillTailor, true, true, []synthMat{{27163, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27802},  // L17382
-	0x077B: {"(精六)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27164, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27803},  // L17404
-	0x077C: {"(精六)天后幻衣", synthSkillTailor, true, true, []synthMat{{27165, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27804},  // L17426
-	0x077D: {"(精六)战魂服", synthSkillTailor, true, true, []synthMat{{27166, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27805},   // L17448
-	0x077E: {"(精六)龙王甲", synthSkillTailor, true, true, []synthMat{{27167, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27806},   // L17470
-	0x077F: {"(精六)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27168, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27807},  // L17492
-	0x0780: {"(精七)幻甲", synthSkillTailor, true, true, []synthMat{{27801, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27808},    // L17514
-	0x0781: {"(精七)巽风战甲", synthSkillTailor, true, true, []synthMat{{27802, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27809},  // L17536
-	0x0782: {"(精七)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27803, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27810},  // L17558
-	0x0783: {"(精七)天后幻衣", synthSkillTailor, true, true, []synthMat{{27804, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27811},  // L17580
-	0x0784: {"(精七)战魂服", synthSkillTailor, true, true, []synthMat{{27805, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27812},   // L17602
-	0x0785: {"(精七)龙王甲", synthSkillTailor, true, true, []synthMat{{27806, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27813},   // L17624
-	0x0786: {"(精七)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27807, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27814},  // L17646
-	0x0787: {"(精八)幻甲", synthSkillTailor, true, true, []synthMat{{27808, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27815},    // L17668
-	0x0788: {"(精八)巽风战甲", synthSkillTailor, true, true, []synthMat{{27809, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27816},  // L17690
-	0x0789: {"(精八)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27810, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27817},  // L17712
-	0x078A: {"(精八)天后幻衣", synthSkillTailor, true, true, []synthMat{{27811, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27818},  // L17734
-	0x078B: {"(精八)战魂服", synthSkillTailor, true, true, []synthMat{{27812, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27819},   // L17756
-	0x078C: {"(精八)龙王甲", synthSkillTailor, true, true, []synthMat{{27813, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27820},   // L17778
-	0x078D: {"(精八)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27814, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27821},  // L17800
-	0x078E: {"(精九)幻甲", synthSkillTailor, true, true, []synthMat{{27815, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27822},    // L17822
-	0x078F: {"(精九)巽风战甲", synthSkillTailor, true, true, []synthMat{{27816, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27823},  // L17844
-	0x0790: {"(精九)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27817, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27824},  // L17866
-	0x0791: {"(精九)天后幻衣", synthSkillTailor, true, true, []synthMat{{27818, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27825},  // L17888
-	0x0792: {"(精九)战魂服", synthSkillTailor, true, true, []synthMat{{27819, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27826},   // L17910
-	0x0793: {"(精九)龙王甲", synthSkillTailor, true, true, []synthMat{{27820, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27827},   // L17932
-	0x0794: {"(精九)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27814, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27821},  // L17954
-	0x0795: {"(精十)幻甲", synthSkillTailor, true, true, []synthMat{{27822, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27829},    // L17976
-	0x0796: {"(精十)巽风战甲", synthSkillTailor, true, true, []synthMat{{27823, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27830},  // L17998
-	0x0797: {"(精十)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27824, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27831},  // L18020
-	0x0798: {"(精十)天后幻衣", synthSkillTailor, true, true, []synthMat{{27825, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27832},  // L18042
-	0x0799: {"(精十)战魂服", synthSkillTailor, true, true, []synthMat{{27826, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27833},   // L18064
-	0x079A: {"(精十)龙王甲", synthSkillTailor, true, true, []synthMat{{27827, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27834},   // L18086
-	0x079B: {"(精十)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27828, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27835},  // L18108
-	0x0E89: {"(精一)聖火护腕", synthSkillTailor, true, false, []synthMat{{22054, 1}, {44333, 1}, {44025, 1}, {44015, 1}}, 22066},             // L6167
-	0x0E8D: {"(精一)梦天护手", synthSkillTailor, true, false, []synthMat{{22049, 1}, {44333, 1}, {44025, 1}, {44015, 1}}, 22070},             // L6231
-	0x0E8E: {"(精二)聖火护腕", synthSkillTailor, true, false, []synthMat{{22066, 1}, {44333, 1}, {44025, 1}, {44015, 1}}, 22071},             // L6247
-	0x0F1F: {"(精一)幻甲", synthSkillTailor, true, false, []synthMat{{27116, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27134},               // L4001
-	0x0F26: {"(精二)幻甲", synthSkillTailor, true, false, []synthMat{{27134, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27141},               // L4114
-	0x0F2D: {"(精三)幻甲", synthSkillTailor, true, false, []synthMat{{27141, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27148},               // L4226
-	0x0F34: {"(精四)幻甲", synthSkillTailor, true, false, []synthMat{{27148, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27155},               // L4338
-	0x0F3B: {"(精五)幻甲", synthSkillTailor, true, false, []synthMat{{27155, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27162},               // L4450
-	0x10B3: {"(强化)震天披风", synthSkillTailor, true, false, []synthMat{{20050, 1}, {44333, 4}, {44335, 1}}, 20083},                         // L5541
-	0x10B4: {"(强化)震天护手", synthSkillTailor, true, false, []synthMat{{22059, 1}, {44333, 1}, {44025, 1}, {44015, 1}}, 22092},             // L6568
-	0x10B7: {"(强化)震天盔", synthSkillTailor, true, false, []synthMat{{25048, 1}, {44333, 4}, {44169, 1}}, 25081},                          // L2625
-	0x10B8: {"(强化)震天靴", synthSkillTailor, true, false, []synthMat{{26063, 1}, {44333, 4}, {44025, 1}}, 26096},                          // L7525
-	0x10B9: {"(强化)震天甲", synthSkillTailor, true, false, []synthMat{{27127, 1}, {44333, 2}, {44335, 4}}, 27170},                          // L4562
-	0x2526: {"(精二)修罗靴", synthSkillTailor, true, false, []synthMat{{26073, 1}, {44015, 1}, {44333, 1}, {44025, 1}}, 26078},              // L7250
+	0x071B: {"(精六)破坛披风", synthSkillTailor, true, true, []synthMat{{20077, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20801},  // L18130
+	0x071C: {"(精六)破军披风", synthSkillTailor, true, true, []synthMat{{20078, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20802},  // L18152
+	0x071D: {"(精六)乌金披风", synthSkillTailor, true, true, []synthMat{{20079, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20803},  // L18174
+	0x071E: {"(精六)梦云披风", synthSkillTailor, true, true, []synthMat{{20080, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20804},  // L18196
+	0x071F: {"(精六)白金披风", synthSkillTailor, true, true, []synthMat{{20081, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20805},  // L18218
+	0x0720: {"(精七)破坛披风", synthSkillTailor, true, true, []synthMat{{20801, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20806},  // L18240
+	0x0721: {"(精七)破军披风", synthSkillTailor, true, true, []synthMat{{20802, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20807},  // L18262
+	0x0722: {"(精七)乌金披风", synthSkillTailor, true, true, []synthMat{{20803, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20808},  // L18284
+	0x0723: {"(精七)梦云披风", synthSkillTailor, true, true, []synthMat{{20804, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20809},  // L18306
+	0x0724: {"(精七)白金披风", synthSkillTailor, true, true, []synthMat{{20805, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20810},  // L18328
+	0x0725: {"(精八)破坛披风", synthSkillTailor, true, true, []synthMat{{20806, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20811},  // L18350
+	0x0726: {"(精八)破军披风", synthSkillTailor, true, true, []synthMat{{20807, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20812},  // L18372
+	0x0727: {"(精八)乌金披风", synthSkillTailor, true, true, []synthMat{{20808, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20813},  // L18394
+	0x0728: {"(精八)梦云披风", synthSkillTailor, true, true, []synthMat{{20809, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20814},  // L18416
+	0x0729: {"(精八)白金披风", synthSkillTailor, true, true, []synthMat{{20810, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20815},  // L18438
+	0x072A: {"(精九)破坛披风", synthSkillTailor, true, true, []synthMat{{20811, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20816},  // L18460
+	0x072B: {"(精九)破军披风", synthSkillTailor, true, true, []synthMat{{20812, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20817},  // L18482
+	0x072C: {"(精九)乌金披风", synthSkillTailor, true, true, []synthMat{{20813, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20818},  // L18504
+	0x072D: {"(精九)梦云披风", synthSkillTailor, true, true, []synthMat{{20814, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20819},  // L18526
+	0x072E: {"(精九)白金披风", synthSkillTailor, true, true, []synthMat{{20815, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20820},  // L18548
+	0x072F: {"(精十)破坛披风", synthSkillTailor, true, true, []synthMat{{20816, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20821},  // L18570
+	0x0730: {"(精十)破军披风", synthSkillTailor, true, true, []synthMat{{20817, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20822},  // L18592
+	0x0731: {"(精十)乌金披风", synthSkillTailor, true, true, []synthMat{{20818, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20823},  // L18614
+	0x0732: {"(精十)梦云披风", synthSkillTailor, true, true, []synthMat{{20819, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20824},  // L18636
+	0x0733: {"(精十)白金披风", synthSkillTailor, true, true, []synthMat{{20820, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 20825},  // L18658
+	0x0734: {"(精六)圣火护腕", synthSkillTailor, true, true, []synthMat{{22086, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22801},              // L18680
+	0x0735: {"(精六)霸王护手", synthSkillTailor, true, true, []synthMat{{22087, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22802},              // L18701
+	0x0736: {"(精六)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22088, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22803},              // L18722
+	0x0737: {"(精六)战神护手", synthSkillTailor, true, true, []synthMat{{22089, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22804},              // L18743
+	0x0738: {"(精六)梦天护手", synthSkillTailor, true, true, []synthMat{{22090, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22805},              // L18764
+	0x0739: {"(精七)圣火护腕", synthSkillTailor, true, true, []synthMat{{22801, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22806},              // L18785
+	0x073A: {"(精七)霸王护手", synthSkillTailor, true, true, []synthMat{{22802, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22807},              // L18806
+	0x073B: {"(精七)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22803, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22808},              // L18827
+	0x073C: {"(精七)战神护手", synthSkillTailor, true, true, []synthMat{{22804, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22809},              // L18848
+	0x073D: {"(精七)梦天护手", synthSkillTailor, true, true, []synthMat{{22805, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22810},              // L18869
+	0x073E: {"(精八)圣火护腕", synthSkillTailor, true, true, []synthMat{{22806, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22811},              // L18890
+	0x073F: {"(精八)霸王护手", synthSkillTailor, true, true, []synthMat{{22807, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22812},              // L18911
+	0x0740: {"(精八)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22808, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22813},              // L18932
+	0x0741: {"(精八)战神护手", synthSkillTailor, true, true, []synthMat{{22809, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22814},              // L18953
+	0x0742: {"(精八)梦天护手", synthSkillTailor, true, true, []synthMat{{22810, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22815},              // L18974
+	0x0743: {"(精九)圣火护腕", synthSkillTailor, true, true, []synthMat{{22811, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22816},              // L18995
+	0x0744: {"(精九)霸王护手", synthSkillTailor, true, true, []synthMat{{22812, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22817},              // L19016
+	0x0745: {"(精九)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22813, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22818},              // L19037
+	0x0746: {"(精九)战神护手", synthSkillTailor, true, true, []synthMat{{22814, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22819},              // L19058
+	0x0747: {"(精九)梦天护手", synthSkillTailor, true, true, []synthMat{{22815, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22820},              // L19079
+	0x0748: {"(精十)圣火护腕", synthSkillTailor, true, true, []synthMat{{22816, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22821},              // L19100
+	0x0749: {"(精十)霸王护手", synthSkillTailor, true, true, []synthMat{{22817, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22822},              // L19121
+	0x074A: {"(精十)贪狼护腕", synthSkillTailor, true, true, []synthMat{{22818, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22823},              // L19142
+	0x074B: {"(精十)战神护手", synthSkillTailor, true, true, []synthMat{{22819, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22824},              // L19163
+	0x074C: {"(精十)梦天护手", synthSkillTailor, true, true, []synthMat{{22820, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 22825},              // L19184
+	0x074D: {"(精六)灭神盔", synthSkillTailor, true, true, []synthMat{{25075, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25801},   // L16811
+	0x074E: {"(精六)天魁帽", synthSkillTailor, true, true, []synthMat{{25076, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25802},   // L16920
+	0x074F: {"(精六)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25077, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25803}, // L17030
+	0x0750: {"(精六)玄木簪", synthSkillTailor, true, true, []synthMat{{25078, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25804},   // L17140
+	0x0751: {"(精六)飞翔帽", synthSkillTailor, true, true, []synthMat{{25079, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25805},   // L17250
+	0x0752: {"(精七)灭神盔", synthSkillTailor, true, true, []synthMat{{25801, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25806},   // L16832
+	0x0753: {"(精七)天魁帽", synthSkillTailor, true, true, []synthMat{{25802, 1}, {44015, 1}, {44025, 1}, {44169, 1}, {44333, 1}}, 25807},   // L16942
+	0x0754: {"(精七)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25803, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25808}, // L17052
+	0x0755: {"(精七)玄木簪", synthSkillTailor, true, true, []synthMat{{25804, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25809},   // L17162
+	0x0756: {"(精七)飞翔帽", synthSkillTailor, true, true, []synthMat{{25805, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25810},   // L17272
+	0x0757: {"(精八)灭神盔", synthSkillTailor, true, true, []synthMat{{25806, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25811},   // L16854
+	0x0758: {"(精八)天魁帽", synthSkillTailor, true, true, []synthMat{{25807, 1}, {44015, 1}, {44025, 1}, {44169, 1}, {44333, 1}}, 25812},   // L16964
+	0x0759: {"(精八)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25808, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25813}, // L17074
+	0x075A: {"(精八)玄木簪", synthSkillTailor, true, true, []synthMat{{25809, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25814},   // L17184
+	0x075B: {"(精八)飞翔帽", synthSkillTailor, true, true, []synthMat{{25810, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25815},   // L17294
+	0x075C: {"(精九)灭神盔", synthSkillTailor, true, true, []synthMat{{25811, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25816},   // L16876
+	0x075D: {"(精九)天魁帽", synthSkillTailor, true, true, []synthMat{{25812, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25817},   // L16986
+	0x075E: {"(精九)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25813, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25818}, // L17096
+	0x075F: {"(精九)玄木簪", synthSkillTailor, true, true, []synthMat{{25814, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25819},   // L17206
+	0x0760: {"(精九)飞翔帽", synthSkillTailor, true, true, []synthMat{{25815, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25820},   // L17316
+	0x0761: {"(精十)灭神盔", synthSkillTailor, true, true, []synthMat{{25816, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25821},   // L16898
+	0x0762: {"(精十)天魁帽", synthSkillTailor, true, true, []synthMat{{25817, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25822},   // L17008
+	0x0763: {"(精十)黄金凤头钗", synthSkillTailor, true, true, []synthMat{{25818, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25823}, // L17118
+	0x0764: {"(精十)玄木簪", synthSkillTailor, true, true, []synthMat{{25819, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25824},   // L17228
+	0x0765: {"(精十)飞翔帽", synthSkillTailor, true, true, []synthMat{{25820, 1}, {44333, 1}, {44169, 1}, {44015, 1}, {44025, 1}}, 25825},   // L17338
+	0x0766: {"(精六)烈地靴", synthSkillTailor, true, true, []synthMat{{26090, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26801},               // L19205
+	0x0767: {"(精六)艮山靴", synthSkillTailor, true, true, []synthMat{{26091, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26802},               // L19226
+	0x0768: {"(精六)定心靴", synthSkillTailor, true, true, []synthMat{{26092, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26803},               // L19247
+	0x0769: {"(精六)修罗靴", synthSkillTailor, true, true, []synthMat{{26093, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26804},               // L19268
+	0x076A: {"(精六)飞马靴", synthSkillTailor, true, true, []synthMat{{26094, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26805},               // L19289
+	0x076B: {"(精七)烈地靴", synthSkillTailor, true, true, []synthMat{{26801, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26806},               // L19310
+	0x076C: {"(精七)艮山靴", synthSkillTailor, true, true, []synthMat{{26802, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26807},               // L19331
+	0x076D: {"(精七)定心靴", synthSkillTailor, true, true, []synthMat{{26803, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26808},               // L19352
+	0x076E: {"(精七)修罗靴", synthSkillTailor, true, true, []synthMat{{26804, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26809},               // L19373
+	0x076F: {"(精七)飞马靴", synthSkillTailor, true, true, []synthMat{{26805, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26810},               // L19394
+	0x0770: {"(精八)烈地靴", synthSkillTailor, true, true, []synthMat{{26806, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26811},               // L19415
+	0x0771: {"(精八)艮山靴", synthSkillTailor, true, true, []synthMat{{26807, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26812},               // L19436
+	0x0772: {"(精八)定心靴", synthSkillTailor, true, true, []synthMat{{26808, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26813},               // L19457
+	0x0773: {"(精八)修罗靴", synthSkillTailor, true, true, []synthMat{{26809, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26814},               // L19478
+	0x0774: {"(精八)飞马靴", synthSkillTailor, true, true, []synthMat{{26810, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26815},               // L19499
+	0x0775: {"(精九)烈地靴", synthSkillTailor, true, true, []synthMat{{26811, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26816},               // L19520
+	0x0776: {"(精九)艮山靴", synthSkillTailor, true, true, []synthMat{{26812, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26817},               // L19541
+	0x0777: {"(精九)定心靴", synthSkillTailor, true, true, []synthMat{{26813, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26818},               // L19562
+	0x0778: {"(精九)修罗靴", synthSkillTailor, true, true, []synthMat{{26814, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26819},               // L19583
+	0x0779: {"(精九)飞马靴", synthSkillTailor, true, true, []synthMat{{26815, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26820},               // L19604
+	0x077A: {"(精十)烈地靴", synthSkillTailor, true, true, []synthMat{{26816, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26821},               // L19625
+	0x077B: {"(精十)艮山靴", synthSkillTailor, true, true, []synthMat{{26817, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26822},               // L19646
+	0x077C: {"(精十)定心靴", synthSkillTailor, true, true, []synthMat{{26818, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26823},               // L19667
+	0x077D: {"(精十)修罗靴", synthSkillTailor, true, true, []synthMat{{26819, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26824},               // L19688
+	0x077E: {"(精十)飞马靴", synthSkillTailor, true, true, []synthMat{{26820, 1}, {44333, 1}, {44015, 1}, {44025, 2}}, 26825},               // L19709
+	0x077F: {"(精六)幻甲", synthSkillTailor, true, true, []synthMat{{27162, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27801},    // L17360
+	0x0780: {"(精六)巽风战甲", synthSkillTailor, true, true, []synthMat{{27163, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27802},  // L17382
+	0x0781: {"(精六)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27164, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27803},  // L17404
+	0x0782: {"(精六)天后幻衣", synthSkillTailor, true, true, []synthMat{{27165, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27804},  // L17426
+	0x0783: {"(精六)战魂服", synthSkillTailor, true, true, []synthMat{{27166, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27805},   // L17448
+	0x0784: {"(精六)龙王甲", synthSkillTailor, true, true, []synthMat{{27167, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27806},   // L17470
+	0x0785: {"(精六)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27168, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27807},  // L17492
+	0x0786: {"(精七)幻甲", synthSkillTailor, true, true, []synthMat{{27801, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27808},    // L17514
+	0x0787: {"(精七)巽风战甲", synthSkillTailor, true, true, []synthMat{{27802, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27809},  // L17536
+	0x0788: {"(精七)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27803, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27810},  // L17558
+	0x0789: {"(精七)天后幻衣", synthSkillTailor, true, true, []synthMat{{27804, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27811},  // L17580
+	0x078A: {"(精七)战魂服", synthSkillTailor, true, true, []synthMat{{27805, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27812},   // L17602
+	0x078B: {"(精七)龙王甲", synthSkillTailor, true, true, []synthMat{{27806, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27813},   // L17624
+	0x078C: {"(精七)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27807, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27814},  // L17646
+	0x078D: {"(精八)幻甲", synthSkillTailor, true, true, []synthMat{{27808, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27815},    // L17668
+	0x078E: {"(精八)巽风战甲", synthSkillTailor, true, true, []synthMat{{27809, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27816},  // L17690
+	0x078F: {"(精八)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27810, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27817},  // L17712
+	0x0790: {"(精八)天后幻衣", synthSkillTailor, true, true, []synthMat{{27811, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27818},  // L17734
+	0x0791: {"(精八)战魂服", synthSkillTailor, true, true, []synthMat{{27812, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27819},   // L17756
+	0x0792: {"(精八)龙王甲", synthSkillTailor, true, true, []synthMat{{27813, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27820},   // L17778
+	0x0793: {"(精八)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27814, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27821},  // L17800
+	0x0794: {"(精九)幻甲", synthSkillTailor, true, true, []synthMat{{27815, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27822},    // L17822
+	0x0795: {"(精九)巽风战甲", synthSkillTailor, true, true, []synthMat{{27816, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27823},  // L17844
+	0x0796: {"(精九)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27817, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27824},  // L17866
+	0x0797: {"(精九)天后幻衣", synthSkillTailor, true, true, []synthMat{{27818, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27825},  // L17888
+	0x0798: {"(精九)战魂服", synthSkillTailor, true, true, []synthMat{{27819, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27826},   // L17910
+	0x0799: {"(精九)龙王甲", synthSkillTailor, true, true, []synthMat{{27820, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27827},   // L17932
+	0x079A: {"(精九)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27821, 1}, {44015, 1}, {44025, 1}, {44333, 1}, {44335, 1}}, 27828},  // L17954
+	0x079B: {"(精十)幻甲", synthSkillTailor, true, true, []synthMat{{27822, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27829},    // L17976
+	0x079C: {"(精十)巽风战甲", synthSkillTailor, true, true, []synthMat{{27823, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27830},  // L17998
+	0x079D: {"(精十)梦天罗衫", synthSkillTailor, true, true, []synthMat{{27824, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27831},  // L18020
+	0x079E: {"(精十)天后幻衣", synthSkillTailor, true, true, []synthMat{{27825, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27832},  // L18042
+	0x079F: {"(精十)战魂服", synthSkillTailor, true, true, []synthMat{{27826, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27833},   // L18064
+	0x07A0: {"(精十)龙王甲", synthSkillTailor, true, true, []synthMat{{27827, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27834},   // L18086
+	0x07A1: {"(精十)透绿丝袄", synthSkillTailor, true, true, []synthMat{{27828, 1}, {44333, 1}, {44335, 1}, {44015, 1}, {44025, 1}}, 27835},  // L18108
+	0x04EC: {"(精一)聖火护腕", synthSkillTailor, true, false, []synthMat{{22054, 1}, {44333, 1}, {44025, 1}, {44015, 1}}, 22066},             // L6167
+	0x04F0: {"(精一)梦天护手", synthSkillTailor, true, false, []synthMat{{22049, 1}, {44333, 1}, {44025, 1}, {44015, 1}}, 22070},             // L6231
+	0x04F1: {"(精二)聖火护腕", synthSkillTailor, true, false, []synthMat{{22066, 1}, {44333, 1}, {44025, 1}, {44015, 1}}, 22071},             // L6247
+	0x0537: {"(精一)幻甲", synthSkillTailor, true, false, []synthMat{{27116, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27134},               // L4001
+	0x053E: {"(精二)幻甲", synthSkillTailor, true, false, []synthMat{{27134, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27141},               // L4114
+	0x0545: {"(精三)幻甲", synthSkillTailor, true, false, []synthMat{{27141, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27148},               // L4226
+	0x054C: {"(精四)幻甲", synthSkillTailor, true, false, []synthMat{{27148, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27155},               // L4338
+	0x0553: {"(精五)幻甲", synthSkillTailor, true, false, []synthMat{{27155, 1}, {44333, 1}, {44335, 1}, {44015, 1}}, 27162},               // L4450
+	0x05FF: {"(强化)震天披风", synthSkillTailor, true, false, []synthMat{{20050, 1}, {44333, 4}, {44335, 1}}, 20083},                         // L5541
+	0x0600: {"(强化)震天护手", synthSkillTailor, true, false, []synthMat{{22059, 1}, {44025, 1}, {44333, 4}}, 22092},                         // L6568
+	0x0603: {"(强化)震天盔", synthSkillTailor, true, false, []synthMat{{25048, 1}, {44333, 4}, {44169, 1}}, 25081},                          // L2625
+	0x0604: {"(强化)震天靴", synthSkillTailor, true, false, []synthMat{{26063, 1}, {44333, 4}, {44025, 1}}, 26096},                          // L7525
+	0x0605: {"(强化)震天甲", synthSkillTailor, true, false, []synthMat{{27127, 1}, {44333, 2}, {44335, 4}}, 27170},                          // L4562
+	0x0526: {"(精二)修罗靴", synthSkillTailor, true, false, []synthMat{{26073, 1}, {44015, 1}, {44333, 1}, {44025, 1}}, 26078},              // L7250
 
 	// ---- 铸剑：槽 07 铸剑，先涨熟练度再判定 ----
 	// 私服 `合成物品.ecode:70-24720`。材料量取 `合成技能删除物品` 的实际扣除数；
@@ -839,7 +856,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	// 重复配方号按私服 .判断 链只保留第一条可达分支（如 C4 01 归裁缝「正气披风」）。
 	0x0078: {"匕首", synthSkillSword, true, false, []synthMat{{44021, 1}, {44157, 2}}, 12001},              // L70
 	0x0002: {"卜刀", synthSkillSword, true, false, []synthMat{{44021, 1}, {44157, 3}}, 11002},              // L7540
-	0x018D: {"手指虎", synthSkillSword, true, false, []synthMat{{44021, 5}, {44157, 3}}, 18001},             // L7554
+	0x018D: {"手指虎", synthSkillSword, true, false, []synthMat{{44021, 5}, {44157, 5}}, 18001},             // L7554
 	0x018E: {"掌心虎", synthSkillSword, true, false, []synthMat{{44020, 2}, {44021, 8}, {44157, 5}}, 18002}, // L7568
 	0x018F: {"铁爪", synthSkillSword, true, false, []synthMat{{44020, 7}, {44021, 4}, {44157, 5}}, 18003},  // L7583
 	0x0190: {"钢爪", synthSkillSword, true, false,
@@ -847,13 +864,13 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0191: {"搏击手套", synthSkillSword, true, false,
 		[]synthMat{{44019, 5}, {44018, 3}, {44157, 5}, {44021, 4}}, 18005}, // L7614
 	0x0192: {"混元爪", synthSkillSword, true, false,
-		[]synthMat{{44016, 7}, {62962, 5}, {44018, 3}, {44158, 5}}, 18006}, // L7630
+		[]synthMat{{44016, 7}, {44017, 5}, {44018, 3}, {44158, 5}}, 18006}, // L7630
 	0x0193: {"拳击手套", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44017, 5}, {44018, 5}, {44016, 5}, {44158, 5}}, 18007}, // L7646
 	0x0194: {"流星指", synthSkillSword, true, false,
 		[]synthMat{{44015, 4}, {44017, 1}, {44018, 1}, {44016, 7}, {44160, 5}}, 18008}, // L7663
 	0x0195: {"万劫指", synthSkillSword, true, false,
-		[]synthMat{{44015, 6}, {44017, 2}, {44018, 1}, {44016, 2}, {44161, 5}}, 18009}, // L7680
+		[]synthMat{{44015, 6}, {44016, 4}, {44017, 2}, {44018, 1}, {44161, 5}}, 18009}, // L7680
 	0x01A1: {"灵犀指", synthSkillSword, true, false,
 		[]synthMat{{44015, 1}, {44017, 5}, {44018, 5}, {44016, 5}, {44158, 5}}, 18024}, // L7697
 	0x01A2: {"金龙爪", synthSkillSword, true, false,
@@ -964,7 +981,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x007F: {"冷凝剑", synthSkillSword, true, false,
 		[]synthMat{{44019, 3}, {44020, 2}, {44021, 1}, {44159, 5}}, 12008}, // L8760
 	0x0080: {"玉石短剑", synthSkillSword, true, false,
-		[]synthMat{{44018, 3}, {44019, 1}, {44020, 3}, {44159, 5}}, 12009}, // L8776
+		[]synthMat{{44018, 3}, {44019, 1}, {44020, 2}, {44159, 5}}, 12009}, // L8776
 	0x0082: {"楚王剑", synthSkillSword, true, false,
 		[]synthMat{{44018, 3}, {44019, 2}, {44020, 2}, {44159, 5}}, 12011}, // L8808
 	0x0083: {"白龙剑", synthSkillSword, true, false,
@@ -992,7 +1009,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0094: {"鱼肠剑", synthSkillSword, true, false,
 		[]synthMat{{44015, 3}, {44016, 5}, {44017, 3}, {44018, 2}, {44160, 5}}, 12029}, // L9007
 	0x0095: {"烈焰剑", synthSkillSword, true, false,
-		[]synthMat{{44017, 1}, {44018, 2}, {44020, 2}, {44159, 5}}, 12030}, // L9024
+		[]synthMat{{44017, 1}, {44018, 3}, {44020, 2}, {44159, 5}}, 12030}, // L9024
 	0x0096: {"龙火剑", synthSkillSword, true, false,
 		[]synthMat{{44016, 5}, {44017, 4}, {44018, 2}, {44019, 2}, {44160, 5}}, 12031}, // L9040
 	0x0098: {"白剑", synthSkillSword, true, false,
@@ -1009,7 +1026,7 @@ var synthRecipes = map[uint16]synthRecipe{
 		[]synthMat{{44015, 4}, {12026, 1}, {23010, 1}, {23011, 1}, {44161, 5}}, 12039}, // L9152
 	0x009F: {"龙渊剑", synthSkillSword, true, false,
 		[]synthMat{{44015, 4}, {12025, 1}, {23012, 1}, {23013, 1}, {44161, 5}}, 12040}, // L9169
-	0x00A0: {"玉剑", synthSkillSword, true, false, []synthMat{{44021, 2}, {44020, 1}, {44157, 5}}, 12041}, // L9186
+	0x00A0: {"玉剑", synthSkillSword, true, false, []synthMat{{44020, 1}, {44021, 1}, {44157, 4}}, 12041}, // L9186
 	0x00A1: {"白虹剑", synthSkillSword, true, false,
 		[]synthMat{{44016, 6}, {44017, 4}, {44018, 1}, {44019, 1}, {44160, 5}}, 12042}, // L9201
 	0x00AF: {"金钱剑", synthSkillSword, true, false,
@@ -1025,7 +1042,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x00B4: {"软剑", synthSkillSword, true, false,
 		[]synthMat{{44016, 6}, {44017, 4}, {44018, 2}, {44019, 1}, {44160, 5}}, 12072}, // L9302
 	0x00B5: {"白雲剑", synthSkillSword, true, false,
-		[]synthMat{{44015, 3}, {44016, 3}, {44017, 6}, {44019, 1}, {44160, 5}}, 12073}, // L9319
+		[]synthMat{{44015, 3}, {44016, 3}, {44017, 6}, {44160, 5}}, 12073}, // L9319
 	0x00B6: {"魂飞剑", synthSkillSword, true, false,
 		[]synthMat{{44015, 3}, {44016, 5}, {44017, 2}, {44018, 3}, {44160, 5}}, 12074}, // L9336
 	0x00B7: {"青雲剑", synthSkillSword, true, false,
@@ -1079,7 +1096,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x00E5: {"(强化)凝雪剑", synthSkillSword, true, false, []synthMat{{12076, 1}, {44025, 3}, {44170, 5}}, 12121},   // L10047
 	0x04C1: {"振威剑", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 2}, {44170, 2}, {44034, 1}}, 12132}, // L10062
-	0x0D6F: {"强化振威剑", synthSkillSword, true, false,
+	0x04C9: {"强化振威剑", synthSkillSword, true, false,
 		[]synthMat{{12132, 1}, {44015, 1}, {44025, 1}, {44170, 1}}, 12136}, // L10078
 	0x0569: {"(精一)胜邪剑", synthSkillSword, true, true,
 		[]synthMat{{12027, 1}, {44015, 2}, {44025, 1}, {44170, 1}}, 12138}, // L10094
@@ -1152,7 +1169,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x00EB: {"龙头枴杖", synthSkillSword, true, false,
 		[]synthMat{{44016, 6}, {44017, 4}, {44018, 5}, {44160, 5}}, 13006}, // L11706
 	0x00EC: {"龙头钢杖", synthSkillSword, true, false,
-		[]synthMat{{44016, 6}, {44017, 4}, {44018, 5}, {44160, 5}}, 13007}, // L11722
+		[]synthMat{{44015, 3}, {44016, 3}, {44018, 3}, {44160, 5}}, 13007}, // L11722
 	0x00ED: {"铁禅杖", synthSkillSword, true, false,
 		[]synthMat{{44017, 1}, {44018, 2}, {44019, 2}, {44020, 3}, {44159, 5}}, 13008}, // L11738
 	0x00EE: {"转轮杖", synthSkillSword, true, false,
@@ -1193,14 +1210,14 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0117: {"(强化)玄武杖", synthSkillSword, true, false, []synthMat{{13029, 1}, {44025, 3}, {44170, 5}}, 13054},  // L12185
 	0x0118: {"(强化)朱雀杖", synthSkillSword, true, false, []synthMat{{13030, 1}, {44025, 3}, {44170, 5}}, 13055},  // L12200
 	0x0119: {"(强化)白虎杖", synthSkillSword, true, false, []synthMat{{13031, 1}, {44025, 3}, {44170, 5}}, 13056},  // L12215
-	0x001A: {"(强化)麒麟杖", synthSkillSword, true, false, []synthMat{{13032, 1}, {44025, 3}, {44170, 5}}, 13057},  // L12230
-	0x001B: {"(强化)青龙杖", synthSkillSword, true, false, []synthMat{{13033, 1}, {44025, 3}, {44170, 5}}, 13058},  // L12245
-	0x001C: {"(强化)碧竹棒", synthSkillSword, true, false, []synthMat{{13034, 1}, {44025, 3}, {44170, 5}}, 13059},  // L12260
+	0x011A: {"(强化)麒麟杖", synthSkillSword, true, false, []synthMat{{13032, 1}, {44025, 3}, {44170, 5}}, 13057},  // L12230
+	0x011B: {"(强化)青龙杖", synthSkillSword, true, false, []synthMat{{13033, 1}, {44025, 3}, {44170, 5}}, 13058},  // L12245
+	0x011C: {"(强化)碧竹棒", synthSkillSword, true, false, []synthMat{{13034, 1}, {44025, 3}, {44170, 5}}, 13059},  // L12260
 	0x04AC: {"天神手杖", synthSkillSword, true, false,
 		[]synthMat{{13011, 1}, {44015, 4}, {23010, 1}, {23011, 1}, {44161, 5}}, 13065}, // L12275
 	0x04C2: {"振威杖", synthSkillSword, true, false,
 		[]synthMat{{44025, 2}, {44015, 2}, {44170, 2}, {44034, 1}}, 13068}, // L12292
-	0x0D70: {"强化振威杖", synthSkillSword, true, false,
+	0x04CA: {"强化振威杖", synthSkillSword, true, false,
 		[]synthMat{{13068, 1}, {44025, 1}, {44015, 1}, {44170, 1}}, 13072}, // L12308
 	0x0578: {"(精一)蛇杖", synthSkillSword, true, true,
 		[]synthMat{{13013, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 13073}, // L12324
@@ -1284,7 +1301,7 @@ var synthRecipes = map[uint16]synthRecipe{
 		[]synthMat{{44015, 4}, {14012, 1}, {23010, 1}, {23011, 1}, {44161, 5}}, 14054}, // L13109
 	0x04C3: {"振威枪", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 2}, {44170, 2}, {44034, 1}}, 14058}, // L13126
-	0x0D71: {"强化振威枪", synthSkillSword, true, false,
+	0x04CB: {"强化振威枪", synthSkillSword, true, false,
 		[]synthMat{{44015, 1}, {44025, 1}, {14058, 1}, {44170, 1}}, 14062}, // L13142
 	0x05A5: {"(精一)毁天灭地枪", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 1}, {14014, 1}, {44170, 1}}, 14063}, // L13158
@@ -1316,13 +1333,13 @@ var synthRecipes = map[uint16]synthRecipe{
 		[]synthMat{{44015, 2}, {44025, 1}, {14073, 1}, {44170, 1}}, 14076}, // L13366
 	0x05B3: {"(精五)碧落枪", synthSkillSword, true, true,
 		[]synthMat{{44015, 2}, {44025, 1}, {14074, 1}, {44170, 1}}, 14077}, // L13382
-	0x106C: {"(精一)不二枪", synthSkillSword, true, false,
+	0x05DC: {"(精一)不二枪", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 1}, {14035, 1}, {44170, 1}}, 14078}, // L13398
-	0x106D: {"(精一)阴阳勾", synthSkillSword, true, false,
+	0x05DD: {"(精一)阴阳勾", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 1}, {14033, 1}, {44170, 1}}, 14079}, // L13414
-	0x106E: {"(精二)不二枪", synthSkillSword, true, false,
+	0x05DE: {"(精二)不二枪", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 1}, {14078, 1}, {44170, 1}}, 14080}, // L13430
-	0x106F: {"(精二)阴阳勾", synthSkillSword, true, false,
+	0x05DF: {"(精二)阴阳勾", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 1}, {14079, 1}, {44170, 1}}, 14081}, // L13446
 	0x05E0: {"(精三)不二枪", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 1}, {14080, 1}, {44170, 1}}, 14082}, // L13462
@@ -1386,7 +1403,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x002D: {"狮头宝刀", synthSkillSword, true, false,
 		[]synthMat{{44015, 3}, {44016, 5}, {44017, 2}, {44018, 2}, {44160, 5}}, 11045}, // L14050
 	0x002E: {"龙王刀", synthSkillSword, true, false,
-		[]synthMat{{44015, 3}, {23008, 1}, {23009, 1}, {11020, 1}, {44161, 5}}, 11046}, // L14067
+		[]synthMat{{11020, 1}, {23008, 1}, {23009, 1}, {44015, 4}, {44161, 5}}, 11046}, // L14067
 	0x0035: {"欣悦刀", synthSkillSword, true, false, []synthMat{{44019, 2}, {44020, 1}, {44159, 5}}, 11053}, // L14084
 	0x0036: {"新月刀", synthSkillSword, true, false, []synthMat{{44019, 2}, {44020, 2}, {44159, 5}}, 11054}, // L14099
 	0x0037: {"冰雪刀", synthSkillSword, true, false, []synthMat{{44019, 2}, {44020, 3}, {44159, 5}}, 11055}, // L14114
@@ -1395,7 +1412,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0039: {"狂风刀", synthSkillSword, true, false,
 		[]synthMat{{44017, 4}, {44018, 2}, {44019, 1}, {44159, 5}}, 11057}, // L14145
 	0x003A: {"无名刀", synthSkillSword, true, false,
-		[]synthMat{{44016, 5}, {44017, 2}, {44018, 1}, {44019, 1}, {44159, 5}}, 11058}, // L14161
+		[]synthMat{{44016, 5}, {44017, 2}, {44018, 1}, {44019, 1}, {44160, 5}}, 11058}, // L14161
 	0x003B: {"武魂刀", synthSkillSword, true, false,
 		[]synthMat{{44016, 5}, {44017, 3}, {44018, 2}, {44160, 5}}, 11059}, // L14178
 	0x003C: {"战神刀", synthSkillSword, true, false,
@@ -1409,7 +1426,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x004A: {"火龙刀", synthSkillSword, true, false,
 		[]synthMat{{44015, 3}, {44016, 6}, {44017, 6}, {44018, 4}, {44160, 5}}, 11081}, // L14262
 	0x004B: {"土龙刀", synthSkillSword, true, false,
-		[]synthMat{{44015, 3}, {44016, 6}, {44017, 6}, {44018, 4}, {44160, 5}}, 11082}, // L14279
+		[]synthMat{{44015, 2}, {44016, 5}, {44017, 5}, {44018, 5}, {44158, 5}}, 11082}, // L14279
 	0x004C: {"五帝尊刀", synthSkillSword, true, false,
 		[]synthMat{{44015, 10}, {44016, 12}, {44017, 6}, {44018, 6}, {44160, 5}}, 11083}, // L14296
 	0x004D: {"(强化)鬼头刀", synthSkillSword, true, false, []synthMat{{11014, 1}, {44025, 3}, {44170, 5}}, 11084},   // L14313
@@ -1457,7 +1474,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0077: {"(强化)五帝尊刀", synthSkillSword, true, false, []synthMat{{11083, 1}, {44025, 3}, {44170, 5}}, 11126},  // L14958
 	0x04C0: {"振威刀", synthSkillSword, true, false,
 		[]synthMat{{44015, 2}, {44025, 2}, {44170, 2}, {44034, 1}}, 11136}, // L14973
-	0x0D6E: {"强化振威刀", synthSkillSword, true, false,
+	0x04C8: {"强化振威刀", synthSkillSword, true, false,
 		[]synthMat{{44015, 1}, {44025, 1}, {44170, 1}, {11136, 1}}, 11140}, // L14989
 	0x055A: {"(精一)紫金刀", synthSkillSword, true, true,
 		[]synthMat{{11022, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11141}, // L15005
@@ -1491,21 +1508,21 @@ var synthRecipes = map[uint16]synthRecipe{
 		[]synthMat{{11152, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11155}, // L15230
 	0x05B4: {"(精一)龙王刀", synthSkillSword, true, false,
 		[]synthMat{{11046, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11156}, // L15246
-	0x101D: {"(精一)五帝尊刀", synthSkillSword, true, false,
+	0x05B5: {"(精一)五帝尊刀", synthSkillSword, true, false,
 		[]synthMat{{11126, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11157}, // L15262
-	0x101E: {"(精一)金龙刀", synthSkillSword, true, false,
+	0x05B6: {"(精一)金龙刀", synthSkillSword, true, false,
 		[]synthMat{{11121, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11158}, // L15278
-	0x101F: {"(精二)龙王刀", synthSkillSword, true, false,
+	0x05B7: {"(精二)龙王刀", synthSkillSword, true, false,
 		[]synthMat{{11156, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11159}, // L15294
-	0x1020: {"(精二)五帝尊刀", synthSkillSword, true, false,
+	0x05B8: {"(精二)五帝尊刀", synthSkillSword, true, false,
 		[]synthMat{{11157, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11160}, // L15310
-	0x1021: {"(精二)金龙刀", synthSkillSword, true, false,
+	0x05B9: {"(精二)金龙刀", synthSkillSword, true, false,
 		[]synthMat{{11158, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11161}, // L15326
-	0x1022: {"(精三)龙王刀", synthSkillSword, true, false,
+	0x05BA: {"(精三)龙王刀", synthSkillSword, true, false,
 		[]synthMat{{11159, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11162}, // L15342
-	0x1023: {"(精三)五帝尊刀", synthSkillSword, true, false,
+	0x05BB: {"(精三)五帝尊刀", synthSkillSword, true, false,
 		[]synthMat{{11160, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11163}, // L15358
-	0x1024: {"(精三)金龙刀", synthSkillSword, true, false,
+	0x05BC: {"(精三)金龙刀", synthSkillSword, true, false,
 		[]synthMat{{11161, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11164}, // L15374
 	0x05BD: {"(精四)龙王刀", synthSkillSword, true, false,
 		[]synthMat{{11162, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 11165}, // L15390
@@ -1543,7 +1560,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x0155: {"拂尘", synthSkillSword, true, false, []synthMat{{44020, 1}, {44330, 1}, {44156, 1}}, 15012},  // L15665
 	0x0156: {"珠索", synthSkillSword, true, false, []synthMat{{44019, 2}, {44329, 3}, {44018, 2}}, 15013},  // L15680
 	0x0157: {"马鞭", synthSkillSword, true, false, []synthMat{{44328, 5}}, 15014},                          // L15695
-	0x0158: {"铁鍊", synthSkillSword, true, false, []synthMat{{44021, 3}}, 15015},                          // L15708
+	0x0158: {"铁鍊", synthSkillSword, true, false, []synthMat{{44020, 2}, {44021, 3}}, 15015},              // L15708
 	0x0163: {"断魂索", synthSkillSword, true, false, []synthMat{{44018, 4}, {44019, 3}, {44159, 3}}, 15031}, // L15721
 	0x0164: {"金锻软鞭", synthSkillSword, true, false,
 		[]synthMat{{44017, 4}, {44018, 2}, {44019, 1}, {44159, 5}}, 15032}, // L15736
@@ -1595,7 +1612,7 @@ var synthRecipes = map[uint16]synthRecipe{
 	0x018A: {"(强化)飞凤鞭", synthSkillSword, true, false, []synthMat{{15038, 1}, {44025, 3}, {44170, 5}}, 15070},  // L16318
 	0x018B: {"(强化)黑髮拂尘", synthSkillSword, true, false, []synthMat{{15039, 1}, {44025, 3}, {44170, 5}}, 15071}, // L16333
 	0x018C: {"(强化)紫缎软索", synthSkillSword, true, false, []synthMat{{15040, 1}, {44025, 3}, {44170, 5}}, 15072}, // L16348
-	0x0D72: {"强化振威鞭", synthSkillSword, true, false,
+	0x04CC: {"强化振威鞭", synthSkillSword, true, false,
 		[]synthMat{{44015, 1}, {44025, 1}, {44170, 1}, {15082, 1}}, 15086}, // L16379
 	0x0587: {"(精一)金龙鞭", synthSkillSword, true, true,
 		[]synthMat{{15009, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15087}, // L16395
@@ -1627,17 +1644,17 @@ var synthRecipes = map[uint16]synthRecipe{
 		[]synthMat{{15097, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15100}, // L16603
 	0x0595: {"(精五)毒龙鞭(银)", synthSkillSword, true, true,
 		[]synthMat{{15098, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15101}, // L16619
-	0x1080: {"(精一)软虹蛛索", synthSkillSword, true, false,
+	0x05E6: {"(精一)软虹蛛索", synthSkillSword, true, false,
 		[]synthMat{{15048, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15102}, // L16635
-	0x1081: {"(精一)毒龙鞭", synthSkillSword, true, false,
+	0x05E7: {"(精一)毒龙鞭", synthSkillSword, true, false,
 		[]synthMat{{15046, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15103}, // L16651
-	0x1082: {"(精二)软虹蛛索", synthSkillSword, true, false,
+	0x05E8: {"(精二)软虹蛛索", synthSkillSword, true, false,
 		[]synthMat{{15102, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15104}, // L16667
-	0x1083: {"(精二)毒龙鞭", synthSkillSword, true, false,
+	0x05E9: {"(精二)毒龙鞭", synthSkillSword, true, false,
 		[]synthMat{{15103, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15105}, // L16683
-	0x1084: {"(精三)软虹蛛索", synthSkillSword, true, false,
+	0x05EA: {"(精三)软虹蛛索", synthSkillSword, true, false,
 		[]synthMat{{15104, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15106}, // L16699
-	0x1085: {"(精三)毒龙鞭", synthSkillSword, true, false,
+	0x05EB: {"(精三)毒龙鞭", synthSkillSword, true, false,
 		[]synthMat{{15105, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15107}, // L16715
 	0x05EC: {"(精四)软虹蛛索", synthSkillSword, true, false,
 		[]synthMat{{15106, 1}, {44025, 1}, {44170, 1}, {44015, 2}}, 15108}, // L16731
@@ -2083,38 +2100,345 @@ var synthRecipes = map[uint16]synthRecipe{
 		[]synthMat{{48954, 1}, {44015, 2}, {44025, 2}, {44129, 3}}, 48960}, // L1491
 	0x0714: {"(强化)至尊天命之魂(爪)", synthSkillArtisan, true, false,
 		[]synthMat{{48955, 1}, {44015, 2}, {44025, 2}, {44129, 3}}, 48961}, // L1507
-	0x079C: {"青龙暴麟甲", synthSkillArtisan, true, false,
+	0x07A2: {"青龙暴麟甲", synthSkillArtisan, true, false,
 		[]synthMat{{61221, 1}, {48934, 2}, {44074, 5}, {44129, 5}}, 48931}, // L1523
-	0x079D: {"玄武御龟甲", synthSkillArtisan, true, false,
+	0x07A3: {"玄武御龟甲", synthSkillArtisan, true, false,
 		[]synthMat{{61221, 1}, {48998, 2}, {44073, 5}, {44129, 5}}, 48995}, // L1539
-	0x079E: {"白虎霸武甲", synthSkillArtisan, true, false,
+	0x07A4: {"白虎霸武甲", synthSkillArtisan, true, false,
 		[]synthMat{{61221, 1}, {48359, 2}, {44072, 5}, {44129, 5}}, 48356}, // L1555
-	0x079F: {"麒麟慧心甲", synthSkillArtisan, true, false,
+	0x07A5: {"麒麟慧心甲", synthSkillArtisan, true, false,
 		[]synthMat{{61221, 1}, {48939, 2}, {44075, 5}, {44129, 5}}, 48936}, // L1571
-	0x07A0: {"朱雀天羽甲", synthSkillArtisan, true, false,
+	0x07A6: {"朱雀天羽甲", synthSkillArtisan, true, false,
 		[]synthMat{{61221, 1}, {48354, 2}, {44071, 5}, {44129, 5}}, 48351}, // L1587
-	0x07B9: {"(精一)至尊武罡心镜", synthSkillArtisan, true, true,
+	0x07CD: {"(精一)至尊武罡心镜", synthSkillArtisan, true, true,
 		[]synthMat{{48980, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48981}, // L1603
-	0x07BA: {"(精二)至尊武罡心镜", synthSkillArtisan, true, true,
-		[]synthMat{{48971, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48982}, // L1619
-	0x07BB: {"(精三)至尊武罡心镜", synthSkillArtisan, true, true,
+	0x07CE: {"(精二)至尊武罡心镜", synthSkillArtisan, true, true,
+		[]synthMat{{44025, 3}, {44129, 4}, {48981, 1}, {48991, 3}}, 48982}, // L1619
+	0x07CF: {"(精三)至尊武罡心镜", synthSkillArtisan, true, true,
 		[]synthMat{{48982, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48983}, // L1635
-	0x07BC: {"(精四)至尊武罡心镜", synthSkillArtisan, true, true,
+	0x07D0: {"(精四)至尊武罡心镜", synthSkillArtisan, true, true,
 		[]synthMat{{48983, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48984}, // L1651
-	0x07BD: {"(精五)至尊武罡心镜", synthSkillArtisan, true, true,
+	0x07D1: {"(精五)至尊武罡心镜", synthSkillArtisan, true, true,
 		[]synthMat{{48984, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48985}, // L1667
-	0x07BE: {"(精六)至尊武罡心镜", synthSkillArtisan, true, true,
-		[]synthMat{{48985, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48986}, // L1683
-	0x07BF: {"(精七)至尊武罡心镜", synthSkillArtisan, true, true,
-		[]synthMat{{48986, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48987}, // L1699
-	0x07C0: {"(精八)至尊武罡心镜", synthSkillArtisan, true, true,
-		[]synthMat{{48987, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48988}, // L1715
-	0x07C1: {"(精九)至尊武罡心镜", synthSkillArtisan, true, true,
-		[]synthMat{{48988, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48989}, // L1731
-	0x07C2: {"(精十)至尊武罡心镜", synthSkillArtisan, true, true,
-		[]synthMat{{48989, 1}, {44025, 3}, {48991, 3}, {44129, 4}}, 48990}, // L1747
-	0x07C8: {"二阶上古升星石", synthSkillArtisan, true, false, []synthMat{{48250, 3}}, 48251}, // L1763
-	0x07C9: {"三阶上古升星石", synthSkillArtisan, true, false, []synthMat{{48251, 3}}, 48252}, // L1776
+	0x07D2: {"(精六)至尊武罡心镜", synthSkillArtisan, true, true,
+		[]synthMat{{44025, 4}, {44129, 5}, {48985, 1}, {48991, 4}}, 48986}, // L1683
+	0x07D3: {"(精七)至尊武罡心镜", synthSkillArtisan, true, true,
+		[]synthMat{{44025, 4}, {44129, 5}, {48986, 1}, {48991, 4}}, 48987}, // L1699
+	0x07D4: {"(精八)至尊武罡心镜", synthSkillArtisan, true, true,
+		[]synthMat{{44025, 4}, {44129, 5}, {48987, 1}, {48991, 4}}, 48988}, // L1715
+	0x07D5: {"(精九)至尊武罡心镜", synthSkillArtisan, true, true,
+		[]synthMat{{44025, 4}, {44129, 5}, {48988, 1}, {48991, 4}}, 48989}, // L1731
+	0x07D6: {"(精十)至尊武罡心镜", synthSkillArtisan, true, true,
+		[]synthMat{{44025, 4}, {44129, 5}, {48989, 1}, {48991, 4}}, 48990}, // L1747
+	0x07DC: {"二阶上古升星石", synthSkillArtisan, true, false, []synthMat{{48250, 3}}, 48251}, // L1763
+	0x07DD: {"三阶上古升星石", synthSkillArtisan, true, false, []synthMat{{48251, 3}}, 48252}, // L1776
+	// ---- 2026-12-14 按客户端 cmpnent.dat 补齐（原私服源码未实现）----
+	// 配方号 = 表内索引 + 1；技能取每条 [17] 字段（58929 + 10×技能槽），
+	// 材料/产物照抄客户端表。原表里材料为空壳的 220 条（客户端占位）与
+	// 技能不属于这九门（药类 169 条）的配方不在此列。
+	// 工匠
+	0x03DF: {"木制箭塔", synthSkillArtisan, true, false, []synthMat{{36001, 1000}, {44014, 20}, {44156, 50}, {44157, 700}}, 49001},
+	0x03E0: {"石制箭塔", synthSkillArtisan, true, false, []synthMat{{36001, 5000}, {44007, 60}, {44014, 50}, {44156, 20}, {44157, 1300}}, 49002},
+	0x03E1: {"木箭坑", synthSkillArtisan, true, false, []synthMat{{36001, 50}, {44007, 5}, {44014, 10}, {44156, 5}, {44157, 200}}, 49003},
+	0x03E2: {"火龙阵", synthSkillArtisan, true, false, []synthMat{{36001, 50}, {44007, 5}, {44014, 10}, {44156, 5}, {44157, 200}}, 49004},
+	0x03E3: {"落石海", synthSkillArtisan, true, false, []synthMat{{36001, 50}, {44007, 5}, {44014, 10}, {44156, 5}, {44157, 200}}, 49005},
+	0x03E4: {"木墙", synthSkillArtisan, true, false, []synthMat{{36001, 300}, {44007, 2}, {44014, 2}, {44156, 6}, {44157, 100}}, 49006},
+	0x03E5: {"石墙", synthSkillArtisan, true, false, []synthMat{{36001, 35000}, {44007, 1000}, {44014, 40}, {44156, 20}, {44157, 10}}, 49007},
+	0x03E6: {"木制城门", synthSkillArtisan, true, false, []synthMat{{36001, 2000}, {44007, 10}, {44014, 10}, {44156, 80}, {44157, 1000}}, 49008},
+	0x03E7: {"石制城门", synthSkillArtisan, true, false, []synthMat{{36001, 100000}, {44007, 3000}, {44014, 40}, {44156, 20}, {44157, 10}}, 49009},
+	0x03E8: {"茶几", synthSkillArtisan, true, false, []synthMat{{36001, 10}, {44014, 0}, {44156, 1}, {44157, 10}}, 49010},
+	0x03E9: {"矮几", synthSkillArtisan, true, false, []synthMat{{36001, 20}, {44014, 0}, {44156, 2}, {44157, 20}}, 49011},
+	0x03EA: {"圆桌", synthSkillArtisan, true, false, []synthMat{{36001, 30}, {44014, 0}, {44156, 3}, {44157, 30}}, 49012},
+	0x03EB: {"方桌", synthSkillArtisan, true, false, []synthMat{{36001, 40}, {44014, 0}, {44156, 4}, {44157, 40}}, 49013},
+	0x03EC: {"长桌", synthSkillArtisan, true, false, []synthMat{{36001, 50}, {44014, 0}, {44156, 5}, {44157, 50}}, 49014},
+	0x03ED: {"竹制方桌", synthSkillArtisan, true, false, []synthMat{{36001, 60}, {44014, 0}, {44156, 6}, {44157, 60}}, 49015},
+	0x03EE: {"大理石长桌", synthSkillArtisan, true, false, []synthMat{{36001, 70}, {44014, 0}, {44156, 7}, {44157, 70}}, 49016},
+	0x03EF: {"圆椅", synthSkillArtisan, true, false, []synthMat{{36001, 10}, {44014, 0}, {44156, 1}, {44157, 10}}, 49017},
+	0x03F0: {"方椅", synthSkillArtisan, true, false, []synthMat{{36001, 20}, {44014, 0}, {44156, 2}, {44157, 20}}, 49018},
+	0x03F1: {"两人坐长椅（石制）", synthSkillArtisan, true, false, []synthMat{{36001, 30}, {44014, 0}, {44156, 3}, {44157, 30}}, 49019},
+	0x03F2: {"两人坐长椅（木制）", synthSkillArtisan, true, false, []synthMat{{36001, 40}, {44014, 0}, {44156, 4}, {44157, 40}}, 49020},
+	0x03F3: {"太师椅", synthSkillArtisan, true, false, []synthMat{{36001, 50}, {44014, 0}, {44156, 5}, {44157, 50}}, 49021},
+	0x03F4: {"龙椅", synthSkillArtisan, true, false, []synthMat{{36001, 60}, {44014, 0}, {44156, 6}, {44157, 60}}, 49022},
+	0x03F5: {"单人床", synthSkillArtisan, true, false, []synthMat{{36001, 100}, {44014, 1}, {44156, 1}, {44157, 20}}, 49025},
+	0x03F6: {"双人床", synthSkillArtisan, true, false, []synthMat{{36001, 200}, {44014, 2}, {44156, 2}, {44157, 30}}, 49026},
+	0x0411: {"大型置物柜", synthSkillArtisan, true, false, []synthMat{{44015, 1}, {44151, 10}, {44152, 10}, {44329, 5}, {44331, 3}}, 49501},
+	0x0412: {"小型木柜", synthSkillArtisan, true, false, []synthMat{{44016, 3}, {44152, 10}, {44153, 10}, {44329, 3}, {44331, 1}}, 49502},
+	0x0413: {"木板床", synthSkillArtisan, true, false, []synthMat{{44016, 8}, {44152, 6}, {44153, 16}, {44329, 2}, {44331, 1}}, 49503},
+	0x0414: {"雕花木纹床", synthSkillArtisan, true, false, []synthMat{{44016, 15}, {44151, 24}, {44152, 8}, {44329, 10}, {44331, 4}}, 49504},
+	0x0415: {"围棋盘", synthSkillArtisan, true, false, []synthMat{{44015, 1}, {44016, 6}, {44151, 10}, {44152, 8}, {44153, 12}}, 49505},
+	0x0416: {"大型书柜", synthSkillArtisan, true, false, []synthMat{{44015, 3}, {44016, 12}, {44151, 16}, {44152, 16}, {44153, 20}}, 49506},
+	0x0417: {"书架", synthSkillArtisan, true, false, []synthMat{{44016, 10}, {44017, 8}, {44151, 5}, {44152, 10}, {44153, 18}}, 49507},
+	0x0418: {"贩卖摊", synthSkillArtisan, true, false, []synthMat{{44016, 12}, {44017, 8}, {44152, 12}, {44153, 10}, {44331, 3}}, 49508},
+	0x0419: {"收购摊", synthSkillArtisan, true, false, []synthMat{{44016, 12}, {44017, 8}, {44152, 12}, {44153, 10}, {44331, 3}}, 49509},
+	0x041C: {"木制屏风", synthSkillArtisan, true, false, []synthMat{{44153, 2}, {44154, 10}, {44155, 12}, {44156, 20}}, 49512},
+	0x041D: {"锦缎屏风", synthSkillArtisan, true, false, []synthMat{{44151, 6}, {44152, 6}, {44153, 8}, {44329, 5}, {44331, 5}}, 49513},
+	0x041E: {"翠绿瓷器", synthSkillArtisan, true, false, []synthMat{{44016, 5}, {44017, 5}, {44018, 4}, {44019, 3}, {44020, 6}}, 49514},
+	0x041F: {"柳树春仲", synthSkillArtisan, true, false, []synthMat{{44016, 20}, {44017, 16}, {44018, 8}, {44019, 6}, {44020, 8}}, 49515},
+	0x0420: {"杉松木桌", synthSkillArtisan, true, false, []synthMat{{44153, 4}, {44154, 10}, {44155, 10}, {44156, 16}, {44329, 3}}, 49516},
+	0x0421: {"红桧木桌", synthSkillArtisan, true, false, []synthMat{{44151, 4}, {44152, 12}, {44153, 12}, {44154, 20}, {44329, 6}}, 49517},
+	0x0422: {"杉松木椅", synthSkillArtisan, true, false, []synthMat{{44017, 8}, {44153, 2}, {44154, 6}, {44329, 5}, {44330, 20}}, 49518},
+	0x0423: {"红桧木椅", synthSkillArtisan, true, false, []synthMat{{44016, 8}, {44151, 2}, {44152, 6}, {44329, 6}, {44331, 2}}, 49519},
+	0x0424: {"武器装饰柜", synthSkillArtisan, true, false, []synthMat{{44016, 10}, {44017, 12}, {44152, 6}, {44153, 12}, {44154, 20}}, 49520},
+	0x0425: {"桧木装饰柜", synthSkillArtisan, true, false, []synthMat{{44016, 10}, {44151, 4}, {44152, 10}, {44329, 6}, {44331, 2}}, 49521},
+	0x0426: {"镜子", synthSkillArtisan, true, false, []synthMat{{44016, 6}, {44017, 10}, {44018, 10}, {44151, 2}, {44152, 8}}, 49522},
+	0x04CE: {"玄武项炼", synthSkillArtisan, true, false, []synthMat{{24019, 1}, {44170, 3}, {44329, 0}, {44335, 2}}, 24034},
+	0x04CF: {"朱雀项炼", synthSkillArtisan, true, false, []synthMat{{44015, 3}, {44170, 3}, {44329, 1}, {44333, 2}}, 24035},
+	0x04D0: {"白虎项炼", synthSkillArtisan, true, false, []synthMat{{24002, 1}, {44170, 3}, {44329, 1}, {44335, 2}}, 24036},
+	0x04D1: {"麒麟项炼", synthSkillArtisan, true, false, []synthMat{{44015, 3}, {44025, 1}, {44170, 3}, {44331, 2}}, 24037},
+	0x04D2: {"青龙项炼", synthSkillArtisan, true, false, []synthMat{{44015, 2}, {44170, 3}, {44329, 1}, {44333, 2}}, 24038},
+	0x060E: {"木墙", synthSkillArtisan, true, false, []synthMat{{36001, 50000}, {44007, 10}, {44014, 40}, {44156, 1000}, {44157, 10}}, 49064},
+	0x060F: {"石墙", synthSkillArtisan, true, false, []synthMat{{36001, 100000}, {44007, 3000}, {44014, 40}, {44156, 20}, {44157, 10}}, 49065},
+	0x0610: {"喷火柱", synthSkillArtisan, true, false, []synthMat{{36001, 500000}, {44007, 5000}, {44014, 8000}, {44156, 3000}, {44157, 10000}}, 49066},
+	0x0611: {"毒气柱", synthSkillArtisan, true, false, []synthMat{{36001, 500000}, {44007, 8000}, {44014, 8000}, {44156, 3000}, {44157, 8000}}, 49067},
+	0x0612: {"箭塔", synthSkillArtisan, true, false, []synthMat{{36001, 180000}, {44007, 500}, {44014, 300}, {44156, 2000}, {44157, 1000}}, 49068},
+	0x0613: {"火箭塔", synthSkillArtisan, true, false, []synthMat{{36001, 300000}, {44007, 8000}, {44014, 3000}, {44156, 1000}, {44157, 5000}}, 49069},
+	0x0614: {"冰箭塔", synthSkillArtisan, true, false, []synthMat{{36001, 300000}, {44007, 10000}, {44014, 3000}, {44156, 800}, {44157, 3000}}, 49070},
+	0x0639: {"一级练功木偶", synthSkillArtisan, true, false, []synthMat{{36001, 800}, {44014, 8}, {44156, 8}, {44157, 120}}, 49058},
+	0x063A: {"二级练功木偶", synthSkillArtisan, true, false, []synthMat{{36001, 1600}, {44014, 80}, {44156, 80}, {44157, 360}}, 49059},
+	0x063B: {"三级练功木偶", synthSkillArtisan, true, false, []synthMat{{36001, 3600}, {44014, 240}, {44156, 480}, {44157, 1620}}, 49060},
+	0x063C: {"四级练功木偶", synthSkillArtisan, true, false, []synthMat{{36001, 4800}, {44014, 360}, {44156, 1200}, {44157, 3240}}, 49061},
+	0x063D: {"五级练功木偶", synthSkillArtisan, true, false, []synthMat{{36001, 8000}, {44014, 640}, {44156, 3200}, {44157, 6480}}, 49062},
+	0x063E: {"六级练功木偶", synthSkillArtisan, true, false, []synthMat{{36001, 9600}, {44014, 800}, {44156, 4800}, {44157, 8000}}, 49063},
+	0x0715: {"(精化)至尊天命魂(刀)", synthSkillArtisan, true, false, []synthMat{{44015, 5}, {44025, 5}, {44129, 6}, {48956, 1}, {48999, 6}}, 48962},
+	0x0716: {"(精化)至尊天命魂(剑)", synthSkillArtisan, true, false, []synthMat{{44015, 5}, {44025, 5}, {44129, 6}, {48957, 1}, {48999, 6}}, 48963},
+	0x0717: {"(精化)至尊天命魂(杖)", synthSkillArtisan, true, false, []synthMat{{44015, 5}, {44025, 5}, {44129, 6}, {48958, 1}, {48999, 6}}, 48964},
+	0x0718: {"(精化)至尊天命魂(枪)", synthSkillArtisan, true, false, []synthMat{{44015, 5}, {44025, 5}, {44129, 6}, {48959, 1}, {48999, 6}}, 48965},
+	0x0719: {"(精化)至尊天命魂(鞭)", synthSkillArtisan, true, false, []synthMat{{44015, 5}, {44025, 5}, {44129, 6}, {48960, 1}, {48999, 6}}, 48966},
+	0x071A: {"(精化)至尊天命魂(爪)", synthSkillArtisan, true, false, []synthMat{{44015, 5}, {44025, 5}, {44129, 6}, {48961, 1}, {48999, 6}}, 48967},
+	0x07AA: {"神威青龙项鍊", synthSkillArtisan, true, false, []synthMat{{24041, 1}, {44015, 3}, {44025, 2}, {44170, 2}, {48236, 1}}, 24071},
+	0x07AB: {"神威青龙戒", synthSkillArtisan, true, false, []synthMat{{23044, 1}, {44015, 3}, {44025, 2}, {44170, 2}, {48236, 1}}, 23070},
+	0x07B1: {"神威白虎项炼", synthSkillArtisan, true, false, []synthMat{{24071, 1}, {44015, 3}, {44025, 2}, {44170, 2}, {48237, 1}}, 24072},
+	0x07B2: {"神威白虎戒", synthSkillArtisan, true, false, []synthMat{{23070, 1}, {44015, 3}, {44025, 2}, {44170, 2}, {48237, 1}}, 23071},
+	0x07B8: {"神威朱雀项炼", synthSkillArtisan, true, false, []synthMat{{24072, 1}, {44015, 4}, {44025, 3}, {44170, 3}, {48238, 1}}, 24073},
+	0x07B9: {"神威朱雀戒", synthSkillArtisan, true, false, []synthMat{{23071, 1}, {44015, 4}, {44025, 3}, {44170, 3}, {48238, 1}}, 23072},
+	0x07BF: {"神威玄武项炼", synthSkillArtisan, true, false, []synthMat{{24073, 1}, {44015, 5}, {44025, 4}, {44170, 4}, {48239, 1}}, 24074},
+	0x07C0: {"神威玄武戒", synthSkillArtisan, true, false, []synthMat{{23072, 1}, {44015, 5}, {44025, 4}, {44170, 4}, {48239, 1}}, 23073},
+	0x07C6: {"神威麒麟项炼", synthSkillArtisan, true, false, []synthMat{{24074, 1}, {44015, 7}, {44025, 6}, {44170, 6}, {48240, 1}}, 24075},
+	0x07C7: {"神威麒麟戒", synthSkillArtisan, true, false, []synthMat{{23073, 1}, {44015, 7}, {44025, 6}, {44170, 6}, {48240, 1}}, 23074},
+	0x07CA: {"绝内武学读本(一般)", synthSkillArtisan, true, false, []synthMat{{41801, 5}, {44129, 3}}, 41802},
+	0x07CB: {"绝内武学读本(平装)", synthSkillArtisan, true, false, []synthMat{{41802, 1}, {41805, 1}, {44015, 2}, {44129, 3}}, 41803},
+	0x07CC: {"绝内武学读本(精装)", synthSkillArtisan, true, false, []synthMat{{41802, 1}, {41805, 3}, {44025, 2}, {44129, 5}}, 41804},
+	0x07D7: {"玄天石(金)", synthSkillArtisan, true, false, []synthMat{{37535, 10}, {48193, 20}, {48198, 10}}, 48186},
+	0x07D8: {"玄天石(木)", synthSkillArtisan, true, false, []synthMat{{37535, 10}, {48194, 20}, {48199, 10}}, 48187},
+	0x07D9: {"玄天石(水)", synthSkillArtisan, true, false, []synthMat{{37535, 10}, {48195, 20}, {48200, 10}}, 48188},
+	0x07DA: {"玄天石(火)", synthSkillArtisan, true, false, []synthMat{{37535, 10}, {48196, 20}, {48201, 10}}, 48189},
+	0x07DB: {"玄天石(土)", synthSkillArtisan, true, false, []synthMat{{37535, 10}, {48197, 20}, {48202, 10}}, 48190},
+	0x07DE: {"四阶上古升星石", synthSkillArtisan, true, false, []synthMat{{48252, 3}}, 48253},
+	0x07DF: {"五阶上古升星石", synthSkillArtisan, true, false, []synthMat{{48253, 3}}, 48254},
+	0x07E6: {"48368", synthSkillArtisan, true, false, []synthMat{{44074, 5}, {44129, 5}, {48934, 2}, {61221, 1}}, 48368},
+	0x07E7: {"48365", synthSkillArtisan, true, false, []synthMat{{44073, 5}, {44129, 5}, {48998, 2}, {61221, 1}}, 48365},
+	0x07E8: {"48371", synthSkillArtisan, true, false, []synthMat{{44072, 5}, {44129, 5}, {48359, 2}, {61221, 1}}, 48371},
+	0x07E9: {"48374", synthSkillArtisan, true, false, []synthMat{{44075, 5}, {44129, 5}, {48939, 2}, {61221, 1}}, 48374},
+	0x07EA: {"48362", synthSkillArtisan, true, false, []synthMat{{44071, 5}, {44129, 5}, {48354, 2}, {61221, 1}}, 48362},
+	0x07ED: {"41960", synthSkillArtisan, true, false, []synthMat{{41959, 6}, {41961, 6}, {44015, 6}, {44025, 6}}, 41960},
+	0x07EE: {"41961", synthSkillArtisan, true, false, []synthMat{{41958, 6}, {41962, 6}, {44015, 6}, {44025, 6}}, 41961},
+	0x07EF: {"41962", synthSkillArtisan, true, false, []synthMat{{41957, 6}, {44015, 6}, {44025, 6}}, 41962},
+	0x07F4: {"龙攻石", synthSkillArtisan, true, false, []synthMat{{37802, 1}}, 37803},
+	0x07F5: {"青龙之翼(金)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44074, 10}, {48193, 10}, {48198, 5}, {48802, 1}}, 48824},
+	0x07F6: {"青龙之翼(木)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44074, 10}, {48194, 10}, {48199, 5}, {48802, 1}}, 48825},
+	0x07F7: {"青龙之翼(水)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44074, 10}, {48195, 10}, {48200, 5}, {48802, 1}}, 48826},
+	0x07F8: {"青龙之翼(火)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44074, 10}, {48196, 10}, {48201, 5}, {48802, 1}}, 48827},
+	0x07F9: {"青龙之翼(土)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44074, 10}, {48197, 10}, {48202, 5}, {48802, 1}}, 48828},
+	0x07FA: {"麒麟之翼(金)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44075, 10}, {48193, 10}, {48198, 5}, {48802, 1}}, 48819},
+	0x07FB: {"麒麟之翼(木)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44075, 10}, {48194, 10}, {48199, 5}, {48802, 1}}, 48820},
+	0x07FC: {"麒麟之翼(水)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44075, 10}, {48195, 10}, {48200, 5}, {48802, 1}}, 48821},
+	0x07FD: {"麒麟之翼(火)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44075, 10}, {48196, 10}, {48201, 5}, {48802, 1}}, 48822},
+	0x07FE: {"麒麟之翼(土)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44075, 10}, {48197, 10}, {48202, 5}, {48802, 1}}, 48823},
+	0x07FF: {"白虎之翼(金)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44072, 10}, {48193, 10}, {48198, 5}, {48802, 1}}, 48814},
+	0x0800: {"白虎之翼(木)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44072, 10}, {48194, 10}, {48199, 5}, {48802, 1}}, 48815},
+	0x0801: {"白虎之翼(水)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44072, 10}, {48195, 10}, {48200, 5}, {48802, 1}}, 48816},
+	0x0802: {"白虎之翼(火)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44072, 10}, {48196, 10}, {48201, 5}, {48802, 1}}, 48817},
+	0x0803: {"白虎之翼(土)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44072, 10}, {48197, 10}, {48202, 5}, {48802, 1}}, 48818},
+	0x0804: {"朱雀之翼(金)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44071, 10}, {48193, 10}, {48198, 5}, {48802, 1}}, 48809},
+	0x0805: {"朱雀之翼(木)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44071, 10}, {48194, 10}, {48199, 5}, {48802, 1}}, 48810},
+	0x0806: {"朱雀之翼(水)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44071, 10}, {48195, 10}, {48200, 5}, {48802, 1}}, 48811},
+	0x0807: {"朱雀之翼(火)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44071, 10}, {48196, 10}, {48201, 5}, {48802, 1}}, 48812},
+	0x0808: {"朱雀之翼(土)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44071, 10}, {48197, 10}, {48202, 5}, {48802, 1}}, 48813},
+	0x0809: {"玄武之翼(金)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44073, 10}, {48193, 10}, {48198, 5}, {48802, 1}}, 48804},
+	0x080A: {"玄武之翼(木)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44073, 10}, {48194, 10}, {48199, 5}, {48802, 1}}, 48805},
+	0x080B: {"玄武之翼(水)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44073, 10}, {48195, 10}, {48200, 5}, {48802, 1}}, 48806},
+	0x080C: {"玄武之翼(火)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44073, 10}, {48196, 10}, {48201, 5}, {48802, 1}}, 48807},
+	0x080D: {"玄武之翼(土)", synthSkillArtisan, true, false, []synthMat{{37535, 3}, {44073, 10}, {48197, 10}, {48202, 5}, {48802, 1}}, 48808},
+	0x080E: {"45557", synthSkillArtisan, true, false, []synthMat{{48804, 1}, {48809, 1}, {48814, 1}, {48819, 1}, {48824, 1}}, 45557},
+	0x080F: {"45558", synthSkillArtisan, true, false, []synthMat{{48805, 1}, {48810, 1}, {48815, 1}, {48820, 1}, {48825, 1}}, 45558},
+	0x0810: {"45559", synthSkillArtisan, true, false, []synthMat{{48806, 1}, {48811, 1}, {48816, 1}, {48821, 1}, {48826, 1}}, 45559},
+	0x0811: {"45560", synthSkillArtisan, true, false, []synthMat{{48807, 1}, {48812, 1}, {48817, 1}, {48822, 1}, {48827, 1}}, 45560},
+	0x0812: {"45561", synthSkillArtisan, true, false, []synthMat{{48808, 1}, {48813, 1}, {48818, 1}, {48823, 1}, {48828, 1}}, 45561},
+	0x0813: {"45541", synthSkillArtisan, true, false, []synthMat{{37767, 1}, {37804, 1}, {45557, 1}, {48186, 1}}, 45541},
+	0x0814: {"45542", synthSkillArtisan, true, false, []synthMat{{37768, 1}, {37805, 1}, {45558, 1}, {48187, 1}}, 45542},
+	0x0815: {"45544", synthSkillArtisan, true, false, []synthMat{{37769, 1}, {37806, 1}, {45559, 1}, {48188, 1}}, 45544},
+	0x0816: {"45545", synthSkillArtisan, true, false, []synthMat{{37770, 1}, {37807, 1}, {45560, 1}, {48189, 1}}, 45545},
+	0x0817: {"45543", synthSkillArtisan, true, false, []synthMat{{37771, 1}, {37808, 1}, {45561, 1}, {48190, 1}}, 45543},
+	0x0818: {"45548", synthSkillArtisan, true, false, []synthMat{{45529, 2}, {45543, 1}, {45551, 5}, {48833, 1}}, 45548},
+	0x0819: {"45550", synthSkillArtisan, true, false, []synthMat{{45529, 2}, {45545, 1}, {45551, 5}, {48832, 1}}, 45550},
+	0x081A: {"45549", synthSkillArtisan, true, false, []synthMat{{45529, 2}, {45544, 1}, {45551, 5}, {48831, 1}}, 45549},
+	0x081B: {"45547", synthSkillArtisan, true, false, []synthMat{{45529, 2}, {45542, 1}, {45551, 5}, {48830, 1}}, 45547},
+	0x081C: {"45546", synthSkillArtisan, true, false, []synthMat{{45529, 2}, {45541, 1}, {45551, 5}, {48829, 1}}, 45546},
+	// 裁缝
+	0x01D6: {"破军披风", synthSkillTailor, true, false, []synthMat{{20014, 5}, {44015, 5}, {44317, 5}, {44324, 5}, {44331, 8}}, 20028},
+	0x01FB: {"贪狼护腕", synthSkillTailor, true, false, []synthMat{{22012, 2}, {44015, 8}, {44160, 5}}, 22028},
+	0x024F: {"天魁帽", synthSkillTailor, true, false, []synthMat{{25019, 8}, {44015, 3}, {44324, 8}}, 25026},
+	0x027A: {"艮山靴", synthSkillTailor, true, false, []synthMat{{26014, 2}, {44015, 2}, {44325, 8}, {44331, 8}}, 26034},
+	0x02C6: {"巽风战甲", synthSkillTailor, true, false, []synthMat{{27045, 2}, {44015, 5}, {44324, 10}}, 27078},
+	0x0621: {"(悟一)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20028, 1}, {44037, 7}, {44129, 4}, {48935, 1}}, 20093},
+	0x0622: {"(悟二)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20093, 1}, {44037, 7}, {44129, 4}, {48935, 1}}, 20094},
+	0x0623: {"(悟三)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20094, 1}, {44037, 8}, {44129, 5}, {48935, 1}}, 20095},
+	0x0624: {"(悟四)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20095, 1}, {44037, 8}, {44129, 5}, {48935, 1}}, 20096},
+	0x0625: {"(悟五)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20096, 1}, {44037, 9}, {44129, 6}, {48935, 1}}, 20097},
+	0x0626: {"(悟六)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20097, 1}, {44037, 9}, {44129, 6}, {48935, 3}}, 20098},
+	0x0627: {"(悟七)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20098, 1}, {44037, 9}, {44129, 6}, {48935, 3}}, 20099},
+	0x0628: {"(悟八)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20099, 1}, {44037, 10}, {44129, 7}, {48935, 3}}, 20100},
+	0x0629: {"(悟九)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20100, 1}, {44037, 10}, {44129, 7}, {48935, 3}}, 20101},
+	0x062A: {"(悟十)至尊破军披风", synthSkillTailor, true, false, []synthMat{{20101, 1}, {44037, 10}, {44129, 7}, {48935, 3}}, 20102},
+	0x062B: {"至尊狂神护腕", synthSkillTailor, true, false, []synthMat{{22058, 1}, {44129, 3}}, 22826},
+	0x062C: {"至尊狂神战腕", synthSkillTailor, true, false, []synthMat{{22826, 1}, {44129, 5}}, 22827},
+	0x07A7: {"神威青龙战甲", synthSkillTailor, true, false, []synthMat{{27830, 1}, {44015, 3}, {44025, 2}, {44335, 2}, {48236, 3}}, 27177},
+	0x07A8: {"神威青龙盔", synthSkillTailor, true, false, []synthMat{{25821, 1}, {44015, 3}, {44025, 2}, {44335, 2}, {48236, 2}}, 25087},
+	0x07A9: {"神威青龙靴", synthSkillTailor, true, false, []synthMat{{26821, 1}, {44015, 3}, {44025, 2}, {44335, 2}, {48236, 2}}, 26104},
+	0x07AC: {"神威青龙护腕", synthSkillTailor, true, false, []synthMat{{22822, 1}, {44015, 3}, {44025, 2}, {44333, 2}, {48236, 2}}, 22098},
+	0x07AD: {"神威青龙披风", synthSkillTailor, true, false, []synthMat{{20821, 1}, {44015, 3}, {44025, 2}, {44333, 2}, {48236, 2}}, 20088},
+	0x07AE: {"神威白虎战甲", synthSkillTailor, true, false, []synthMat{{27177, 1}, {44015, 3}, {44025, 2}, {44335, 2}, {48237, 3}}, 27178},
+	0x07AF: {"神威白虎盔", synthSkillTailor, true, false, []synthMat{{25087, 1}, {44015, 3}, {44025, 2}, {44335, 2}, {48237, 2}}, 25088},
+	0x07B0: {"神威白虎靴", synthSkillTailor, true, false, []synthMat{{26104, 1}, {44015, 3}, {44025, 2}, {44335, 2}, {48237, 2}}, 26105},
+	0x07B3: {"神威白虎护腕", synthSkillTailor, true, false, []synthMat{{22098, 1}, {44015, 3}, {44025, 2}, {44333, 2}, {48237, 2}}, 22099},
+	0x07B4: {"神威白虎披风", synthSkillTailor, true, false, []synthMat{{20088, 1}, {44015, 3}, {44025, 2}, {44333, 2}, {48237, 2}}, 20089},
+	0x07B5: {"神威朱雀战甲", synthSkillTailor, true, false, []synthMat{{27178, 1}, {44015, 4}, {44025, 3}, {44335, 3}, {48238, 3}}, 27179},
+	0x07B6: {"神威朱雀盔", synthSkillTailor, true, false, []synthMat{{25088, 1}, {44015, 4}, {44025, 3}, {44335, 3}, {48238, 2}}, 25089},
+	0x07B7: {"神威朱雀靴", synthSkillTailor, true, false, []synthMat{{26105, 1}, {44015, 4}, {44025, 3}, {44335, 3}, {48238, 2}}, 26106},
+	0x07BA: {"神威朱雀护腕", synthSkillTailor, true, false, []synthMat{{22099, 1}, {44015, 4}, {44025, 3}, {44333, 3}, {48238, 2}}, 22100},
+	0x07BB: {"神威朱雀披风", synthSkillTailor, true, false, []synthMat{{20089, 1}, {44015, 4}, {44025, 3}, {44333, 3}, {48238, 2}}, 20090},
+	0x07BC: {"神威玄武战甲", synthSkillTailor, true, false, []synthMat{{27179, 1}, {44015, 5}, {44025, 4}, {44335, 4}, {48239, 3}}, 27180},
+	0x07BD: {"神威玄武盔", synthSkillTailor, true, false, []synthMat{{25089, 1}, {44015, 5}, {44025, 4}, {44335, 4}, {48239, 2}}, 25090},
+	0x07BE: {"神威玄武靴", synthSkillTailor, true, false, []synthMat{{26106, 1}, {44015, 5}, {44025, 4}, {44335, 4}, {48239, 2}}, 26107},
+	0x07C1: {"神威玄武护腕", synthSkillTailor, true, false, []synthMat{{22100, 1}, {44015, 5}, {44025, 4}, {44333, 4}, {48239, 2}}, 22101},
+	0x07C2: {"神威玄武披风", synthSkillTailor, true, false, []synthMat{{20090, 1}, {44015, 5}, {44025, 4}, {44333, 4}, {48239, 2}}, 20091},
+	0x07C3: {"神威麒麟战甲", synthSkillTailor, true, false, []synthMat{{27180, 1}, {44015, 7}, {44025, 6}, {44335, 6}, {48240, 3}}, 27181},
+	0x07C4: {"神威麒麟盔", synthSkillTailor, true, false, []synthMat{{25090, 1}, {44015, 7}, {44025, 6}, {44335, 6}, {48240, 2}}, 25091},
+	0x07C5: {"神威麒麟靴", synthSkillTailor, true, false, []synthMat{{26107, 1}, {44015, 7}, {44025, 6}, {44335, 6}, {48240, 2}}, 26108},
+	0x07C8: {"神威麒麟护腕", synthSkillTailor, true, false, []synthMat{{22101, 1}, {44015, 7}, {44025, 6}, {44333, 6}, {48240, 2}}, 22102},
+	0x07C9: {"神威麒麟披风", synthSkillTailor, true, false, []synthMat{{20091, 1}, {44015, 7}, {44025, 6}, {44333, 6}, {48240, 2}}, 20092},
+	// 铸剑
+	0x001A: {"柴刀", synthSkillSword, true, false, []synthMat{{44021, 1}, {44157, 3}}, 11026},
+	0x001B: {"菜刀", synthSkillSword, true, false, []synthMat{{44021, 1}, {44157, 3}}, 11027},
+	0x001C: {"倭刀", synthSkillSword, true, false, []synthMat{{44016, 4}, {44017, 2}, {44018, 2}, {44019, 3}, {44160, 5}}, 11028},
+	0x003D: {"破军刀", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 11068},
+	0x003E: {"贪狼刀", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 11069},
+	0x003F: {"天魁刀", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 11070},
+	0x0040: {"艮山刀", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 11071},
+	0x0041: {"巽风刀", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 11072},
+	0x0042: {"玄武刀", synthSkillSword, true, false, []synthMat{{11068, 2}, {44015, 10}, {44160, 10}}, 11073},
+	0x0043: {"朱雀刀", synthSkillSword, true, false, []synthMat{{11069, 2}, {44015, 10}, {44160, 10}}, 11074},
+	0x0044: {"白虎刀", synthSkillSword, true, false, []synthMat{{11070, 2}, {44015, 10}, {44160, 10}}, 11075},
+	0x0045: {"麒麟刀", synthSkillSword, true, false, []synthMat{{11071, 2}, {44015, 10}, {44160, 10}}, 11076},
+	0x0046: {"青龙刀", synthSkillSword, true, false, []synthMat{{11072, 2}, {44015, 10}, {44160, 10}}, 11077},
+	0x0079: {"青铜短剑", synthSkillSword, true, false, []synthMat{{44021, 2}, {44157, 3}}, 12002},
+	0x0081: {"羊角匕首", synthSkillSword, true, false, []synthMat{{44018, 3}, {44019, 2}, {44020, 1}, {44159, 5}}, 12010},
+	0x00A5: {"破军剑", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 12057},
+	0x00A6: {"贪狼剑", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 12058},
+	0x00A7: {"天魁剑", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 12059},
+	0x00A8: {"艮山剑", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 12060},
+	0x00A9: {"巽风剑", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 12061},
+	0x00AA: {"玄武剑", synthSkillSword, true, false, []synthMat{{12057, 2}, {44015, 10}, {44160, 10}}, 12062},
+	0x00AB: {"朱雀剑", synthSkillSword, true, false, []synthMat{{12058, 2}, {44015, 10}, {44160, 10}}, 12063},
+	0x00AC: {"白虎剑", synthSkillSword, true, false, []synthMat{{12059, 2}, {44015, 10}, {44160, 10}}, 12064},
+	0x00AD: {"麒麟剑", synthSkillSword, true, false, []synthMat{{12060, 2}, {44015, 10}, {44160, 10}}, 12065},
+	0x00AE: {"青龙剑", synthSkillSword, true, false, []synthMat{{12061, 2}, {44015, 10}, {44160, 10}}, 12066},
+	0x00FA: {"破军杖", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 13024},
+	0x00FB: {"贪狼杖", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 13025},
+	0x00FC: {"天魁杖", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 13026},
+	0x00FD: {"艮山杖", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 13027},
+	0x00FE: {"巽风杖", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 13028},
+	0x00FF: {"玄武杖", synthSkillSword, true, false, []synthMat{{13024, 2}, {44015, 10}, {44160, 10}}, 13029},
+	0x0100: {"朱雀杖", synthSkillSword, true, false, []synthMat{{13025, 2}, {44015, 10}, {44160, 10}}, 13030},
+	0x0101: {"白虎杖", synthSkillSword, true, false, []synthMat{{13026, 2}, {44015, 10}, {44160, 10}}, 13031},
+	0x0102: {"麒麟杖", synthSkillSword, true, false, []synthMat{{13027, 2}, {44015, 10}, {44160, 10}}, 13032},
+	0x0103: {"青龙杖", synthSkillSword, true, false, []synthMat{{13028, 2}, {44015, 10}, {44160, 10}}, 13033},
+	0x012B: {"破军枪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 14019},
+	0x012C: {"贪狼枪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 14020},
+	0x012D: {"天魁枪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 14021},
+	0x012E: {"艮山枪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 14022},
+	0x012F: {"巽风枪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 14023},
+	0x0130: {"玄武枪", synthSkillSword, true, false, []synthMat{{14019, 2}, {44015, 10}, {44160, 10}}, 14024},
+	0x0131: {"朱雀枪", synthSkillSword, true, false, []synthMat{{14020, 2}, {44015, 10}, {44160, 10}}, 14025},
+	0x0132: {"白虎枪", synthSkillSword, true, false, []synthMat{{14021, 2}, {44015, 10}, {44160, 10}}, 14026},
+	0x0133: {"麒麟枪", synthSkillSword, true, false, []synthMat{{14022, 2}, {44015, 10}, {44160, 10}}, 14027},
+	0x0134: {"青龙枪", synthSkillSword, true, false, []synthMat{{14023, 2}, {44015, 10}, {44160, 10}}, 14028},
+	0x0159: {"破军鞭", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 15020},
+	0x015A: {"贪狼鞭", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 15021},
+	0x015B: {"天魁鞭", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 15022},
+	0x015C: {"艮山鞭", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 15023},
+	0x015D: {"巽风鞭", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 15024},
+	0x015E: {"玄武鞭", synthSkillSword, true, false, []synthMat{{15020, 2}, {44015, 10}, {44160, 10}}, 15025},
+	0x015F: {"朱雀鞭", synthSkillSword, true, false, []synthMat{{15021, 2}, {44015, 10}, {44160, 10}}, 15026},
+	0x0160: {"白虎鞭", synthSkillSword, true, false, []synthMat{{15022, 2}, {44015, 10}, {44160, 10}}, 15027},
+	0x0161: {"麒麟鞭", synthSkillSword, true, false, []synthMat{{15023, 2}, {44015, 10}, {44160, 10}}, 15028},
+	0x0162: {"青龙鞭", synthSkillSword, true, false, []synthMat{{15024, 2}, {44015, 10}, {44160, 10}}, 15029},
+	0x0197: {"破军爪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 18013},
+	0x0198: {"贪狼爪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 18014},
+	0x0199: {"天魁爪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 18015},
+	0x019A: {"艮山爪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 18016},
+	0x019B: {"巽风爪", synthSkillSword, true, false, []synthMat{{44015, 3}, {44016, 7}, {44017, 2}, {44018, 2}, {44160, 5}}, 18017},
+	0x019C: {"玄武爪", synthSkillSword, true, false, []synthMat{{18013, 2}, {44015, 10}, {44160, 10}}, 18018},
+	0x019D: {"朱雀爪", synthSkillSword, true, false, []synthMat{{18014, 2}, {44015, 10}, {44160, 10}}, 18019},
+	0x019E: {"白虎爪", synthSkillSword, true, false, []synthMat{{18015, 2}, {44015, 10}, {44160, 10}}, 18020},
+	0x019F: {"麒麟爪", synthSkillSword, true, false, []synthMat{{18016, 2}, {44015, 10}, {44160, 10}}, 18021},
+	0x01A0: {"青龙爪", synthSkillSword, true, false, []synthMat{{18017, 2}, {44015, 10}, {44160, 10}}, 18022},
+	0x01B6: {"(强化)麒麟爪", synthSkillSword, true, false, []synthMat{{18021, 1}, {44025, 3}, {44170, 5}}, 18046},
+	0x01BD: {"(强化)火龙爪", synthSkillSword, true, false, []synthMat{{18028, 1}, {44025, 3}, {44170, 5}}, 18053},
+	0x01BE: {"(强化)土龙爪", synthSkillSword, true, false, []synthMat{{18029, 1}, {44025, 3}, {44170, 5}}, 18054},
+	0x04C4: {"振威鞭", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 2}, {44034, 1}, {44170, 2}}, 15082},
+	0x04C5: {"振威爪", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 2}, {44034, 1}, {44170, 2}}, 18074},
+	0x04CD: {"强化振威爪", synthSkillSword, true, false, []synthMat{{18074, 1}, {44015, 1}, {44025, 1}, {44170, 1}}, 18078},
+	0x063F: {"天命爪", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 1}, {44129, 1}, {44170, 1}}, 18126},
+	0x0640: {"天命刀", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 1}, {44129, 1}, {44170, 1}}, 11186},
+	0x0641: {"天命枪", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 1}, {44129, 1}, {44170, 1}}, 14101},
+	0x0642: {"天命剑", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 1}, {44129, 1}, {44170, 1}}, 12187},
+	0x0643: {"天命鞭", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 1}, {44129, 1}, {44170, 1}}, 15125},
+	0x0644: {"天命杖", synthSkillSword, true, false, []synthMat{{44015, 2}, {44025, 1}, {44129, 1}, {44170, 1}}, 13111},
+	0x06EB: {"上古贪狼爪", synthSkillSword, true, false, []synthMat{{18014, 1}, {44025, 2}, {44038, 4}, {44071, 3}, {44170, 2}}, 18120},
+	0x06EC: {"上古天魁爪", synthSkillSword, true, false, []synthMat{{18015, 1}, {44025, 2}, {44039, 4}, {44072, 3}, {44170, 2}}, 18121},
+	0x06ED: {"上古破军爪", synthSkillSword, true, false, []synthMat{{18013, 1}, {44025, 2}, {44037, 4}, {44073, 3}, {44170, 2}}, 18122},
+	0x06EE: {"上古巽风爪", synthSkillSword, true, false, []synthMat{{18017, 1}, {44025, 2}, {44041, 4}, {44074, 3}, {44170, 2}}, 18123},
+	0x06EF: {"上古艮山爪", synthSkillSword, true, false, []synthMat{{18016, 1}, {44025, 2}, {44040, 4}, {44075, 3}, {44170, 2}}, 18124},
+	0x06F0: {"上古贪狼刀", synthSkillSword, true, false, []synthMat{{11069, 1}, {44025, 2}, {44038, 4}, {44071, 3}, {44170, 2}}, 11180},
+	0x06F1: {"上古天魁刀", synthSkillSword, true, false, []synthMat{{11070, 1}, {44025, 2}, {44039, 4}, {44072, 3}, {44170, 2}}, 11181},
+	0x06F2: {"上古破军刀", synthSkillSword, true, false, []synthMat{{11068, 1}, {44025, 2}, {44037, 4}, {44073, 3}, {44170, 2}}, 11182},
+	0x06F3: {"上古巽风刀", synthSkillSword, true, false, []synthMat{{11072, 1}, {44025, 2}, {44041, 4}, {44074, 3}, {44170, 2}}, 11183},
+	0x06F4: {"上古艮山刀", synthSkillSword, true, false, []synthMat{{11071, 1}, {44025, 2}, {44040, 4}, {44075, 3}, {44170, 2}}, 11184},
+	0x06F5: {"上古贪狼枪", synthSkillSword, true, false, []synthMat{{14020, 1}, {44025, 2}, {44038, 4}, {44071, 3}, {44170, 2}}, 14095},
+	0x06F6: {"上古天魁枪", synthSkillSword, true, false, []synthMat{{14021, 1}, {44025, 2}, {44039, 4}, {44072, 3}, {44170, 2}}, 14096},
+	0x06F7: {"上古破军枪", synthSkillSword, true, false, []synthMat{{14019, 1}, {44025, 2}, {44037, 4}, {44073, 3}, {44170, 2}}, 14097},
+	0x06F8: {"上古巽风枪", synthSkillSword, true, false, []synthMat{{14023, 1}, {44025, 2}, {44041, 4}, {44074, 3}, {44170, 2}}, 14098},
+	0x06F9: {"上古艮山枪", synthSkillSword, true, false, []synthMat{{14022, 1}, {44025, 2}, {44040, 4}, {44075, 3}, {44170, 2}}, 14099},
+	0x06FA: {"上古贪狼剑", synthSkillSword, true, false, []synthMat{{12058, 1}, {44025, 2}, {44038, 4}, {44071, 3}, {44170, 2}}, 12181},
+	0x06FB: {"上古天魁剑", synthSkillSword, true, false, []synthMat{{12059, 1}, {44025, 2}, {44039, 4}, {44072, 3}, {44170, 2}}, 12182},
+	0x06FC: {"上古破军剑", synthSkillSword, true, false, []synthMat{{12057, 1}, {44025, 2}, {44037, 4}, {44073, 3}, {44170, 2}}, 12183},
+	0x06FD: {"上古巽风剑", synthSkillSword, true, false, []synthMat{{12061, 1}, {44025, 2}, {44041, 4}, {44074, 3}, {44170, 2}}, 12184},
+	0x06FE: {"上古艮山剑", synthSkillSword, true, false, []synthMat{{12060, 1}, {44025, 2}, {44040, 4}, {44075, 3}, {44170, 2}}, 12185},
+	0x06FF: {"上古贪狼鞭", synthSkillSword, true, false, []synthMat{{15021, 1}, {44025, 2}, {44038, 4}, {44071, 3}, {44170, 2}}, 15119},
+	0x0700: {"上古天魁鞭", synthSkillSword, true, false, []synthMat{{15022, 1}, {44025, 2}, {44039, 4}, {44072, 3}, {44170, 2}}, 15120},
+	0x0701: {"上古破军鞭", synthSkillSword, true, false, []synthMat{{15020, 1}, {44025, 2}, {44037, 4}, {44073, 3}, {44170, 2}}, 15121},
+	0x0702: {"上古巽风鞭", synthSkillSword, true, false, []synthMat{{15024, 1}, {44025, 2}, {44041, 4}, {44074, 3}, {44170, 2}}, 15122},
+	0x0703: {"上古艮山鞭", synthSkillSword, true, false, []synthMat{{15023, 1}, {44025, 2}, {44040, 4}, {44075, 3}, {44170, 2}}, 15123},
+	0x0704: {"上古贪狼杖", synthSkillSword, true, false, []synthMat{{13025, 1}, {44025, 2}, {44038, 4}, {44071, 3}, {44170, 2}}, 13105},
+	0x0705: {"上古天魁杖", synthSkillSword, true, false, []synthMat{{13026, 1}, {44025, 2}, {44039, 4}, {44072, 3}, {44170, 2}}, 13106},
+	0x0706: {"上古破军杖", synthSkillSword, true, false, []synthMat{{13024, 1}, {44025, 2}, {44037, 4}, {44073, 3}, {44170, 2}}, 13107},
+	0x0707: {"上古巽风杖", synthSkillSword, true, false, []synthMat{{13028, 1}, {44025, 2}, {44041, 4}, {44074, 3}, {44170, 2}}, 13108},
+	0x0708: {"上古艮山杖", synthSkillSword, true, false, []synthMat{{13027, 1}, {44025, 2}, {44040, 4}, {44075, 3}, {44170, 2}}, 13109},
+	// 厨师
+	0x02FF: {"鲜菱荷叶羹", synthSkillCook, true, false, []synthMat{{32002, 1}, {33001, 2}, {44352, 2}, {44353, 2}}, 31016},
+	0x07E0: {"31256", synthSkillCook, true, false, []synthMat{{28196, 2}, {28205, 3}, {48279, 1}}, 31256},
+	0x07E1: {"31260", synthSkillCook, true, false, []synthMat{{28196, 2}, {28205, 3}, {48280, 1}}, 31260},
+	0x07E2: {"31257", synthSkillCook, true, false, []synthMat{{28196, 4}, {28205, 6}, {31256, 1}, {48279, 2}}, 31257},
+	0x07E3: {"31261", synthSkillCook, true, false, []synthMat{{28196, 4}, {28205, 6}, {31260, 1}, {48280, 2}}, 31261},
+	0x07E4: {"31258", synthSkillCook, true, false, []synthMat{{28196, 4}, {28205, 6}, {31257, 1}, {48282, 4}}, 31258},
+	0x07E5: {"31262", synthSkillCook, true, false, []synthMat{{28196, 4}, {28205, 6}, {31261, 1}, {48283, 4}}, 31262},
+	0x07EB: {"31259", synthSkillCook, true, false, []synthMat{{28196, 4}, {28205, 6}, {31258, 1}, {48294, 4}}, 31259},
+	0x07EC: {"31263", synthSkillCook, true, false, []synthMat{{28196, 4}, {28205, 6}, {31262, 1}, {48295, 4}}, 31263},
+	0x07F0: {"万毒蛇王胆", synthSkillCook, true, false, []synthMat{{28254, 1}, {28268, 1}, {28345, 1}, {31081, 20}}, 31165},
+	0x07F1: {"31299", synthSkillCook, true, false, []synthMat{{31298, 1}, {45529, 2}, {45536, 3}, {45537, 2}}, 31299},
+	0x07F2: {"31300", synthSkillCook, true, false, []synthMat{{31299, 1}, {45529, 4}, {45536, 5}, {45537, 4}}, 31300},
+	0x07F3: {"31301", synthSkillCook, true, false, []synthMat{{31300, 1}, {45529, 6}, {45536, 10}, {45537, 6}}, 31301},
 }
 
 // handleSynth1B 处理 C→S 0x1B 合成技能（打铁 / 铸剑 / 工匠 / 烧炭 / 矿类 / 织布 / 裁缝 / 厨师 / 猎人）。
@@ -2124,8 +2448,9 @@ func handleSynth1B(c *Conn, args []byte) {
 	}
 	recipe, ok := synthRecipes[binary.LittleEndian.Uint16(args[0:2])]
 	if !ok {
-		// 其他配方（工匠…）本服未实现，静默丢弃，
-		// 保持私服「认不出就什么都不做」的表现。
+		// 客户端表里还有 220 条「只填了产物、材料全空」的占位记录，以及 169 条
+		// 归属制药类技能的配方（技能不属于这九门，0x64 没有对应槽位）。这两类
+		// 本服不实现，静默丢弃，保持私服「认不出就什么都不做」的表现。
 		return
 	}
 
