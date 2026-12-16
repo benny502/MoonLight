@@ -242,7 +242,6 @@ func TestDFMobAttackNeverDamagesMob(t *testing.T) {
 	old := cfg
 	defer func() { cfg = old }()
 	cfg = defaultServerConfig()
-	cfg.BattleEnabled = true
 
 	const (
 		account = 101750

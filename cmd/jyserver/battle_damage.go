@@ -36,7 +36,7 @@ import (
 //   · 单机版反汇编：0x4561B0 CalculateDamage 在**服务端**算；
 //   · MOB 表自带 攻/防/回避/命中/聚气速度 —— 原版服务端就是拿它算的。
 //
-// 故本节按「服务端算伤害 + 判命中」实现，参数见 serverConfig 的 DamageModel 一段。
+// 故本节按「服务端算伤害 + 判命中」实现；伤害模型写死在 battle_formula.go / skill_formula.go。
 
 const (
 	// 0xDF 的两个解密常量（单机版 0x457FD0 / 0x45806A 反汇编）。
@@ -73,9 +73,10 @@ func battleDecodeHits(cipher byte, userID, aRandSeed int32) int {
 //
 //	args[0:4] = 攻击者 eid 密文（私服变量「调试账号」）
 //	args[4]   = 明文 type
-//	args[5:9] = 被打者 eid 密文（私服变量「被打账号」），也是第 1 个目标
+//	args[5:9] = 被打者 eid 密文（私服变量「被打账号」），也是第 1 个目标；
+//	            群攻帧从 [5:9] 起每 4B 一个目标（18B=2 只、22B=3 只），
+//	            末尾 5B 才是计数+校验（单目标 14B 时 [9:13] 就是计数）
 //	args[9:13] = 全局发包序号（明文，单调递增，不是伤害）
-//	args[13]   = 校验字节
 //
 // 私服判据：四字节十六转十(调试账号) == 玩家账号 ⇒ 人打怪（目标从 [5:9] 起）；
 //
@@ -86,25 +87,70 @@ func battleDecodeHits(cipher byte, userID, aRandSeed int32) int {
 // 0x05F675EF —— 那其实是**怪打人帧的攻击者**，不是目标。
 // 该帧 args[5:9] 解出 0x00018D76 才是玩家账号，双向密钥自洽，方向判据零例外。
 type attackDF struct {
-	Attacker uint32 // 攻击者 eid（args[0:4] 解密）
-	Target   uint32 // 被打者 eid（args[5:9] 解密）：人打怪时是怪，怪打人时是玩家账号
-	Type     byte   // 明文的攻击类型
-	Tail     uint32 // 尾部计数（明文，单调递增）
+	Attacker uint32   // 攻击者 eid（args[0:4] 解密）
+	Target   uint32   // 第 1 个被打者 eid（= Targets[0]，保留给单目标调用方）
+	Targets  []uint32 // 全部被打者 eid（群攻 18B=2 只、22B=3 只，从 args[5:9] 起每 4B 一个）
+	Type     byte     // 明文的攻击类型
+	Tail     uint32   // 尾部计数（明文，单调递增）
 }
 
-// parseAttackDF 解析 C→S 0xDF 的 14B 命中帧，按方向拆出攻击者与被打者。
+// parseAttackHandles 取 0xDF / 0xD8 载荷里全部被打者的**密文**（未解密）。
+//
+// 布局：<u32 攻击者><u8 type><N×u32 被打者密文><u32 计数><u8 校验>，
+// 故 N = (len-10)/4：14B→1、18B→2、22B→3。私服 DFD8.ecode 的
+// `被攻击到怪个数 = (包长-14)/4`（含 4B 帧头）与之一致。
+// 2026-12-15 13:40 群攻真帧（18B/22B）逐只解密验证：
+//
+//	18B: A4 54 0A 00 4C | 42 1E FC 05 | C2 F5 F5 05 | 79 05 00 00 | 61
+//	     → 目标 0x05F7FC8F、0x05FE170F（同一把 key，均在本场 D5 名册）
+//	22B: A4 54 0A 00 4D | E2 61 F2 05 | 02 EB F0 05 | C2 F5 F5 05 | 8C 05 00 00 | 0A
+//	     → 目标 0x05F9832F、0x05FB09CF、0x05FE170F
+func parseAttackHandles(args []byte) []uint32 {
+	if len(args) < 14 {
+		return nil
+	}
+	n := (len(args) - 10) / 4
+	if n < 1 {
+		n = 1
+	}
+	if n > dfMaxHits {
+		n = dfMaxHits
+	}
+	out := make([]uint32, 0, n)
+	for i := 0; i < n; i++ {
+		off := 5 + i*4
+		if off+4 > len(args) {
+			break
+		}
+		out = append(out, binary.LittleEndian.Uint32(args[off:]))
+	}
+	return out
+}
+
+// parseAttackDF 解析 C→S 0xDF 的命中帧（单目标 14B，群攻 18B/22B/…），
+// 按方向拆出攻击者与全部被打者。
 //
 // 原实现只读 args[0:4] 当 Target，导致怪打人帧（args[0:4]=怪 eid、args[5:9]=玩家账号）
 // 被误判成「人打怪」，怪每打玩家一次就给自己扣一次血 —— 用户实测「对着空地挥，
 // 怪却一个个死」。改由 handleKillReportDF 先判方向再决定扣谁的血。
+//
+// 2026-12-15 群攻修正：旧实现只解 args[5:9] 一个目标，18B/22B 群攻帧里其余
+// 被打者密文被直接丢掉，表现为「群攻时怪还是一只一只掉血/结算」。
 func parseAttackDF(args []byte, userID, aRandSeed int32) (attackDF, bool) {
 	var a attackDF
-	if len(args) < 10 {
+	if len(args) < 14 {
 		return a, false
 	}
 	a.Attacker = battleDecodeEID(binary.LittleEndian.Uint32(args[0:4]), userID, aRandSeed)
-	a.Target = battleDecodeEID(binary.LittleEndian.Uint32(args[5:9]), userID, aRandSeed)
 	a.Type = args[4]
+	handles := parseAttackHandles(args)
+	a.Targets = make([]uint32, 0, len(handles))
+	for _, h := range handles {
+		a.Targets = append(a.Targets, battleDecodeEID(h, userID, aRandSeed))
+	}
+	if len(a.Targets) > 0 {
+		a.Target = a.Targets[0]
+	}
 	a.Tail = binary.LittleEndian.Uint32(args[len(args)-5:])
 	return a, true
 }
@@ -121,9 +167,6 @@ func mobMaxHP(t *jydata.Tables, mobID uint32) int32 {
 	}
 	return int32(m.HP)
 }
-
-// damageModelDiff 是默认伤害模型：差值型 + 下限 1（文档 72 §3）。
-const damageModelDiff = "diff"
 
 // battleDamageDiff 差值型伤害：`max(攻 − 防, 1)`，再叠 0 ~ +jitter% 的**正向**浮动。
 //
@@ -203,7 +246,7 @@ func mobCombat(t *jydata.Tables, mobID uint32) float64 {
 
 // battleDamage 计算一次攻击的伤害。
 //
-// divide 模型（旧，A/B 对照用）：以目标最大气血为基准，按 enemy_hits_to_kill 均分。
+// divide 模型（旧，A/B 对照用）：以目标最大气血为基准，按传入击数均分。
 //
 // 取整方式很关键：必须**向上取整**且**只做正向浮动**，否则会出现「打不死」。
 // 反例（曾经的 bug）：base = maxHP/2 向下取整 + ±15% 浮动时，

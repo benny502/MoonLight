@@ -50,12 +50,11 @@ type serverConfig struct {
 
 	LogLevel      string          // 日志级别：debug / info / error（默认 info）
 	HitMultiplier int             // 打点倍数：单杀实战 = 60 × 倍数（文档 43 §十二）
-	GateRatio     float64         // 收益门槛：怪实战 / 玩家实战 低于此值 → 无经验三件套
 	AutoPickup    bool            // 上线即开自动拾取
+	DropRate      int             // 怪物掉落概率（%）：对 NPC掉落.csv 的掉宝率再乘本值；100=按原表，0=不掉
 	PickupMode    pickupMode      // 过滤模式
 	PickupItems   map[uint32]bool // 过滤物品集合
 	PickupSilent  bool            // true 时不刷「VIP自動撿寶﹗」
-	DefaultMobID  uint32          // 战斗默认怪：服务端尚未刷怪时的临时 mob 来源
 	Source        string          // 实际读到的配置文件；空串表示全部走默认值
 
 	// SessionKey 是客户端登录换键后的 XOR 密钥（0 = 自动识别，扫 256 个值）。
@@ -143,7 +142,7 @@ type serverConfig struct {
 	// 只把入口预留好；实测后填 config.ini 即可，不用改代码。
 	StartJing, StartQi, StartShen int // 新角色登录时的当前值（0 = 用上限；调试用）
 	CostMoveJing                  int // 每次 0x06 移动报点扣精
-	CostMiniGameJing              int // 每次 C→S 0x6E 月影舞步小游戏成功扣精（用户定案暂定 10）
+	CostMiniGameJing              int // 每次 C→S 0x6E 练习小游戏成功扣精（用户定案暂定 10）
 	CostLearnJing                 int // 每投 1 点学点扣精（fixed 模型）
 	CostLearnShen                 int // 每投 1 点学点扣神（fixed 模型，官服实测 0）
 	// 消点扣精模型：
@@ -193,72 +192,13 @@ type serverConfig struct {
 	NeigongNeiCost int
 
 	// 主动进战斗 / 战斗场景 / 怪物生成（文档 55 §8，三份真服抓包定案）
-	BattleEnabled bool // 总开关：关掉则 0x6F 恢复旧「一律换图」行为、战斗 handler 全部空转
-	SpawnTableOn  bool // 刷怪表开关：按 data/刷怪表.csv 的 (地图,点号) 选怪；关掉回落到 spawn_mob_id
-	// 2026-12-01 23:57 地图 5000 实测：客户端 0xDA 上报的场景怪 eid（1e8+slot*1e5+mob_id）
-	// 才是画面里真正被打的那只；刷怪表生成的另一套 eid 会让血条/移动都不认。
-	// 打开则用 DA 的 eid + 反查 mob 覆盖本场名册；关掉则完全以刷怪表为准。
-	PreferSceneEIDs bool
-	// 服务端权威地图（练功洞 + 实测动物图）：这些图的怪完全由刷怪表决定，
-	// 忽略 0xDA 上报的场景 eid（真服里这些图的 DA 回传的就是 D5 名册本身，
-	// 见 2026-12-01 21:36 样本：13000 点5 的 DA 6 个 eid 与 D5 逐个相同）。
-	// 其余地图按客户端场景怪走（PreferSceneEIDs 生效）。
-	// 格式：`12994-13078,13083-13099,2654,2801,4000`；空串 = 没有权威图（全按场景怪）。
-	SpawnAuthorityMaps string
-	// 2026-12-02 20:09 官服抓包（darkthunder）：D1 头 2B 是战斗句柄（样本 0x0017），
-	// 客户端在随后的 0xD9/0xD2 原样回传；官服按场次递增，Go 服从 BattleHandleBase 起递增。
-	// 句柄不参与任何服务端校验，仅用于逐字节还原；默认 1 保持旧行为。
-	BattleHandleBase uint16
-	// 开战帧格式：true = 官服 0xDD 14B（01 01 | eid | 当前气血 | 00×4，20:09 抓包）；
-	// false = 旧 0xDC 23B（文档 55 私服样本）。默认 true 对齐官服客户端。
-	BattleOpenDD bool
-	SpawnMobID   uint32 // 0x30 头 eid=0（对话式切磋）时生成的怪种；40011 黃狗 / 40079 白羊
-	SpawnCount   int    // 敌方名册 N（实测 1 / 2 / 7）
-	EIDBase      uint32 // 怪 eid 基数，实测 100000000
-	EIDStep      uint32 // 槽位步进，实测 100000（eid = base + slot×step + mob_id）
-	NeiPerBatch  int    // 每批结算扣多少当前内力（实测 428→427→426，逐批 −1）
-	// 2026-11-30 22:18 真服击杀样本：C→S 0xD8 的回包对象按「攻击者句柄最高字节」分阵营。
-	// 我方攻击敌人时回 01 + <敌人eid> + EnemyAckHP（活）/ 0（死），
-	// 旧实现一律回玩家 eid，客户端把玩家的每次攻击都算成「玩家受击」，敌人血条不动。
-	EnemyAckHP      int // 敌人受击 ack 的第三个 u32；真服 黃狗 D/E 两场都是 100
-	EnemyHitsToKill int // divide 模式：本场第 N 次敌人受击归零；0 = 不模拟死亡，恒回 EnemyAckHP
-	// 2026-12-03 19:20 伤害模型（文档 72）。三源交叉后改为「服务端算伤害」：
-	//   · MOB 表自带 攻/防/回避/命中/聚气速度，原版服务端就是用它们算的；
-	//   · 官服真帧：不良少年 攻=2，玩家每击只掉 1 血 ⇒ 差值型且下限 1；
-	//     玩家每击 12~15，基准 14、±10% 浮动正好覆盖 12.6~15.4；
-	//   · 45 次我方攻击只有 28 次掉血（62.2%），与「闪避独立 roll」吻合。
 	//
-	// "diff"（默认）= max(攻−防, 1) × (1 ± jitter%)；"divide" = 旧等分模型（A/B 用）。
-	DamageModel     string
-	PlayerAtk       int32 // 玩家总攻击（diff 模式）；实测反推 14（打防 2 的怪掉 12~15）
-	PlayerDef       int32 // 玩家总防御（diff 模式）；实测反推 1（怪攻 2 → 掉 1 = 下限）
-	PlayerHitRate   int   // 我方攻击命中率百分比（实测 62）；0 = 必中
-	DamageJitterPct int   // 伤害**正向**浮动上限百分比（实测 25：12 → 12..15；1 → 恒 1）
-
-	// 17173 攻防公式模型（damage_model=classic，默认关闭）。
-	// 公式见 battle_classic.go；所有参数都能在 config.ini 里调，
-	// 未配置的项走 defaultServerConfig 里的兜底值。
-	ClassicVariant    string  // "ratio"=比值型（版本A，默认）/ "diff"=差值型（版本B）
-	ClassicCoefScale  float64 // 表系数缩放：武学系数.csv 的攻/防是整数，乘这个还原成原文小数域
-	ClassicRatioScale float64 // 比值型结果 → 气血尺度的倍率
-	ClassicDiffScale  float64 // 差值型结果 → 气血尺度的倍率
-	ClassicMinDamage  int32   // 伤害下限（默认 1）
-	ClassicMaxDamage  int32   // 伤害上限（默认不限）
-	// 攻方参数：≤0 的项由运行时从存档/表推导（见 classicAttackInput）。
-	ClassicAtkSkillLevel float64 // T：特殊武功等级；0 = 用 BasicSkill 代替
-	ClassicAtkCoef       float64 // W：武功攻击系数；0 = 查 武学系数.csv.攻
-	ClassicBaseSkill     float64 // 基本武功等级；0 = 兜底 ClassicDefaultBaseSkill
-	ClassicBasicInner    float64 // 基本内功等级；0 = 读存档 Skills["8006"]
-	ClassicWeaponAtk     float64 // 武器攻击强度；0 = 从装备槽求和
-	ClassicCombat        float64 // 实战经验；0 = 读存档 Attrs["实战经验"]
-	ClassicStateMul      float64 // 状态倍率；0 = 视为 1
-	// 防方参数：≤0 的项由运行时从表推导。
-	ClassicDefSkillLevel    float64 // T：防御武功等级；0 = 用 MOB.Level
-	ClassicDefCoef          float64 // F：防御系数；0 = 查 武学系数.csv.防（按 MOB.武功ID）
-	ClassicBlockSkill       float64 // 拆招卸力；0 = 兜底 ClassicDefaultBaseSkill
-	ClassicArmorDef         float64 // 防具防御；0 = 兜底 ClassicDefaultArmor
-	ClassicDefaultBaseSkill float64 // 存档里没有基础武功等级时的兜底
-	ClassicDefaultArmor     float64 // 怪物没配防具时的兜底
+	// 进战斗、同图 0x6F、开战帧 0xDD、D1 句柄基数、兜底怪与数量、
+	// 伤害模型与浮动、PVE 命中均已按客户端/官服行为写死在战斗代码里，不再作为配置。
+	// 敌方名册始终以 0xDA 场景怪 eid 为准（所有地图统一，无权威图例外）。
+	EIDBase     uint32 // 怪 eid 基数，实测 100000000
+	EIDStep     uint32 // 槽位步进，实测 100000（eid = base + slot×step + mob_id）
+	NeiPerBatch int    // 每批结算扣多少当前内力（实测 428→427→426，逐批 −1）
 	// 2026-12-03 §22：C→S 0xDF 里哪些 type 算「击杀上报」。默认 0x13(1只)/0x17(3只)。
 	// 0x0C 是剧情战过程上报、0x45 是敌人攻击类过程上报（实测误差 ⇒ 敌人"自杀"），
 	// 都不能结算。unknown type 只记日志；实测到新的击杀 type 时加进这里即可。
@@ -299,8 +239,8 @@ func defaultServerConfig() serverConfig {
 
 		LogLevel:      "INFO", // 默认只看 INFO/ERROR，协议收发要把 config.ini 改成 debug 才打
 		HitMultiplier: 10,     // 私服 config.ini 现值，必须与实测 600 = 60×10 对齐
-		GateRatio:     0.05,   // 观测边界 0.0041(零) ~ 0.682(满额) 之间，待实测校准
 		AutoPickup:    false,
+		DropRate:      100, // 默认与私服原表一致（原表 6397 行掉宝率全为 100 ⇒ 必掉）
 		PickupMode:    pickupAll,
 		PickupItems:   map[uint32]bool{},
 
@@ -370,39 +310,10 @@ func defaultServerConfig() serverConfig {
 		NeigongGain:    0,
 		NeigongNeiCost: 0,
 
-		// 主动进战斗（文档 55 §4/§8）：默认值对应样本①「2 只黃狗」的单只基线，
-		// 想复现 7 只白羊就把 spawn_count=7、spawn_mob_id=40079。
-		BattleEnabled:      true,
-		SpawnTableOn:       true,
-		PreferSceneEIDs:    true,
-		SpawnAuthorityMaps: "12994-13078,13083-13099,2654,2801,4000",
-		BattleHandleBase:   1,
-		BattleOpenDD:       true, // 对齐官服 0xDD 14B 开战帧
-		SpawnMobID:         40011,
-		SpawnCount:         1,
-		EIDBase:            100000000,
-		EIDStep:            100000,
-		NeiPerBatch:        1,
-		EnemyAckHP:         100,
-		EnemyHitsToKill:    2,
-		DamageModel:        "diff", // 实测锚定：MOB 攻防 + 下限 1 + ±10%
-		PlayerAtk:          14,     // 打防 2 的怪掉 12~15，反推总攻 14
-		PlayerDef:          1,      // 怪攻 2 → 掉 1，反推防御 ≥1 且被下限吃住
-		PlayerHitRate:      62,     // 45 次上报 / 28 次掉血 = 62.2%
-		DamageJitterPct:    25,     // 正向上限：12→12..15，1→恒 1
-
-		// 17173 公式（classic）：默认参数。比值型为主，ratioScale 把
-		// 「攻击总值/防御总值」的比值压到气血尺度（原文例子 680000/1000=680）。
-		ClassicVariant:   classicRatio,
-		ClassicCoefScale: 0.001, // 表值 200 → 0.2（原文寂灭爪 0.383 的量级）
-		// 真实量级：玩家攻总值≈204（T=10,W=0.2），怪防总值≈3（T=200,F由MOB防反推），
-		// 比值≈67；ratioScale=0.2 → 13 点，落在官服实测每击 12~15 区间。
-		ClassicRatioScale:       0.2,
-		ClassicDiffScale:        1,
-		ClassicMinDamage:        1,
-		ClassicMaxDamage:        0, // 0 = 不限
-		ClassicDefaultBaseSkill: 10,
-		ClassicDefaultArmor:     0,
+		// 主动进战斗（文档 55 §4/§8）：协议行为写死在战斗代码里。
+		EIDBase:     100000000,
+		EIDStep:     100000,
+		NeiPerBatch: 1,
 
 		BattleHpBroadcast:   true,
 		KillReportTypes:     nil, // 默认空：0xDF 已确认是「攻击光影开始」，不结算
@@ -519,13 +430,10 @@ func applyConfig(data []byte) {
 			if n, err := strconv.Atoi(val); err == nil && n > 0 {
 				cfg.HitMultiplier = n
 			}
-		case strings.EqualFold(string(key), "gate_ratio"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.GateRatio = f
-			}
-		case strings.EqualFold(string(key), "default_mob"):
-			if n, err := strconv.ParseUint(val, 10, 32); err == nil {
-				cfg.DefaultMobID = uint32(n)
+		case strings.EqualFold(string(key), "drop_rate"):
+			// 0..100 的百分比；写错（负数/大于100/非数字）保持默认，不让配置错误把掉落关掉或翻倍。
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 && n <= 100 {
+				cfg.DropRate = n
 			}
 		case strings.EqualFold(string(key), "enabled"):
 			cfg.AutoPickup = truthy(val)
@@ -773,28 +681,6 @@ func applyConfig(data []byte) {
 			if n, ok := parseNonNeg(val); ok {
 				cfg.CapBaseNei = n
 			}
-		case strings.EqualFold(string(key), "battle_enabled"):
-			cfg.BattleEnabled = truthy(val)
-		case strings.EqualFold(string(key), "spawn_table"):
-			cfg.SpawnTableOn = truthy(val)
-		case strings.EqualFold(string(key), "prefer_scene_eids"):
-			cfg.PreferSceneEIDs = truthy(val)
-		case strings.EqualFold(string(key), "spawn_authority_maps"):
-			cfg.SpawnAuthorityMaps = val
-		case strings.EqualFold(string(key), "battle_handle_base"):
-			if n, err := strconv.ParseUint(val, 0, 16); err == nil {
-				cfg.BattleHandleBase = uint16(n)
-			}
-		case strings.EqualFold(string(key), "battle_open_dd"):
-			cfg.BattleOpenDD = truthy(val)
-		case strings.EqualFold(string(key), "spawn_mob_id"):
-			if n, err := strconv.ParseUint(val, 10, 32); err == nil {
-				cfg.SpawnMobID = uint32(n)
-			}
-		case strings.EqualFold(string(key), "spawn_count"):
-			if n, ok := parseNonNeg(val); ok {
-				cfg.SpawnCount = n
-			}
 		case strings.EqualFold(string(key), "eid_base"):
 			if n, err := strconv.ParseUint(val, 10, 32); err == nil {
 				cfg.EIDBase = uint32(n)
@@ -806,125 +692,6 @@ func applyConfig(data []byte) {
 		case strings.EqualFold(string(key), "nei_per_batch"):
 			if n, ok := parseNonNeg(val); ok {
 				cfg.NeiPerBatch = n
-			}
-		case strings.EqualFold(string(key), "enemy_ack_hp"):
-			if n, ok := parseNonNeg(val); ok {
-				cfg.EnemyAckHP = n
-			}
-		case strings.EqualFold(string(key), "enemy_hits_to_kill"):
-			if n, ok := parseNonNeg(val); ok {
-				cfg.EnemyHitsToKill = n
-			}
-		case strings.EqualFold(string(key), "damage_model"):
-			// diff = 差值型（默认）；divide = 旧等分模型；classic = 17173 攻防公式。
-			switch strings.ToLower(strings.TrimSpace(val)) {
-			case "diff", "difference":
-				cfg.DamageModel = "diff"
-			case "divide":
-				cfg.DamageModel = "divide"
-			case "classic":
-				cfg.DamageModel = classicModel
-			}
-		case strings.EqualFold(string(key), "classic_variant"):
-			switch strings.ToLower(strings.TrimSpace(val)) {
-			case classicRatio:
-				cfg.ClassicVariant = classicRatio
-			case classicDiff:
-				cfg.ClassicVariant = classicDiff
-			}
-		case strings.EqualFold(string(key), "classic_coef_scale"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f > 0 {
-				cfg.ClassicCoefScale = f
-			}
-		case strings.EqualFold(string(key), "classic_ratio_scale"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f > 0 {
-				cfg.ClassicRatioScale = f
-			}
-		case strings.EqualFold(string(key), "classic_diff_scale"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f > 0 {
-				cfg.ClassicDiffScale = f
-			}
-		case strings.EqualFold(string(key), "classic_min_damage"):
-			if n, ok := parseNonNeg(val); ok {
-				cfg.ClassicMinDamage = int32(n)
-			}
-		case strings.EqualFold(string(key), "classic_max_damage"):
-			if n, ok := parseNonNeg(val); ok {
-				cfg.ClassicMaxDamage = int32(n)
-			}
-		case strings.EqualFold(string(key), "classic_atk_skill_level"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicAtkSkillLevel = f
-			}
-		case strings.EqualFold(string(key), "classic_atk_coef"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicAtkCoef = f
-			}
-		case strings.EqualFold(string(key), "classic_base_skill"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicBaseSkill = f
-			}
-		case strings.EqualFold(string(key), "classic_basic_inner"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicBasicInner = f
-			}
-		case strings.EqualFold(string(key), "classic_weapon_atk"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicWeaponAtk = f
-			}
-		case strings.EqualFold(string(key), "classic_combat"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicCombat = f
-			}
-		case strings.EqualFold(string(key), "classic_state_mul"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f > 0 {
-				cfg.ClassicStateMul = f
-			}
-		case strings.EqualFold(string(key), "classic_def_skill_level"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicDefSkillLevel = f
-			}
-		case strings.EqualFold(string(key), "classic_def_coef"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicDefCoef = f
-			}
-		case strings.EqualFold(string(key), "classic_block_skill"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicBlockSkill = f
-			}
-		case strings.EqualFold(string(key), "classic_armor_def"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicArmorDef = f
-			}
-		case strings.EqualFold(string(key), "classic_default_base_skill"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicDefaultBaseSkill = f
-			}
-		case strings.EqualFold(string(key), "classic_default_armor"):
-			if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 {
-				cfg.ClassicDefaultArmor = f
-			}
-		case strings.EqualFold(string(key), "player_atk"):
-			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
-				cfg.PlayerAtk = int32(n)
-			}
-		case strings.EqualFold(string(key), "player_def"):
-			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
-				cfg.PlayerDef = int32(n)
-			}
-		case strings.EqualFold(string(key), "player_hit_rate"):
-			if n, ok := parseNonNeg(val); ok {
-				if n > 100 {
-					n = 100
-				}
-				cfg.PlayerHitRate = n
-			}
-		case strings.EqualFold(string(key), "damage_jitter_pct"):
-			if n, ok := parseNonNeg(val); ok {
-				if n > 100 {
-					n = 100
-				}
-				cfg.DamageJitterPct = n
 			}
 		case strings.EqualFold(string(key), "battle_hp_broadcast"):
 			// 1 = 扣血后发 0xEF 广播新气血（默认）；0 = 只扣血不广播（调试）。
@@ -970,32 +737,6 @@ func parseNonNeg(s string) (int, bool) {
 	return n, true
 }
 
-// isSpawnAuthorityMap 判断地图是否「服务端权威」（练功洞/动物图）。
-// 这类图的怪完全由刷怪表决定，忽略 0xDA 上报的场景怪 eid。
-// 配置格式：`12994-13078,13083-13099,2654,2801,4000`（区间含端点，支持单项）。
-func isSpawnAuthorityMap(mapID uint16) bool {
-	if mapID == 0 {
-		return false
-	}
-	for _, part := range strings.Split(cfg.SpawnAuthorityMaps, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if strings.Contains(part, "-") {
-			ab := strings.SplitN(part, "-", 2)
-			lo, e1 := strconv.Atoi(strings.TrimSpace(ab[0]))
-			hi, e2 := strconv.Atoi(strings.TrimSpace(ab[1]))
-			if e1 == nil && e2 == nil && mapID >= uint16(lo) && mapID <= uint16(hi) {
-				return true
-			}
-		} else if n, err := strconv.Atoi(part); err == nil && int(mapID) == n {
-			return true
-		}
-	}
-	return false
-}
-
 // truthy 解析布尔值：1/true/yes/on/开 都算真。
 func truthy(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
@@ -1034,14 +775,14 @@ func describeConfig() string {
 	for id := range cfg.PickupItems {
 		items = append(items, strconv.FormatUint(uint64(id), 10))
 	}
-	return fmt.Sprintf("日志 %s / 伤害公式 绝对伤害(普攻加算 P×0.44 / 特技乘算 P×0.44×W×gL×gC / 压制封顶1 / 劣势R^0.2) / 打点倍数 %d / 门槛比 %.4f / 自动拾取 %v（%s，%d 项过滤，静默 %v）/ 默认怪 %d"+
+	return fmt.Sprintf("日志 %s / 伤害公式 绝对伤害(普攻加算 P×0.44 / 特技乘算 P×0.44×W×gL×gC / 压制封顶1 / 劣势R^0.2) / 打点倍数 %d / 怪物掉落 %d%% / 自动拾取 %v（%s，%d 项过滤，静默 %v）"+
 		" / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 小游戏%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d，阈值 %d%% 实测表 %v）"+
 		" / 修炼内功 %s（每次 +%d 熟练度，-%d 内力）"+
-		" / 主动进战斗 %v（刷怪表 %v，场景eid优先 %v，默认怪 %d ×%d，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s，敌人受击 hp %d/%d击） / 来源 %s",
-		cfg.LogLevel, cfg.HitMultiplier, cfg.GateRatio, cfg.AutoPickup, cfg.PickupMode,
-		len(items), cfg.PickupSilent, cfg.DefaultMobID,
+		" / 主动进战斗 固定启用（名册以 0xDA 场景怪 eid 定稿，eid %d+槽×%d，每批内力 -%d，位置广播 %v，格坐标 %s） / 来源 %s",
+		cfg.LogLevel, cfg.HitMultiplier, cfg.DropRate, cfg.AutoPickup, cfg.PickupMode,
+		len(items), cfg.PickupSilent,
 		cfg.TickSeconds, cfg.JingRegen, cfg.QiRegen, cfg.ShenRegen, cfg.NeiRegen,
 		cfg.FoodDrain, cfg.WaterDrain, cfg.RestEnabled, cfg.RestFee, cfg.ItemUseCheck,
 		cfg.StartJing, cfg.StartQi, cfg.StartShen,
@@ -1052,10 +793,8 @@ func describeConfig() string {
 		cfg.CapPerLevelJing, cfg.CapPerLevelQi, cfg.CapPerLevelShen, cfg.CapPerLevelNei,
 		cfg.LearnNeedPct, cfg.NeedTableOn,
 		cfg.NeigongReply, cfg.NeigongGain, cfg.NeigongNeiCost,
-		cfg.BattleEnabled, cfg.SpawnTableOn, cfg.PreferSceneEIDs,
-		cfg.SpawnMobID, cfg.SpawnCount, cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
+		cfg.EIDBase, cfg.EIDStep, cfg.NeiPerBatch,
 		cfg.BattleMotionEnabled, gridText(cfg.BattleGridMask),
-		cfg.EnemyAckHP, cfg.EnemyHitsToKill,
 		src)
 }
 

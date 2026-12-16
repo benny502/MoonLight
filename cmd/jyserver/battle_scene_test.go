@@ -126,6 +126,7 @@ func TestBuildBattleActAckAndLeaveE6(t *testing.T) {
 }
 
 // TestSpawnBattleUnitsEIDRule 复核文档 55 §4 的编码公式，并逐一对齐三场实测 eid。
+// 数量不再由配置提供：0xDA 给多少就生成多少，这里直接调用 makeBattleUnits 验证公式。
 func TestSpawnBattleUnitsEIDRule(t *testing.T) {
 	savedCfg, savedSetup := cfg, setup
 	defer func() { cfg, setup = savedCfg, savedSetup }()
@@ -136,23 +137,19 @@ func TestSpawnBattleUnitsEIDRule(t *testing.T) {
 	cfg.EIDBase, cfg.EIDStep = 100000000, 100000
 
 	cases := []struct {
-		name   string
-		mob    uint32
-		count  int
-		target uint32
-		want   []uint32
+		name  string
+		mob   uint32
+		count int
+		want  []uint32
 	}{
-		{"① 2 只黃狗", 40011, 2, 0, []uint32{100040011, 100140011}},
-		{"② 1 只陶孟邪（头 eid 反查）", 40011, 1, 0x05F67784, []uint32{100038532}},
-		{"③ 7 只白羊", 40079, 7, 0, []uint32{
+		{"① 2 只黃狗", 40011, 2, []uint32{100040011, 100140011}},
+		{"③ 7 只白羊", 40079, 7, []uint32{
 			100040079, 100140079, 100240079, 100340079, 100440079, 100540079, 100640079,
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg.SpawnMobID, cfg.SpawnCount = tc.mob, tc.count
-			c := &Conn{battleTargetEid: tc.target}
-			units := c.spawnBattleUnits()
+			units := (&Conn{}).makeBattleUnits(tc.mob, tc.count)
 			if len(units) != len(tc.want) {
 				t.Fatalf("生成 %d 只，应为 %d", len(units), len(tc.want))
 			}
@@ -169,11 +166,11 @@ func TestSpawnBattleUnitsEIDRule(t *testing.T) {
 			}
 		})
 	}
-	// 0x30 头 eid 指向已知怪时，怪种应被反查覆盖成 38532。
-	cfg.SpawnMobID, cfg.SpawnCount = 40011, 1
+	// 0x30 头 eid 指向已知怪时，怪种应被反查覆盖成 38532，数量固定 1。
 	c := &Conn{battleTargetEid: 0x05F67784}
-	if got := c.spawnBattleUnits()[0].MobID; got != 38532 {
-		t.Errorf("头 eid 反查怪种 = %d，应为 38532", got)
+	units := c.spawnBattleUnits()
+	if len(units) != 1 || units[0].MobID != 38532 {
+		t.Errorf("头 eid 反查应为 1 只 38532，实际 %+v", units)
 	}
 }
 
@@ -238,7 +235,6 @@ func TestMobForEIDUsesRosterNotDFTails(t *testing.T) {
 	tbl.Mobs[40079] = &jydata.Mob{}
 	setup.tables = tbl
 	cfg.EIDBase, cfg.EIDStep = 100000000, 100000
-	cfg.DefaultMobID = 40071
 
 	c := &Conn{battleMob: map[uint32]uint32{100040079: 40079}}
 	if got := c.mobForEID(100040079); got != 40079 {
@@ -248,11 +244,11 @@ func TestMobForEIDUsesRosterNotDFTails(t *testing.T) {
 	if got := c.mobForEID(100140079); got != 40079 {
 		t.Errorf("公式反查 = %d，应为 40079", got)
 	}
-	// 文档 55 §6.3：0xDF 载荷里那套特效实体 eid 尾数怪表里没有，必须回落 default_mob。
-	if got := c.mobForEID(0x05F4BEB5); got != 40071 {
-		t.Errorf("0xDF 特效 eid 应回落 default_mob，得到 %d", got)
+	// 文档 55 §6.3：0xDF 载荷里那套特效实体 eid 尾数怪表里没有，必须回落固定兜底怪。
+	if got := c.mobForEID(0x05F4BEB5); got != defaultMobID {
+		t.Errorf("0xDF 特效 eid 应回落兜底怪 %d，得到 %d", defaultMobID, got)
 	}
-	if got := c.mobForEID(playerJYID); got != 40071 {
+	if got := c.mobForEID(playerJYID); got != defaultMobID {
 		t.Errorf("玩家 eid 不应套怪公式，得到 %d", got)
 	}
 }

@@ -187,25 +187,6 @@ func TestRealEquipTableKeepsNegativeDebuffs(t *testing.T) {
 	}
 }
 
-// TestBOMHeaderAndWildcardMap 刷怪表的表头带 BOM，地图列允许 `*`（任意图）。
-func TestBOMHeaderAndWildcardMap(t *testing.T) {
-	p := writeTestCSV(t, spawnCSVName, [][]string{
-		{"\ufeff//地图", "点号", "怪物ID", "数量", "权重", "备注"},
-		{"*", "*", "40011", "2", "1", "兜底"},
-	})
-	tbl := jydata.NewTables()
-	if err := loadSpawns(tbl, p); err != nil {
-		t.Fatalf("BOM + 通配符地图应能加载: %v", err)
-	}
-	if len(tbl.Spawns) != 1 {
-		t.Fatalf("刷怪条目 = %d，应为 1", len(tbl.Spawns))
-	}
-	s := tbl.Spawns[0]
-	if s.Map != 0 || s.Point != -1 || s.MobID != 40011 || s.CountMin != 2 {
-		t.Fatalf("刷怪条目解析错：%v", s)
-	}
-}
-
 // TestGiftBoxTableMatchesLegacyLists 回归：宝盒内容.csv 必须与原来的硬编码清单
 // 逐字节一致（顺序也算）—— 2026-12-08 配置化改造不能改变任何既有礼盒行为。
 func TestGiftBoxTableMatchesLegacyLists(t *testing.T) {

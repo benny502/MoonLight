@@ -3,6 +3,7 @@ package jystore
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func openTemp(t *testing.T) *Store {
@@ -13,6 +14,61 @@ func openTemp(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { st.Close() })
 	return st
+}
+
+// 白骨往返：全局实体（死者账号 + 死亡点 + 挂骨物品 + 授权）必须跨重启保留。
+func TestTombstoneRoundTrip(t *testing.T) {
+	st := openTemp(t)
+	born := time.Date(2026, 12, 15, 21, 49, 13, 0, time.UTC)
+	in := Tombstone{
+		Owner: 112233, Name: []byte{0xA4, 0x40}, MapID: 13016, X: 318, Y: 306,
+		Born: born, Anonymous: false,
+		Items: []TombItem{
+			{ID: 11002, State: 20, X: 318, Y: 306, HasCoord: true},
+			{ID: 44330, State: 200, X: 319, Y: 307, HasCoord: true},
+		},
+		Permits: []uint32{42, 77},
+	}
+	if err := st.PutTombstone(&in); err != nil {
+		t.Fatalf("写入白骨失败: %v", err)
+	}
+	if in.ID == 0 {
+		t.Fatal("PutTombstone 应回填自增主键")
+	}
+	got, err := st.LoadTombstones()
+	if err != nil || len(got) != 1 {
+		t.Fatalf("读回白骨失败: n=%d err=%v", len(got), err)
+	}
+	t0 := got[0]
+	if t0.Owner != in.Owner || t0.MapID != 13016 || t0.X != 318 || t0.Y != 306 ||
+		!t0.Born.Equal(born) || t0.Anonymous || string(t0.Name) != string(in.Name) {
+		t.Fatalf("白骨字段不符: %+v", t0)
+	}
+	if len(t0.Items) != 2 || t0.Items[0] != in.Items[0] || t0.Items[1] != in.Items[1] {
+		t.Fatalf("挂骨物品不符: %+v", t0.Items)
+	}
+	if len(t0.Permits) != 2 || t0.Permits[0] != 42 || t0.Permits[1] != 77 {
+		t.Fatalf("授权账号不符: %+v", t0.Permits)
+	}
+
+	// 更新：转无名 + 捡走一件 + 清授权，ID 保持不变。
+	t0.Anonymous = true
+	t0.Items = t0.Items[1:]
+	t0.Permits = nil
+	if err := st.PutTombstone(&t0); err != nil {
+		t.Fatalf("更新白骨失败: %v", err)
+	}
+	again, _ := st.LoadTombstones()
+	if len(again) != 1 || again[0].ID != in.ID || !again[0].Anonymous ||
+		len(again[0].Items) != 1 || len(again[0].Permits) != 0 {
+		t.Fatalf("更新后不符: %+v", again)
+	}
+	if err := st.DeleteTombstone(in.ID); err != nil {
+		t.Fatalf("删除白骨失败: %v", err)
+	}
+	if left, _ := st.LoadTombstones(); len(left) != 0 {
+		t.Fatalf("删除后应无白骨，剩 %d", len(left))
+	}
 }
 
 // 全量往返：位置/名字/事件状态都要能存回来。

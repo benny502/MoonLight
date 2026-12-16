@@ -13,7 +13,7 @@ func TestApplyConfigDefaults(t *testing.T) {
 
 	cfg = defaultServerConfig()
 	applyConfig([]byte("; 空文件\n# 注释\n"))
-	if cfg.HitMultiplier != 10 || cfg.AutoPickup || cfg.GateRatio != 0.05 {
+	if cfg.HitMultiplier != 10 || cfg.AutoPickup {
 		t.Fatalf("默认值被改动：%+v", cfg)
 	}
 }
@@ -44,7 +44,6 @@ func TestApplyConfigASCIISections(t *testing.T) {
 	applyConfig([]byte(`
 [serverset]
 hit_multiplier=3
-gate_ratio=0.25
 
 [autopickup]
 enabled=1
@@ -54,9 +53,6 @@ filter_items=44263, 44308;44500
 `))
 	if cfg.HitMultiplier != 3 {
 		t.Errorf("hit_multiplier = %d，want 3", cfg.HitMultiplier)
-	}
-	if cfg.GateRatio != 0.25 {
-		t.Errorf("gate_ratio = %v，want 0.25", cfg.GateRatio)
 	}
 	if !cfg.AutoPickup || !cfg.PickupSilent {
 		t.Errorf("autopickup 开关未生效：%+v", cfg)
@@ -78,14 +74,10 @@ func TestApplyConfigBadValues(t *testing.T) {
 	applyConfig([]byte(`
 hit_multiplier=abc
 hit_multiplier=0
-gate_ratio=-1
 filter_items=abc,def
 `))
 	if cfg.HitMultiplier != 10 {
 		t.Errorf("非法倍数不该覆盖默认值，got %d", cfg.HitMultiplier)
-	}
-	if cfg.GateRatio != 0.05 {
-		t.Errorf("负门槛不该覆盖默认值，got %v", cfg.GateRatio)
 	}
 	if len(cfg.PickupItems) != 0 {
 		t.Errorf("非数字物品应被丢弃，got %v", cfg.PickupItems)

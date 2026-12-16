@@ -286,7 +286,7 @@ func handleDrop0D(c *Conn, args []byte) {
 
 // handlePickup0F 处理 C→S 0x0F：对应私服 `捡取丢弃物品`。
 func handlePickup0F(c *Conn, args []byte) {
-	itemID, _, coord, ok := parseDropPayload(args)
+	itemID, state, coord, ok := parseDropPayload(args)
 	if !ok {
 		c.log.Debugf("[#%d] 0x0F 长度 %d 不是拾取请求，忽略", c.id, len(args))
 		return
@@ -316,8 +316,46 @@ func handlePickup0F(c *Conn, args []byte) {
 	groundMu.Unlock()
 
 	if idx < 0 {
+		// 墓碑物品：客户端点白骨上的东西发的也是 0x0F（与地面物品同一帧），
+		// 只是坐标低/高 16 位是墓碑的 x/y。见 death.go 的协议说明。
+		x, y := uint16(coord), uint16(coord>>16)
+		t, ti, onBone := findTombItem(acc, itemID, x, y, mp)
+		if onBone {
+			it := takeTombItem(t, ti)
+			// 0x10 必须把客户端 0x0F 的 itemID / 状态原样回显（地面拾取就是这样），
+			// 尤其 itemID 高 16 位的「墓碑物品」标志不能丢：客户端 FUN_006614f0
+			// 靠它决定从墓碑物品管理器（0x8285b8）而不是地面物品管理器删除记录。
+			// 旧代码回 it.ID（高 16 位 = 0），服务端记了账但客户端背包不刷新 ⇒「捡不起来」。
+			if err := c.send(cmdPickupOK10, buildPickupOK(itemID, state, coord)); err != nil {
+				c.log.Errorf("[#%d] 捡骨回 0x10 失败: %v", c.id, err)
+			}
+			// 0x11 删的是别人屏幕上那一条记录：坐标必须与建骨时下发的逐件坐标一致，
+			// 否则同物品多件时客户端删不掉对应记录。
+			ix, iy := t.itemCoord(it)
+			broadcastMap(cmdDropGone11,
+				buildTombItemFrame(cmdDropGone11, t.Owner, it.ID, it.State, ix, iy),
+				t.MapID, nil)
+			c.mu.Lock()
+			if c.evState == nil {
+				c.evState = jyevents.NewState()
+			}
+			c.evState.Items[int(it.ID)]++
+			got := c.evState.Items[int(it.ID)]
+			c.mu.Unlock()
+			c.saveItem(int(it.ID), got)
+			// 墓碑物品是重登后才从 0x0D 建出来的，客户端本地没有「刚丢的」乐观副本，
+			// 只发 0x10（删骨骼记录）不会把东西放进背包 UI —— 必须补一帧 0x77 入包。
+			// 账本上面已经加过，stateDelta=0：只发帧，绝不能再加一遍。
+			if err := c.sendItemIn(uint16(it.ID), it.State, 1, 0); err != nil {
+				c.log.Errorf("[#%d] 捡骨补发 0x77 入包失败: %v", c.id, err)
+			}
+			c.sendItemGainMsg(uint16(it.ID), 1) // 到账提示，和 Web 派发口径一致
+			c.log.Infof("[#%d] 捡骨：item=%d 骨主=%d 地图=%d (%d,%d)，背包共 %d",
+				c.id, it.ID, t.Owner, t.MapID, t.X, t.Y, got)
+			return
+		}
 		// 私服匹配不到就什么都不发（整段没有 else 分支）。
-		c.log.Infof("[#%d] 拾取未命中：item=%d 坐标=0x%08X 地图=%d（地面表里没有这一条）",
+		c.log.Infof("[#%d] 拾取未命中：item=%d 坐标=0x%08X 地图=%d（地面表/白骨表里都没有这一条）",
 			c.id, itemID, coord, mp)
 		return
 	}
@@ -339,6 +377,7 @@ func handlePickup0F(c *Conn, args []byte) {
 	got := c.evState.Items[int(g.ItemID)]
 	c.mu.Unlock()
 	c.saveItem(int(g.ItemID), got)
+	c.sendItemGainMsg(uint16(g.ItemID), 1) // 到账提示，骨上/地面拾取口径一致
 
 	c.log.Infof("[#%d] 拾取：item=%d 状态=%d 坐标=0x%08X 地图=%d（原主人 %d，同图广播 %d 人，背包共 %d）",
 		c.id, g.ItemID, g.State, g.Coord, mp, g.Owner, sent, got)

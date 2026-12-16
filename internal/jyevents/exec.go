@@ -108,6 +108,37 @@ func atoi(s string) int {
 	return v
 }
 
+// BasicSkillNames 把事件表「基本:」指令里的中文名映射到基本武功 ID。
+//
+// 依据私服 事件程序.ecode:842-1104：对「基本」逐个比较中文名，写对应武功的
+// 熟练度/等级并回 0x68。同时收简繁两体（事件表用简体，武学系数.csv 用繁体），
+// 避免异体字漏匹配。交易之道（8016）不在私服这张表里（它走独立的交易之道账本），
+// 这里不映射，保留旧的属性累加分支。
+var BasicSkillNames = map[string]int{
+	"基本刀法": 8001,
+	"基本槍法": 8002, "基本枪法": 8002,
+	"基本劍法": 8003, "基本剑法": 8003,
+	"基本鞭法": 8004,
+	"基本棍法": 8005,
+	"基本內功": 8006, "基本内功": 8006,
+	"基本刺術": 8007, "基本刺术": 8007,
+	"基本身法": 8008,
+	"基本毒術": 8009, "基本毒术": 8009,
+	"基本醫術": 8010, "基本医术": 8010,
+	"基本陣法": 8011, "基本阵法": 8011,
+	"搏擊格鬥": 8012, "搏击格斗": 8012,
+	"閃躲縱躍": 8013, "闪躲纵跃": 8013,
+	"基本暗器": 8014,
+	"拆招卸力": 8015,
+	"讀書識字": 8017, "读书识字": 8017,
+}
+
+// BasicSkillID 返回「基本:」指令中文名对应的武功 ID。
+func BasicSkillID(name string) (int, bool) {
+	id, ok := BasicSkillNames[name]
+	return id, ok
+}
+
 // Run 按顺序执行事件脚本。遇到未通过的 验证: 立即中止并返回 ErrGuard。
 func (s *State) Run(e *Event) (*Result, error) {
 	r := &Result{}
@@ -194,7 +225,28 @@ func (s *State) Run(e *Event) (*Result, error) {
 				r.Applied = append(r.Applied, key+" "+a.Args[1])
 			}
 
-		case "属", "基本", "名声", "历练", "金钱", "饱食", "熟练", "技能", "属性":
+		case "基本":
+			if len(a.Args) >= 2 {
+				name, n := a.Args[0], atoi(a.Args[1])
+				if id, ok := BasicSkillID(name); ok {
+					// 基本:基本内功:500 → 写该基本武功的熟练度键（与消点 0x5E 同一账本），
+					// 等级换算在服务端层按武学系数做（事件引擎不读数据表），见
+					// cmd/jyserver/handlers.go settleBasicSkillsLocked。
+					key := "熟练度_" + strconv.Itoa(id)
+					s.Attrs[key] += n
+					r.Changes = append(r.Changes, Change{
+						Domain: "basic", Key: strconv.Itoa(id), Val: s.Attrs[key], Delta: n,
+					})
+					r.Applied = append(r.Applied, name+" "+signed(n))
+				} else {
+					// 表外名字（如 交易之道 有独立账本）保持旧的属性累加行为。
+					s.Attrs[name] += n
+					r.Changes = append(r.Changes, Change{Domain: "attr", Key: name, Val: s.Attrs[name]})
+					r.Applied = append(r.Applied, name+" "+signed(n))
+				}
+			}
+
+		case "属", "名声", "历练", "金钱", "饱食", "熟练", "技能", "属性":
 			if len(a.Args) >= 2 {
 				// 属:名声:20  → 属性名在 Args[0]，增量在 Args[1]
 				name, n := a.Args[0], atoi(a.Args[1])

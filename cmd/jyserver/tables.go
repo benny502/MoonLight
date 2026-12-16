@@ -39,7 +39,6 @@ const (
 	quizCSVName      = "答题.csv"
 	exchangeCSVName  = "兑换.csv"
 	anticheatCSVName = "防挂验证.csv"
-	spawnCSVName     = "刷怪表.csv"  // 本服自建（原版无表可抄，见逆向分析 62）
 	giftBoxCSVName   = "宝盒内容.csv" // 本服自建：固定内容宝盒，替代私服 89 个 itemID 硬编码分支
 	feitianCSVName   = "飞天行空.csv" // 从客户端 cityportals.dat 导出，序号 1-based（官服 0x99 真帧定案）
 )
@@ -547,95 +546,6 @@ func loadAntiCheats(t *jydata.Tables, path string) error {
 	return tab.finish(n)
 }
 
-// parseSpawnCount 解析数量列：`6` → 6..6，`4-6` → 4..6，`*`/空 → 1..1。
-func parseSpawnCount(s string) (int, int) {
-	s = strings.TrimSpace(s)
-	if s == "" || s == "*" {
-		return 1, 1
-	}
-	if i := strings.IndexAny(s, "-~"); i > 0 {
-		lo, err1 := strconv.Atoi(strings.TrimSpace(s[:i]))
-		hi, err2 := strconv.Atoi(strings.TrimSpace(s[i+1:]))
-		if err1 == nil && err2 == nil {
-			if lo < 1 {
-				lo = 1
-			}
-			if hi < lo {
-				hi = lo
-			}
-			return lo, hi
-		}
-	}
-	if v, err := strconv.Atoi(s); err == nil {
-		if v < 1 {
-			v = 1
-		}
-		return v, v
-	}
-	return 1, 1
-}
-
-// loadSpawns 载入「刷怪表.csv」：本服自建的怪物分布。
-//
-//	地图,点号,怪物ID,数量,权重,备注
-//	13000,3,39192,6,1,青牛幫幫眾
-//	13000,*,39192,4-6,1,该图任意点号
-//	*,*,40011,2,1,兜底
-//
-// 地图 `*` = 任意图；点号 `*` = 该图任意点号；文件不存在不算错误
-// （关掉 spawn_table 时就靠 config 的 spawn_mob_id / spawn_count 兜底）。
-func loadSpawns(t *jydata.Tables, path string) error {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return nil
-	}
-	tab, err := openTable(path)
-	if err != nil {
-		return err
-	}
-	n := 0
-	for i := 1; i < len(tab.rows); i++ {
-		r := tab.row(i)
-		// 第一列允许 `*`（任意地图），所以不能用 isHeader（它把非数字首列都当表头）。
-		if len(r.data) < 3 || strings.HasPrefix(r.str("//地图"), "//") {
-			continue
-		}
-		mob := r.u32("怪物ID")
-		if mob == 0 {
-			continue
-		}
-		// 地图列允许 `*`（任意图），不能走 u32()。
-		var mapID uint16
-		if m := r.str("//地图"); m != "" && m != "*" {
-			v, err := strconv.ParseUint(m, 10, 16)
-			if err != nil {
-				tab.bad(r.line, "//地图", "不是合法地图 ID: %q", m)
-			} else {
-				mapID = uint16(v)
-			}
-		}
-		e := &jydata.SpawnEntry{Map: mapID, Point: -1,
-			MobID: mob, Weight: 1, Note: r.str("备注")}
-		if pt := r.str("点号"); pt != "" && pt != "*" && pt != "-" {
-			if v, err := strconv.ParseInt(pt, 10, 64); err == nil {
-				e.Point = v
-			} else {
-				tab.bad(r.line, "点号", "不是合法整数: %q", pt)
-			}
-		}
-		e.CountMin, e.CountMax = parseSpawnCount(r.str("数量"))
-		if w := r.str("权重"); w != "" {
-			if f, err := strconv.ParseFloat(w, 64); err == nil && f > 0 {
-				e.Weight = f
-			} else if err != nil {
-				tab.bad(r.line, "权重", "不是合法浮点数: %q", w)
-			}
-		}
-		t.Spawns = append(t.Spawns, e)
-		n++
-	}
-	return tab.finish(n)
-}
-
 // loadFeitianTargets 加载飞天行空目标表。
 //
 // 列：序号 / 前缀 / 名称 / 地图 / x / y / 尾字段。后三列里只有「地图/x/y」
@@ -698,7 +608,6 @@ func loadTables(dir string) (*jydata.Tables, error) {
 		{quizCSVName, loadQuizzes},
 		{exchangeCSVName, loadExchanges},
 		{anticheatCSVName, loadAntiCheats},
-		{spawnCSVName, loadSpawns},
 		{giftBoxCSVName, loadGiftBoxes},
 		{feitianCSVName, loadFeitianTargets},
 	}

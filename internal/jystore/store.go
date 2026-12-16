@@ -22,6 +22,7 @@ package jystore
 //	player_equipped_skill(account_id, slot)  灯笼里装备的武学
 //	npc_master_click(map_id, client_id)  点击 id → 师傅
 //	npc_event_click(map_id, client_id)   点击 id → 事件
+//	tombstone(id)                        全局白骨：死者/死亡点/挂骨物品/授权
 //
 // 物品/武学/师傅的名字与价格留在 `cmd/jyserver/data/*.csv`，库里只存 id，
 // 不复制一份会成为第二事实来源。
@@ -31,9 +32,11 @@ package jystore
 
 import (
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -211,6 +214,22 @@ CREATE TABLE IF NOT EXISTS npc_event_click (
     hits       INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT,
     PRIMARY KEY (map_id, client_id)
+);
+
+-- 白骨是全局实体：死者账号只是 owner，捡骨的可能另有其人，所以不挂在 players 下。
+-- items 每 3 字节一件 <u16 item_id><u8 状态>（与客户端 0x0D 的字段一致）；
+-- permits 每 4 字节一个被授权账号（u32）。
+CREATE TABLE IF NOT EXISTS tombstone (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner      INTEGER NOT NULL,
+    name       BLOB,
+    map_id     INTEGER NOT NULL,
+    x          INTEGER NOT NULL,
+    y          INTEGER NOT NULL,
+    born       TEXT NOT NULL,
+    anonymous  INTEGER NOT NULL DEFAULT 0,
+    items      BLOB NOT NULL DEFAULT X'',
+    permits    BLOB NOT NULL DEFAULT X''
 );
 `
 
@@ -902,6 +921,171 @@ func (s *Store) Clicks() ([]ClickTarget, error) {
 		}
 	}
 	return out, nil
+}
+
+// ─────────────────────────────────────────────────────────────
+// 白骨（全局实体，不属于某个账号）
+// ─────────────────────────────────────────────────────────────
+
+// TombItem 是挂在骨上的一件物品：id 与客户端 0x0D 里的 u16 对齐，state 是耐久/状态。
+//
+// X/Y 是该件物品下发用的坐标。同物品多件必须逐件不同，否则客户端把重复帧当成
+// 同一条记录，捡完可见记录后服务端骨上仍剩一堆看不见的重复件。
+type TombItem struct {
+	ID       uint16
+	State    byte
+	X, Y     uint16
+	HasCoord bool
+}
+
+// Tombstone 是一具白骨的持久化形态。
+// ID 为 0 表示尚未落库；PutTombstone 插入后会回填数据库生成的主键。
+type Tombstone struct {
+	ID        int64
+	Owner     uint32
+	Name      []byte // Big5 原始字节，写 0xAC 用
+	MapID     uint16
+	X, Y      uint16
+	Born      time.Time
+	Anonymous bool
+	Items     []TombItem
+	Permits   []uint32
+}
+
+// tombItemsMagic 标记新版逐件坐标编码；老库里的 3 字节/件格式没有这个前缀。
+var tombItemsMagic = []byte{0x54, 0x4F, 0x4D} // "TOM"
+
+// encodeTombItems 新版按 "TOM" + <u16 id><u8 state><u16 x><u16 y> × N 打包。
+// 逐件坐标是修复重复件显示所必需的，见 docs/协议字典.md §6。
+func encodeTombItems(items []TombItem) []byte {
+	b := append([]byte(nil), tombItemsMagic...)
+	b = slices.Grow(b, len(items)*7)
+	var u [2]byte
+	for _, it := range items {
+		u[0], u[1] = byte(it.ID), byte(it.ID>>8)
+		b = append(b, u[0], u[1], it.State)
+		binary.LittleEndian.PutUint16(u[:], it.X)
+		b = append(b, u[:]...)
+		binary.LittleEndian.PutUint16(u[:], it.Y)
+		b = append(b, u[:]...)
+	}
+	return b
+}
+
+func decodeTombItems(b []byte) []TombItem {
+	// 老格式：<u16 id><u8 state> × N，没有逐件坐标，取骨坐标兜底。
+	newFormat := len(b) >= len(tombItemsMagic) &&
+		string(b[:len(tombItemsMagic)]) == string(tombItemsMagic) &&
+		(len(b)-len(tombItemsMagic))%7 == 0
+	if !newFormat {
+		out := make([]TombItem, 0, len(b)/3)
+		for i := 0; i+2 < len(b); i += 3 {
+			out = append(out, TombItem{
+				ID:    uint16(b[i]) | uint16(b[i+1])<<8,
+				State: b[i+2],
+			})
+		}
+		return out
+	}
+	body := b[len(tombItemsMagic):]
+	out := make([]TombItem, 0, len(body)/7)
+	for i := 0; i+7 <= len(body); i += 7 {
+		out = append(out, TombItem{
+			ID:       uint16(body[i]) | uint16(body[i+1])<<8,
+			State:    body[i+2],
+			X:        binary.LittleEndian.Uint16(body[i+3 : i+5]),
+			Y:        binary.LittleEndian.Uint16(body[i+5 : i+7]),
+			HasCoord: true,
+		})
+	}
+	return out
+}
+
+func encodeTombPermits(permits []uint32) []byte {
+	b := make([]byte, 0, len(permits)*4)
+	var u [4]byte
+	for _, acc := range permits {
+		binary.LittleEndian.PutUint32(u[:], acc)
+		b = append(b, u[:]...)
+	}
+	return b
+}
+
+func decodeTombPermits(b []byte) []uint32 {
+	out := make([]uint32, 0, len(b)/4)
+	for i := 0; i+3 < len(b); i += 4 {
+		out = append(out, binary.LittleEndian.Uint32(b[i:i+4]))
+	}
+	return out
+}
+
+// LoadTombstones 读出全部白骨（启动时重建内存表）。
+func (s *Store) LoadTombstones() ([]Tombstone, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT id, owner, name, map_id, x, y, born, anonymous, items, permits FROM tombstone ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Tombstone
+	for rows.Next() {
+		var t Tombstone
+		var owner, mp, x, y, anon int64
+		var born string
+		var items, permits []byte
+		if err := rows.Scan(&t.ID, &owner, &t.Name, &mp, &x, &y, &born, &anon, &items, &permits); err != nil {
+			return nil, err
+		}
+		t.Owner, t.MapID, t.X, t.Y = uint32(owner), uint16(mp), uint16(x), uint16(y)
+		t.Anonymous = anon != 0
+		t.Born, err = time.Parse(time.RFC3339Nano, born)
+		if err != nil {
+			return nil, fmt.Errorf("白骨 %d 的时间 %q 无法解析: %w", t.ID, born, err)
+		}
+		t.Items, t.Permits = decodeTombItems(items), decodeTombPermits(permits)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// PutTombstone 新增或更新一具白骨；ID==0 时插入并回填主键。
+func (s *Store) PutTombstone(t *Tombstone) error {
+	if s == nil || s.db == nil || t == nil {
+		return nil
+	}
+	born := t.Born.UTC().Format(time.RFC3339Nano)
+	anon := 0
+	if t.Anonymous {
+		anon = 1
+	}
+	items, permits := encodeTombItems(t.Items), encodeTombPermits(t.Permits)
+	if t.ID == 0 {
+		res, err := s.db.Exec(
+			`INSERT INTO tombstone(owner, name, map_id, x, y, born, anonymous, items, permits)
+			 VALUES(?,?,?,?,?,?,?,?,?)`,
+			t.Owner, t.Name, t.MapID, t.X, t.Y, born, anon, items, permits)
+		if err != nil {
+			return err
+		}
+		t.ID, err = res.LastInsertId()
+		return err
+	}
+	_, err := s.db.Exec(
+		`UPDATE tombstone SET owner=?, name=?, map_id=?, x=?, y=?, born=?, anonymous=?, items=?, permits=?
+		 WHERE id=?`,
+		t.Owner, t.Name, t.MapID, t.X, t.Y, born, anon, items, permits, t.ID)
+	return err
+}
+
+// DeleteTombstone 删除一具白骨（最后一件物品被捡走时调用）。
+func (s *Store) DeleteTombstone(id int64) error {
+	if s == nil || s.db == nil || id == 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM tombstone WHERE id=?`, id)
+	return err
 }
 
 // ─────────────────────────────────────────────────────────────

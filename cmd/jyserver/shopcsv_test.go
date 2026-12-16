@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// 真实 商人.csv：应读出 75 个商人，且各店商品不同。
+// 真实 商人.csv：2026-12-16 全量同步后应有 95 个 NPC 编号，且各店商品不同。
 func TestLoadShopCSVRealData(t *testing.T) {
 	path := filepath.Join("..", "..", "..", "out", "jy_data", "商人.csv")
 	if _, err := os.Stat(path); err != nil {

@@ -7,10 +7,19 @@ import (
 	"jyserver/internal/jyproto"
 )
 
+// 本文件的样本钉死文档 46 的原始立方公式，不随 config.ini 的曲线缩放漂移。
+func withLegacyLearnCurve(t *testing.T) {
+	t.Helper()
+	oldOn, oldPct := cfg.NeedTableOn, cfg.LearnNeedPct
+	cfg.NeedTableOn, cfg.LearnNeedPct = false, 100
+	t.Cleanup(func() { cfg.NeedTableOn, cfg.LearnNeedPct = oldOn, oldPct })
+}
+
 // 消点模型单测：三条真机样本必须逐项对上，否则说明公式又被改坏了。
 
 // 官服 learn6：基本内功 8006（系数 5）投 1 点，悟性 18 → 熟练度 9，等级 2 不变。
 func TestApplyLearnExpOfficialSample(t *testing.T) {
+	withLegacyLearnCurve(t)
 	gain := learnGain(1, 18)
 	if gain != 9 {
 		t.Fatalf("投 1 点、悟性 18 应得 9 点熟练度，实际 %d", gain)
@@ -26,6 +35,7 @@ func TestApplyLearnExpOfficialSample(t *testing.T) {
 
 // D0 私服：少林长拳 1006（系数 1.5）悟性 26，投 4 次各 1 点 → 熟练度 52、等级 3 不变。
 func TestApplyLearnExpD0LongFist(t *testing.T) {
+	withLegacyLearnCurve(t)
 	exp, lv := 0, 3
 	for i := 0; i < 4; i++ {
 		lv, exp = applyLearnExp(lv, exp, learnGain(1, 26), 200, 1.5)
@@ -41,6 +51,7 @@ func TestApplyLearnExpD0LongFist(t *testing.T) {
 // D0 私服：少林身法 1003（系数 1）39 级 34332 熟练度，仍不够 40³=64000。
 // 这条同时排除「need 线性增长」：线性的话 34332 早就连升几十级了。
 func TestApplyLearnExpD0Dodge(t *testing.T) {
+	withLegacyLearnCurve(t)
 	need := skillNeedExp(39, 1)
 	if need != 64000 {
 		t.Fatalf("need(39, 系数1) = %d，应为 40³ = 64000", need)
@@ -59,6 +70,7 @@ func TestApplyLearnExpD0Dodge(t *testing.T) {
 
 // 逐级扣减：1 级带 1000 熟练度，按系数 1 应该连升到 7 级、剩 217。
 func TestApplyLearnExpMultiLevel(t *testing.T) {
+	withLegacyLearnCurve(t)
 	lv, left := applyLearnExp(1, 0, 1000, 0, 1)
 	if lv != 7 || left != 217 {
 		t.Fatalf("等级/剩余 = %d/%d，应为 7/217", lv, left)
@@ -67,6 +79,7 @@ func TestApplyLearnExpMultiLevel(t *testing.T) {
 
 // 到达师傅上限就停，多余熟练度留在本级。
 func TestApplyLearnExpStopsAtLimit(t *testing.T) {
+	withLegacyLearnCurve(t)
 	lv, left := applyLearnExp(1, 0, 1000, 3, 1)
 	if lv != 3 || left != 965 {
 		t.Fatalf("等级/剩余 = %d/%d，应为 3/965（上限 3 级）", lv, left)
@@ -75,6 +88,7 @@ func TestApplyLearnExpStopsAtLimit(t *testing.T) {
 
 // 新学的武功（0 级）不能白送一级：0→1 与 1→2 同价。
 func TestApplyLearnExpFromZero(t *testing.T) {
+	withLegacyLearnCurve(t)
 	if skillNeedExp(0, 1) != skillNeedExp(1, 1) {
 		t.Fatalf("need(0) = %d 应等于 need(1) = %d", skillNeedExp(0, 1), skillNeedExp(1, 1))
 	}
@@ -90,6 +104,7 @@ func TestApplyLearnExpFromZero(t *testing.T) {
 
 // 系数缺失/为 0 时按 1 处理，不能变成「永远不升级」。
 func TestSkillNeedExpFallbackCoef(t *testing.T) {
+	withLegacyLearnCurve(t)
 	if got := skillNeedExp(5, 0); got != 216 {
 		t.Fatalf("系数 0 应回落到 1，need(5) = %d，应为 216", got)
 	}

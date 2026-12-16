@@ -18,6 +18,74 @@ func TestBuildDropShow(t *testing.T) {
 	}
 }
 
+// TestDropChanceMultiplier 掉落概率 = NPC掉落.csv 掉宝率 × [drop] drop_rate。
+// 原表全是 100 ⇒ 默认必掉；配置 50 后每件独立 50%。
+func TestDropChanceMultiplier(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+
+	cases := []struct {
+		name          string
+		table, global uint32
+		want          uint32
+	}{
+		{"默认必掉", 100, 100, 100},
+		{"总开关50", 100, 50, 50},
+		{"总开关0", 100, 0, 0},
+		{"表20再乘50", 20, 50, 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.DropRate = int(tc.global)
+			if got := dropChance(tc.table); got != tc.want {
+				t.Errorf("表 %d%% × 总开关 %d%% = %d%%，期望 %d%%", tc.table, tc.global, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestConfigDropRate 配置解析：只接受 0..100 的整数，越界/非数字不影响当前值。
+func TestConfigDropRate(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+	cfg = defaultServerConfig()
+	applyConfig([]byte("[drop]\ndrop_rate=50\n"))
+	if cfg.DropRate != 50 {
+		t.Fatalf("drop_rate=50 解析为 %d", cfg.DropRate)
+	}
+	applyConfig([]byte("[drop]\ndrop_rate=150\n"))
+	if cfg.DropRate != 50 {
+		t.Fatalf("越界值不应覆盖当前配置，实际 %d", cfg.DropRate)
+	}
+	applyConfig([]byte("[drop]\ndrop_rate=0\n"))
+	if cfg.DropRate != 0 {
+		t.Fatalf("drop_rate=0 应完全不掉，实际 %d", cfg.DropRate)
+	}
+}
+
+// TestDropPosUsesBattleGrid 掉落落点必须用战斗格坐标（C→S 0xD3 前 2B），
+// 不能拿世界地图 lastX/lastY 再 clamp 成 u8（会恒得 255,255，掉落全部堆到棋盘外）。
+func TestDropPosUsesBattleGrid(t *testing.T) {
+	c := &Conn{lastX: 8582, lastY: 2978, log: &Logger{}}
+
+	// 未收到 0xD3、无 0xD9 格池：用默认战斗矩形 4..27 中心兜底，不能出现 255。
+	for i := 0; i < 50; i++ {
+		x, y := c.dropPos()
+		if x > 30 || y > 30 {
+			t.Fatalf("无 0xD3 时落点应在战斗棋盘内，实际 (%d,%d)", x, y)
+		}
+	}
+
+	// 收到 0xD3 `17 1A ...` = 玩家战斗格 (23,26) 后，落点应围绕它 ±1。
+	handleBattleMiscD3(c, testHex(t, "17 1A A6 25 88 0F 01"))
+	for i := 0; i < 200; i++ {
+		x, y := c.dropPos()
+		if x < 22 || x > 24 || y < 25 || y > 27 {
+			t.Fatalf("玩家格(23,26) 的落点越界（应 ±1）(%d,%d)", x, y)
+		}
+	}
+}
+
 // TestBuildItemIn 对齐羊毛入包 `18 ad 00 00 c8 01`（耐久 200）与生虎肉（耐久 40）。
 func TestBuildItemIn(t *testing.T) {
 	cases := []struct {

@@ -227,6 +227,11 @@ func (c *Conn) applyBuildChar(req *buildCharReq) {
 		c.evState = jyevents.NewState()
 	}
 	attrs := make(map[string]int, len(jyproto.AttrNames)+len(appearanceAttrKeys))
+	// 出生地图跟着存档走：战败重生要回建角城市，不能拿当前地图当出生点。
+	if req.Map != 0 {
+		c.evState.Attrs[attrBirthMap] = int(req.Map)
+		attrs[attrBirthMap] = int(req.Map)
+	}
 	for i, n := range jyproto.AttrNames {
 		c.evState.Attrs[n] = int(req.Attrs[i])
 		attrs[n] = int(req.Attrs[i])

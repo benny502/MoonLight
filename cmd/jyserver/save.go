@@ -165,7 +165,7 @@ func (c *Conn) saveEventChanges(changes []jyevents.Change) {
 			if err == nil {
 				items[id] = v
 			}
-		case "skill":
+		case "skill", "basicskill":
 			id, err := strconv.Atoi(ch.Key)
 			if err == nil {
 				skills[id] = v

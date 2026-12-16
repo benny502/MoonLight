@@ -476,6 +476,67 @@ func buildSkill68(skillID, level uint16, exp uint32, ptsLeft, jing uint16) []byt
 	return p
 }
 
+// basicSkillUpdate 是一次「基本:xxx:N」事件对某门基本武功的结算结果。
+type basicSkillUpdate struct {
+	ID    int
+	Level int
+	Exp   int
+}
+
+// settleBasicSkillsLocked 把事件引擎记下的 basic 域变更换算成等级/剩余熟练度。
+// 调用方必须持 c.mu。
+//
+// 私服 事件程序.ecode:842-1104 对「基本」的处理：增量加到该武功熟练度，
+// 按 (等级+1)³ × 武学系数 逐级扣阈值升级，最后回一帧 0x68 刷新客户端面板。
+// 系数与等级上限来自 武学系数.csv，所以换算放在服务端这层，事件引擎只记累计值。
+// 同一门武功在一次事件里出现多条指令时只结算一次（引擎已把增量累加到 Attrs）。
+func (c *Conn) settleBasicSkillsLocked(st *jyevents.State, changes []jyevents.Change) ([]basicSkillUpdate, []jyevents.Change) {
+	var updates []basicSkillUpdate
+	var derived []jyevents.Change
+	seen := map[int]bool{}
+	for _, ch := range changes {
+		if ch.Domain != "basic" {
+			continue
+		}
+		id, err := strconv.Atoi(ch.Key)
+		if err != nil || id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		expKey := skillExpKey(id)
+		expNow := st.Attrs[expKey]
+		cur := st.Skills[id]
+		coef := skillCoefOf(uint32(id))
+		limit := skillMaxLevelOf(uint32(id))
+		level, left := applyLearnExpFor(cur, expNow, 0, limit, coef, uint32(id))
+		if left < 0 {
+			left = 0
+		}
+		st.Skills[id] = level
+		st.Attrs[expKey] = left
+		updates = append(updates, basicSkillUpdate{ID: id, Level: level, Exp: left})
+		derived = append(derived,
+			jyevents.Change{Domain: "attr", Key: expKey, Val: left},
+			jyevents.Change{Domain: "basicskill", Key: itoa(id), Val: level},
+		)
+	}
+	return updates, derived
+}
+
+// sendBasicSkill68 对每门被事件改动的基本武功下发一帧 0x68。
+// 客户端 0x68 处理器按武功 id 回显新等级/熟练度（与消点回执同一帧）。
+func (c *Conn) sendBasicSkill68(updates []basicSkillUpdate) {
+	for _, u := range updates {
+		study, jing := c.skill70PanelState()
+		p := buildSkill68(uint16(u.ID), uint16(u.Level), uint32(u.Exp), study, jing)
+		if err := c.send(0x68, p); err != nil {
+			c.log.Errorf("[#%d] 事件基本武功 %d 发 0x68 失败: %v", c.id, u.ID, err)
+			continue
+		}
+		c.log.Infof("[#%d] 事件基本武功 %d → 等级 %d 熟练度 %d（0x68）", c.id, u.ID, u.Level, u.Exp)
+	}
+}
+
 // skillExpKey 返回某武功熟练度在 evState.Attrs 里的键。
 // D0 实测 0x68 的熟练度是「该武功独立存量」（不同武功值完全不同），
 // 故按武功代码分开存，随 Attrs 一起持久化；新武功没有记录时为 0。
@@ -505,8 +566,15 @@ func (c *Conn) runEventOn(mapID int, ent uint32) {
 		c.evState = jyevents.NewState()
 	}
 	text, changes, _ := applyEventResult(c.evState, e)
+	var basicUpdates []basicSkillUpdate
+	if len(changes) > 0 {
+		var basicDerived []jyevents.Change
+		basicUpdates, basicDerived = c.settleBasicSkillsLocked(c.evState, changes)
+		changes = append(changes, basicDerived...)
+	}
 	c.mu.Unlock()
 	c.saveEventChanges(changes)
+	c.sendBasicSkill68(basicUpdates)
 	// 2026-12-09 用户定案：事件匹配/执行结果只在日志里记，不发玩家。
 	c.log.Infof("[#%d] 执行事件 map=%d id=%d「%s」→ %s", c.id, e.Key.MapID, e.Key.EventID, e.Name, text)
 }
@@ -569,6 +637,10 @@ func (c *Conn) sendSceneEntry(mapID, x, y uint16, flag byte) {
 	// 顺序上 0x31 仍是「就绪」的收尾信号，这里发的都是同图物件，不改变其语义。
 	if n := c.sendGroundDrops(mapID); n > 0 {
 		c.log.Debugf("[#%d] 补发地上丢弃物 %d 件（地图 %d）", c.id, n, mapID)
+	}
+	// 白骨也属同图物件：落地后才能画，所以同样放在 0x31 之后。
+	if n := c.sendTombstones(mapID); n > 0 {
+		c.log.Debugf("[#%d] 补发白骨物品 %d 件（地图 %d）", c.id, n, mapID)
 	}
 }
 
@@ -661,7 +733,7 @@ func handleBoundary6F(c *Conn, args []byte) {
 	c.mu.Lock()
 	sameMap := c.lastMap == mp
 	c.mu.Unlock()
-	if cfg.BattleEnabled && sameMap {
+	if sameMap {
 		ev := uint32(args[0]) | uint32(args[1])<<8 | uint32(args[2])<<16 | uint32(args[3])<<24
 		// 2026-12-02 20:09 官服抓包：服务端对走路暗雷也完整响应，
 		// 同图 0x6F 一律只置等待标记、不回 0x08，让紧随其后的 0x30 进战斗。
@@ -1063,6 +1135,9 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) bool {
 		c.log.Infof("[#%d] 执行事件 map=%d 页=%d → %s", c.id, mapID, pageID, text)
 		return false
 	}
+	// 基本:xxx:N 结算：累计熟练度 → 等级/剩余熟练度（私服 事件程序.ecode:842-1104）。
+	basicUpdates, basicDerived := c.settleBasicSkillsLocked(st, changes)
+	derived = append(derived, basicDerived...)
 	// 门技累计经验（属:门技:N）换算出的面板等级/熟练度要写回账本并落库，
 	// 否则本次会话显示正确、重登后 0x1E 模板又把面板冲回 0/0。
 	for _, ch := range changes {
@@ -1135,6 +1210,8 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) bool {
 		}
 	}
 	_ = c.sendAttrRefresh(attrRefresh)
+	// 基本武功事件（基本:基本内功:500）的客户端刷新：每门发一帧 0x68。
+	c.sendBasicSkill68(basicUpdates)
 	// 官服真帧顺序（pay_snapshot.log 18:06:02）：
 	//   0x7B 金钱 → 0x77 标记入包 → 0x7D 对话页。
 	// 50505 这类有 L1 证据的标记走 0x77 物品入包，客户端据此当场翻对话树；

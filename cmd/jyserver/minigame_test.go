@@ -22,6 +22,7 @@ func withMiniGameConn(t *testing.T) (*Conn, *captureSock, func()) {
 	cfg = defaultServerConfig()
 	setup.tables = &jydata.Tables{Skills: map[uint32]*jydata.SkillCoef{
 		3604: {Name: "月影舞步", Proficiency: 1, MaxLevel: 200},
+		8012: {Name: "搏击格斗", Proficiency: 1, MaxLevel: 150},
 	}}
 	sock := &captureSock{}
 	c := &Conn{log: &Logger{}, sock: sock}
@@ -49,9 +50,9 @@ func TestMiniGame6EAddsExpAndRefreshes(t *testing.T) {
 	}
 
 	// 4 次 × +2 = 8；按升级阈值判定（need(0)=8），累计正好升 1 级、剩余 0。
-	wantLevel, wantExp := applyLearnExpFor(0, 0, 4*miniGameExpGain, 200,
-		skillCoefOf(miniGameSkillID), miniGameSkillID)
-	level, exp := levelExpOf(c, miniGameSkillID)
+	wantLevel, wantExp := applyLearnExpFor(0, 0, 4*miniGameGainMoon, 200,
+		skillCoefOf(miniGameSkillMoon), miniGameSkillMoon)
+	level, exp := levelExpOf(c, miniGameSkillMoon)
 	if level != wantLevel || exp != wantExp {
 		t.Fatalf("月影舞步应为 %d 级/熟练度 %d，得到 %d 级/%d", wantLevel, wantExp, level, exp)
 	}
@@ -67,7 +68,7 @@ func TestMiniGame6EAddsExpAndRefreshes(t *testing.T) {
 	if int(wantJing) != after.Jing {
 		t.Fatalf("扣精后应为 %d，得到 %d", wantJing, after.Jing)
 	}
-	want := buildSkill70(miniGameSkillID, wantStudy, wantJing, uint16(wantLevel), uint32(wantExp))
+	want := buildSkill70(miniGameSkillMoon, wantStudy, wantJing, uint16(wantLevel), uint32(wantExp))
 	if string(last) != string(want) {
 		t.Fatalf("末帧 0x70 载荷应为 % X，实际 % X", want, last)
 	}
@@ -93,15 +94,15 @@ func TestMiniGame6ELevelUp(t *testing.T) {
 	c, sock, done := withMiniGameConn(t)
 	defer done()
 
-	coef := skillCoefOf(miniGameSkillID)
-	need := skillNeedExpFor(miniGameSkillID, 0, coef) // 0 级升 1 级阈值
-	c.evState.Skills[miniGameSkillID] = 0
-	c.evState.Attrs[skillExpKey(miniGameSkillID)] = need - 1
+	coef := skillCoefOf(miniGameSkillMoon)
+	need := skillNeedExpFor(miniGameSkillMoon, 0, coef) // 0 级升 1 级阈值
+	c.evState.Skills[miniGameSkillMoon] = 0
+	c.evState.Attrs[skillExpKey(miniGameSkillMoon)] = need - 1
 
 	handleMiniGameReport6E(c, []byte{0x33, 0x00, 0x00, 0x00, 0x03, 0x00, 0xA6})
 
-	wantLevel, wantExp := applyLearnExpFor(0, need-1, miniGameExpGain, 200, coef, miniGameSkillID)
-	level, exp := levelExpOf(c, miniGameSkillID)
+	wantLevel, wantExp := applyLearnExpFor(0, need-1, miniGameGainMoon, 200, coef, miniGameSkillMoon)
+	level, exp := levelExpOf(c, miniGameSkillMoon)
 	if level != wantLevel || exp != wantExp {
 		t.Fatalf("升级后应为 %d 级/熟练度 %d，得到 %d 级/%d", wantLevel, wantExp, level, exp)
 	}
@@ -117,7 +118,7 @@ func TestMiniGame6ELevelUp(t *testing.T) {
 	if int(jing) != after.Jing {
 		t.Fatalf("0x70 用的精 %d 与扣精后当前值 %d 不一致", jing, after.Jing)
 	}
-	want := buildSkill70(miniGameSkillID, study, jing, uint16(wantLevel), uint32(wantExp))
+	want := buildSkill70(miniGameSkillMoon, study, jing, uint16(wantLevel), uint32(wantExp))
 	if string(frames[0]) != string(want) {
 		t.Fatalf("升级帧应为 % X，实际 % X", want, frames[0])
 	}
@@ -131,13 +132,13 @@ func TestMiniGame6EIgnoresMalformed(t *testing.T) {
 	bad := [][]byte{
 		{0x33, 0x00, 0x00, 0x00, 0x03, 0x00},             // 6 字节
 		{0x33, 0x00, 0x00, 0x00, 0x03, 0x00, 0xA6, 0x00}, // 8 字节
-		{0x33, 0x00, 0x00, 0x00, 0x04, 0x00, 0xA6},       // 标记 4
+		{0x33, 0x00, 0x00, 0x00, 0x04, 0x00, 0xA6},       // 无匹配规则的类型 4
 	}
 	for _, raw := range bad {
 		handleMiniGameReport6E(c, raw)
 	}
 
-	level, exp := levelExpOf(c, miniGameSkillID)
+	level, exp := levelExpOf(c, miniGameSkillMoon)
 	if level != 0 || exp != 0 {
 		t.Fatalf("非法包不该改状态，得到 %d 级/%d", level, exp)
 	}
@@ -243,11 +244,98 @@ func TestMiniGame6ERealSampleNoPanic(t *testing.T) {
 
 	handleMiniGameReport6E(c, []byte{0x33, 0x00, 0x00, 0x00, 0x03, 0x00, 0xA6})
 
-	level, exp := levelExpOf(c, miniGameSkillID)
-	if level != 0 || exp != miniGameExpGain {
-		t.Fatalf("原始帧应为 0 级/%d，得到 %d 级/%d", miniGameExpGain, level, exp)
+	level, exp := levelExpOf(c, miniGameSkillMoon)
+	if level != 0 || exp != miniGameGainMoon {
+		t.Fatalf("原始帧应为 0 级/%d，得到 %d 级/%d", miniGameGainMoon, level, exp)
 	}
 	if frames := framesByCmd(sock, 0x70); len(frames) != 1 {
 		t.Fatalf("应回 1 帧 0x70，实际 %d 帧", len(frames))
+	}
+}
+
+// TestMiniGame6EBasicFight 2026-12-15 用户实测的 3 帧搏击格斗练习上报：
+//
+//	15 00 00 00 01 01 8A → 子项 1，熟练度 +3
+//	1D 00 00 00 01 01 8A → 子项 1，熟练度 +3
+//	25 00 00 00 01 02 61 → 子项 2，熟练度 +8
+//
+// 累计 +14 → 8012 按系数 1 的阈值（need(0)=8, need(1)=8）升到 1 级、剩 6。
+// 每次回一帧 0x70（skillID=8012），并扣 cost_minigame_jing。
+func TestMiniGame6EBasicFight(t *testing.T) {
+	c, sock, done := withMiniGameConn(t)
+	defer done()
+	c.lastMap = miniGameMapLingJiu
+	c.evState.Attrs[attrStudyPoints] = 45000
+
+	samples := [][]byte{
+		{0x15, 0x00, 0x00, 0x00, 0x01, 0x01, 0x8A},
+		{0x1D, 0x00, 0x00, 0x00, 0x01, 0x01, 0x8A},
+		{0x25, 0x00, 0x00, 0x00, 0x01, 0x02, 0x61},
+	}
+	for _, raw := range samples {
+		handleMiniGameReport6E(c, raw)
+	}
+
+	wantLevel, wantExp := applyLearnExpFor(0, 0, 3+3+8, 150,
+		skillCoefOf(miniGameSkillFight), miniGameSkillFight)
+	level, exp := levelExpOf(c, miniGameSkillFight)
+	if level != wantLevel || exp != wantExp {
+		t.Fatalf("搏击格斗应为 %d 级/熟练度 %d，得到 %d 级/%d", wantLevel, wantExp, level, exp)
+	}
+	if level != 1 || exp != 6 {
+		t.Fatalf("搏击格斗应为 1 级/熟练度 6（3+3+8=14），得到 %d 级/%d", level, exp)
+	}
+
+	frames := framesByCmd(sock, 0x70)
+	if len(frames) != len(samples) {
+		t.Fatalf("应回 %d 帧 0x70，实际 %d 帧", len(samples), len(frames))
+	}
+	for i, f := range frames {
+		if len(f) != 12 {
+			t.Fatalf("第 %d 帧 0x70 应 12 字节，实际 %d：% X", i, len(f), f)
+		}
+		id := uint16(f[4]) | uint16(f[5])<<8
+		if id != miniGameSkillFight {
+			t.Fatalf("第 %d 帧 0x70 的武功应为 %d，实际 %d", i, miniGameSkillFight, id)
+		}
+	}
+	// 三帧分别回 0/3、0/6、1/6。
+	wantLv := []uint16{0, 0, 1}
+	wantEx := []uint32{3, 6, 6}
+	for i, f := range frames {
+		lv := uint16(f[6]) | uint16(f[7])<<8
+		ex := uint32(f[8]) | uint32(f[9])<<8 | uint32(f[10])<<16 | uint32(f[11])<<24
+		if lv != wantLv[i] || ex != wantEx[i] {
+			t.Fatalf("第 %d 帧 0x70 = %d 级/%d，期望 %d 级/%d", i, lv, ex, wantLv[i], wantEx[i])
+		}
+	}
+	// 月影舞步不应被这次上报影响。
+	if lv, ex := levelExpOf(c, miniGameSkillMoon); lv != 0 || ex != 0 {
+		t.Fatalf("搏击格斗上报不应改月影舞步，得到 %d 级/%d", lv, ex)
+	}
+	// 3 次成功各扣 10 精。
+	after := c.vSnapshot()
+	if want := defaultVitals().Jing - len(samples)*cfg.CostMiniGameJing; after.Jing != want {
+		t.Fatalf("扣精后应为 %d，得到 %d", want, after.Jing)
+	}
+}
+
+// TestMiniGame6EBasicFightMapGate 类型 1 的规则限定灵鹫宫 5101：
+// 其它地图上同一包只记日志，不加熟练度、不回包、不扣精。
+func TestMiniGame6EBasicFightMapGate(t *testing.T) {
+	c, sock, done := withMiniGameConn(t)
+	defer done()
+	c.lastMap = 2801 // 非灵鹫宫
+
+	handleMiniGameReport6E(c, []byte{0x15, 0x00, 0x00, 0x00, 0x01, 0x01, 0x8A})
+
+	if lv, ex := levelExpOf(c, miniGameSkillFight); lv != 0 || ex != 0 {
+		t.Fatalf("非灵鹫宫地图不该加搏击格斗熟练度，得到 %d 级/%d", lv, ex)
+	}
+	if frames := framesByCmd(sock, 0x70); len(frames) != 0 {
+		t.Fatalf("无匹配规则不该回 0x70，实际 %d 帧", len(frames))
+	}
+	if v := c.vSnapshot(); v.Jing != defaultVitals().Jing {
+		t.Fatalf("无匹配规则不该扣精，精应为 %d，得到 %d", defaultVitals().Jing, v.Jing)
 	}
 }

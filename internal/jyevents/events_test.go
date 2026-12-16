@@ -210,3 +210,56 @@ func TestLoseInstruction(t *testing.T) {
 			r2.Applied, r2.Unknown, st2.Attrs)
 	}
 }
+
+// 基本:基本内功:500 必须映射到基本武功 8006 的熟练度键（熟练度_8006），
+// 不能再写成 Attrs["基本内功"] 这种客户端不认识的假属性。
+func TestBasicSkillInstruction(t *testing.T) {
+	st := NewState()
+	r, err := st.Run(&Event{Actions: []Action{{Kind: "基本", Args: []string{"基本内功", "500"}}}})
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if len(r.Unknown) != 0 {
+		t.Fatalf("基本不应进 Unknown: %v", r.Unknown)
+	}
+	if st.Attrs["熟练度_8006"] != 500 {
+		t.Fatalf("熟练度_8006 应 +500，实际 %d（attrs=%v）", st.Attrs["熟练度_8006"], st.Attrs)
+	}
+	if _, bad := st.Attrs["基本内功"]; bad {
+		t.Fatalf("不应再写假属性 基本内功: %v", st.Attrs)
+	}
+	if len(r.Changes) != 1 || r.Changes[0].Domain != "basic" ||
+		r.Changes[0].Key != "8006" || r.Changes[0].Delta != 500 {
+		t.Fatalf("应产出 basic 域变更: %+v", r.Changes)
+	}
+
+	// 真实事件 5101/10：基本:基本内功:500
+	sc := loadTestScript(t)
+	e, ok := sc.Get(5101, 10)
+	if !ok {
+		t.Fatal("找不到地图5101事件10")
+	}
+	st2 := NewState()
+	if _, err := st2.Run(e); err != nil {
+		t.Fatalf("执行真实事件失败: %v", err)
+	}
+	if st2.Attrs["熟练度_8006"] != 500 {
+		t.Fatalf("5101/10 应使熟练度_8006=500，实际 %d", st2.Attrs["熟练度_8006"])
+	}
+}
+
+// 基本武功名 → ID 映射必须与私服 事件程序.ecode:842-1104 的 16 个分支一致。
+func TestBasicSkillIDMapping(t *testing.T) {
+	cases := map[string]int{
+		"基本刀法": 8001, "基本枪法": 8002, "基本剑法": 8003, "基本鞭法": 8004,
+		"基本棍法": 8005, "基本内功": 8006, "基本刺术": 8007, "基本身法": 8008,
+		"基本毒术": 8009, "基本医术": 8010, "基本阵法": 8011, "搏击格斗": 8012,
+		"闪躲纵跃": 8013, "基本暗器": 8014, "拆招卸力": 8015, "读书识字": 8017,
+	}
+	for name, want := range cases {
+		got, ok := BasicSkillID(name)
+		if !ok || got != want {
+			t.Errorf("BasicSkillID(%q) = %d,%v，期望 %d,true", name, got, ok, want)
+		}
+	}
+}

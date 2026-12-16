@@ -1,43 +1,23 @@
 package main
 
-import (
-	"math"
-	"math/rand"
-)
-
-// 17173 攻防公式（2003-02-24《攻防计算公式金庸》，作者黄飞鸿）的工程实现。
+// 17173 攻防公式（2003-02-24《攻防计算公式金庸》，作者黄飞鸿）的结构化实现。
 //
 // 原文（见逆向分析 74 §3）：
 //
-//	掉血值   = 攻击总值 / 防御总值
 //	攻击总值 = 特殊武功攻击值 × 基本武功加成 × 装备实战攻击加成
 //	特殊武功攻击值 = T³ × W          T=武功等级，W=武功攻击系数
 //	基本武功加成   = 1 + 0.002×基本武功 + 0.001×基本内功
 //	装备实战攻击加成 = 1 + 0.01×装备攻 + 0.01×实战虚拟装备攻（每 1000 万实战 = +10 攻）
 //	防御侧对称：特殊武功防御值 = T² × F，基本武功换成拆招卸力。
 //
-// 【本文件不做什么】
-//   - 不替换默认 diff 模型。classic 是新增的第三套，只在 damage_model=classic 时启用；
-//   - 不碰 JYPanda 的差值型 Attack-Prevent（那是另一套 mod 的实现）。
-//
-// 【数值量级的关键坑】原文 W 是小数（寂灭爪 0.383），而私服 武学系数.csv
-// 把 W 放大成整数（寂灭爪 298、基本刀法 200）。若直接拿表值进 T³×W，
-// T=10 就能算出 20 万攻击，比值型掉血成百上千。故所有表系数统一乘
-// ClassicCoefScale（默认 0.001）还原到原文小数域。
-
-const (
-	classicModel = "classic"
-
-	// 比值型（版本 A）：Damage = TotalAtk / TotalDef，再叠加随机浮动与上下限。
-	classicRatio = "ratio"
-	// 差值型（版本 B）：Damage = TotalAtk - TotalDef，下限 ClassicMinDamage。
-	classicDiff = "diff"
-)
+// 这里只保留公式零件：本服主伤害链（battle_formula.go / skill_formula.go）直接引用
+// 这些倍率结构；旧的 damage_model=classic 整套分支与比值/差值缩放已删除。
+// 武学系数.csv 的攻/防列是放大过的整数，统一乘 classicCoefScale 还原到原文小数域。
 
 // classicAtkInput 玩家一次攻击的公式输入。字段与用户给定公式一一对应。
 type classicAtkInput struct {
 	SkillLevel float64 // T：特殊武功等级
-	Coef       float64 // W：武功攻击系数（表值 × coefScale）
+	Coef       float64 // W：武功攻击系数（表值 × classicCoefScale）
 	BaseSkill  float64 // 基本武功等级
 	BasicInner float64 // 基本内功等级
 	WeaponAtk  float64 // WeaponA：匹配武器攻击强度
@@ -48,7 +28,7 @@ type classicAtkInput struct {
 // classicDefInput 受击方（怪物）的公式输入，与攻击侧对称。
 type classicDefInput struct {
 	SkillLevel float64 // T：防御武功等级
-	Coef       float64 // F：防御系数（表值 × coefScale）
+	Coef       float64 // F：防御系数（表值 × classicCoefScale）
 	BlockSkill float64 // 拆招卸力等级（对应攻击侧的基本武功）
 	BasicInner float64 // 基本内功等级
 	ArmorDef   float64 // 防具防御强度
@@ -107,51 +87,4 @@ func classicTotalDef(in classicDefInput) float64 {
 	return classicPower2(in.SkillLevel, in.Coef) *
 		classicBasicMul(in.BlockSkill, in.BasicInner) *
 		classicEquipMul(in.ArmorDef, in.Combat) * state
-}
-
-// classicDamage 按选定公式算一次伤害。
-//
-// variant:
-//   - classicRatio（版本 A）：TotalAtk/TotalDef，再 × ClassicRatioScale 落到气血尺度；
-//   - classicDiff（版本 B）：TotalAtk-TotalDef，再 × ClassicDiffScale。
-//
-// 两者都走 0~jitter% 的正向浮动（与 diff 模型一致：基准 1 时浮动为 0），
-// 最后钳到 [1, maxDamage]。
-func classicDamage(atk, def float64, variant string, ratioScale, diffScale float64, jitterPct int, minDamage, maxDamage int32) int32 {
-	if minDamage < 1 {
-		minDamage = 1
-	}
-	if maxDamage < minDamage {
-		maxDamage = 1 << 30
-	}
-
-	var d float64
-	switch variant {
-	case classicDiff:
-		d = (atk - def) * diffScale
-	default:
-		// 比值型：防御为 0（或缺失）时按「打空」处理，给一个较高但有限的值。
-		if def <= 0 {
-			d = atk * ratioScale
-		} else {
-			d = atk / def * ratioScale
-		}
-	}
-
-	base := int32(math.Floor(d))
-	if base < minDamage {
-		base = minDamage
-	}
-
-	if jitterPct > 0 && base > 0 {
-		if jitterPct > 100 {
-			jitterPct = 100
-		}
-		span := int(base) * jitterPct / 100
-		base += int32(rand.Intn(span + 1))
-	}
-	if base > maxDamage {
-		base = maxDamage
-	}
-	return base
 }

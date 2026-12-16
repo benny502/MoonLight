@@ -8,7 +8,7 @@ package main
 // 时序（样本① L670–L692 / ② L925–L947 / ③ L1112–L1226）：
 //
 //	C→S 0x6F(17B, 可选，同图事件触发，真服不回包)
-//	C→S 0x30(27B)  → S→C 0xD1(24B) + 0x82(eid,0200) + 0xDC(23B 含当前气血)
+//	C→S 0x30(27B)  → S→C 0xD1(24B) + 0x82(eid,0200) + 0xDD(14B 含当前气血)
 //	C→S 0xE3(8B)   → S→C 0xD5(我方 N=1) + 0xD5(敌方 N=1/2/7)
 //	C→S 0xD4(11B)  → S→C 0xD4(6B ack)      0xD3(7B) 真服无回包
 //	C→S 0xF9(空)   → S→C 0xF9 01           （仅认输路径）
@@ -23,10 +23,7 @@ package main
 
 import (
 	"encoding/binary"
-	"math/rand"
 	"sync/atomic"
-
-	"jyserver/internal/jydata"
 )
 
 // 上行命令字（C→S）。
@@ -61,6 +58,13 @@ const (
 	battleTagEnemy       uint16 = 0x0855
 )
 
+// 已按官服/客户端行为定死的战斗参数，不再作为用户配置。
+const (
+	defaultMobID       uint32 = 40071 // 兜底怪：老虎（0xDA 未到或反查失败时用）
+	fallbackSpawnCount int    = 1     // 兜底只生成 1 只；真实数量一律来自 0xDA
+	battleHandleBase   uint16 = 1     // 0xD1 句柄基数，逐场 +1（官服样本 0x17 是第 23 场）
+)
+
 // battleUnit 是 0xD5 名册里的一条 6 字节记录。
 type battleUnit struct {
 	EID   uint32
@@ -74,9 +78,9 @@ type battleUnit struct {
 // 客户端把 D1 头 2B 原样回传到随后的 0xD9/0xD2，但不做校验，仅用于逐字节还原。
 var battleHandleSeq atomic.Uint32
 
-// nextBattleHandle 取下一个战斗句柄。基数来自配置（默认 1），之后逐场 +1。
+// nextBattleHandle 取下一个战斗句柄。基数固定 1，之后逐场 +1。
 func nextBattleHandle() uint16 {
-	return cfg.BattleHandleBase + uint16(battleHandleSeq.Add(1)-1)
+	return battleHandleBase + uint16(battleHandleSeq.Add(1)-1)
 }
 
 // buildBattleStartAckD1 构造 24B 开战确认：<u16 战斗句柄> + <u32 目标eid> + <18B 参数块>。
@@ -127,7 +131,7 @@ func buildBattleOpenDC(eid, hp uint32) []byte {
 //	[10:14] = 00×4
 //
 // 与旧私服 0xDC(23B) 完全不同：命令字、长度、字段布局都不同。客户端版本与官服一致，
-// 故默认走这条（cfg.BattleOpenDD）；0xDC 仅在显式关闭时保留作旧版对照。
+// 所以本服固定发 0xDD；0xDC 只保留帧构造函数供历史抓包对照，不在运行时使用。
 func buildBattleOpenDD(eid, hp uint32) []byte {
 	p := make([]byte, 14)
 	p[0], p[1] = 0x01, 0x01
@@ -178,60 +182,32 @@ func (c *Conn) battleIsActive() bool {
 	return c.battleActive
 }
 
-// spawnBattleUnits 按文档 55 §4 的编码规则生成本场敌方名册。
+// spawnBattleUnits 在 E3 阶段预置一份敌方名册（真正的名册等 0xDA 定稿）。
 //
-//	eid = eid_base + 槽位×eid_step + mob_id
-//
-// 怪种优先取 C→S 0x30 头 4B 的目标 eid（直接点场景里已存在的怪，样本②
-// 0x05F67784 → 38532 陶孟邪）；头 4B 为 0 时（对话式切磋，样本①③）
-// 用 [battle] spawn_mob_id 配置。10 个实测 eid 全部命中该公式。
+// 怪种只取 C→S 0x30 头 4B 的目标 eid（直接点场景里已存在的怪，样本②
+// 0x05F67784 → 38532 陶孟邪）；头 4B 为 0 时用固定兜底怪 40071 ×1。
+// 服务端不再维护任何怪物分布表：所有场次的名册都由客户端 0xDA 上报的场景怪
+// eid 定稿（见 battle.go handleBattleInitDA），这里只是 0xDA 缺席时的占位。
 func (c *Conn) spawnBattleUnits() []battleUnit {
 	c.mu.Lock()
 	target := c.battleTargetEid
-	mapID := c.battleMap
-	point := c.battlePoint
-	from6F := c.battleFrom6F
 	c.mu.Unlock()
 
-	// ① 点场景里已存在的怪（0x30 头 4B 非 0）：怪种由 eid 反查，分布表不参与。
+	// ① 点场景里已存在的怪（0x30 头 4B 非 0）：怪种由 eid 反查。
 	if target >= cfg.EIDBase {
 		if id := target % 100000; id > 0 && setup.tables != nil && setup.tables.Mobs[id] != nil {
-			return c.makeBattleUnits(id, cfg.SpawnCount)
+			return c.makeBattleUnits(id, fallbackSpawnCount)
 		}
 	}
 
-	// ② 自建刷怪表：按 (地图, 点号) 抽一档。这就是本服的怪物分布。
-	// 注意：非权威图（如 5000 京城）这只是**预置候选**，不是本场最终怪。
-	// 私服源码印证：0xDA 到来时客户端把场景怪 eid 报上来，服务端按 eid%100000
-	// 反查 mob_id 重建 0xD5 名册，不查刷怪表。黄狗这类兜底行只会出现在预置日志里，
-	// 敌方 0xD5 延后到 0xDA 才定稿，预置怪根本不下发。日志措辞必须区分这两种权威。
-	if cfg.SpawnTableOn && len(currentSpawns()) > 0 {
-		if mob, n, ok := pickSpawn(mapID, point); ok {
-			if cfg.PreferSceneEIDs && !isSpawnAuthorityMap(mapID) {
-				c.log.Infof("[#%d] 预置刷怪表候选 map=%d point=%d → mob=%d ×%d（%s）；非权威图，等 0xDA 按场景怪 eid 定稿",
-					c.id, mapID, point, mob, n, spawnMobName(mob))
-			} else {
-				c.log.Infof("[#%d] 刷怪表命中 map=%d point=%d → mob=%d ×%d（%s）",
-					c.id, mapID, point, mob, n, spawnMobName(mob))
-			}
-			return c.makeBattleUnits(mob, n)
-		}
-		c.log.Infof("[#%d] 刷怪表未覆盖 map=%d point=%d（from6F=%v），回落默认怪",
-			c.id, mapID, point, from6F)
-	}
-
-	// ③ 兜底：config 的 spawn_mob_id。
-	mobID := cfg.SpawnMobID
-	if mobID == 0 {
-		mobID = cfg.DefaultMobID
-	}
-	return c.makeBattleUnits(mobID, cfg.SpawnCount)
+	// ② 兜底：固定老虎 ×1；真实场次以 0xDA 场景怪定稿。
+	return c.makeBattleUnits(defaultMobID, fallbackSpawnCount)
 }
 
 // makeBattleUnits 按 eid = base + 槽位×step + mob_id 摊出 n 只同名怪。
 func (c *Conn) makeBattleUnits(mobID uint32, n int) []battleUnit {
 	if mobID == 0 {
-		mobID = cfg.DefaultMobID
+		mobID = defaultMobID
 	}
 	if n < 1 {
 		n = 1
@@ -245,72 +221,6 @@ func (c *Conn) makeBattleUnits(mobID uint32, n int) []battleUnit {
 		units = append(units, battleUnit{EID: eid, Tag: battleTagEnemy, MobID: mobID})
 	}
 	return units
-}
-
-// pickSpawn 在刷怪表里按优先级取一档：
-//
-//	① (地图, 点号) 精确   ② (地图, 任意点号)   ③ (任意地图, 任意点号)
-//
-// 同一档内多行按权重抽一行；数量在该行的 [CountMin, CountMax] 内随机。
-func pickSpawn(mapID uint16, point uint32) (uint32, int, bool) {
-	entries := currentSpawns() // 支持热重载：改表存盘即生效
-	if len(entries) == 0 {
-		return 0, 0, false
-	}
-	tiers := [3][]*jydata.SpawnEntry{}
-	for _, e := range entries {
-		switch {
-		case e.Map == 0:
-			tiers[2] = append(tiers[2], e)
-		case e.Map == mapID && e.Point >= 0 && uint32(e.Point) == point:
-			tiers[0] = append(tiers[0], e)
-		case e.Map == mapID && e.Point < 0:
-			tiers[1] = append(tiers[1], e)
-		}
-	}
-	for _, cand := range tiers {
-		if len(cand) == 0 {
-			continue
-		}
-		total := 0.0
-		for _, e := range cand {
-			w := e.Weight
-			if w <= 0 {
-				w = 1
-			}
-			total += w
-		}
-		r := rand.Float64() * total
-		pick := cand[len(cand)-1]
-		for _, e := range cand {
-			w := e.Weight
-			if w <= 0 {
-				w = 1
-			}
-			r -= w
-			if r <= 0 {
-				pick = e
-				break
-			}
-		}
-		n := pick.CountMin
-		if pick.CountMax > pick.CountMin {
-			n = pick.CountMin + rand.Intn(pick.CountMax-pick.CountMin+1)
-		}
-		return pick.MobID, n, true
-	}
-	return 0, 0, false
-}
-
-// spawnMobName 取 MOB 表里的中文名，只用于日志。
-func spawnMobName(mob uint32) string {
-	if setup.tables == nil {
-		return "?"
-	}
-	if m := setup.tables.Mobs[mob]; m != nil && m.GBKName != "" {
-		return m.GBKName
-	}
-	return "?"
 }
 
 // takeBattleBatch 从名册里顺序取出本批被击杀的怪 eid（支持分批结算）。
@@ -339,6 +249,50 @@ func (c *Conn) takeBattleBatch(kills int) []uint32 {
 	return out
 }
 
+// takeBattleBatchByEIDs 按明确的死亡 eid 取本批结算名单。
+//
+// 群攻（0xDF/0xD8 18B/22B）一次能打死多只，且死亡顺序不一定等于名册顺序
+// （13:40 群攻：先死名册第 2 只、再死第 3/4/6 只）。旧 takeBattleBatch 按
+// battleSettled 从名册头部顺序取，会把**没死的怪**算进清怪帧和掉落。
+// 这里按 eid 逐个核对：只收仍在名册且未结算过的，并记入已结算集合。
+func (c *Conn) takeBattleBatchByEIDs(eids []uint32) []uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.battleActive || len(c.battleRoster) == 0 || len(eids) == 0 {
+		return nil
+	}
+	if c.battleSettledEIDs == nil {
+		c.battleSettledEIDs = make(map[uint32]bool, len(c.battleRoster))
+	}
+	out := make([]uint32, 0, len(eids))
+	seen := make(map[uint32]bool, len(eids))
+	for _, eid := range eids {
+		if seen[eid] {
+			continue
+		}
+		seen[eid] = true
+		inRoster := false
+		for _, u := range c.battleRoster {
+			if u.EID == eid {
+				inRoster = true
+				break
+			}
+		}
+		if !inRoster || c.battleSettledEIDs[eid] {
+			continue
+		}
+		c.battleSettledEIDs[eid] = true
+		out = append(out, eid)
+	}
+	if len(out) > 0 {
+		c.battleSettled += len(out)
+		if c.battleSettled > len(c.battleRoster) {
+			c.battleSettled = len(c.battleRoster)
+		}
+	}
+	return out
+}
+
 // battleRosterCount 返回本场名册人数（**含已结算的**）。
 //
 // takeBattleBatch 在「没有名册」和「名册已结算完」两种情况下都返回 nil，
@@ -350,23 +304,20 @@ func (c *Conn) battleRosterCount() int {
 	return len(c.battleRoster)
 }
 
-// battleMobID 给收益门槛用：优先本场怪种，没有名册时回落到 default_mob。
+// battleMobID 给收益门槛用：优先本场怪种，没有名册时回落到固定兜底怪。
 func (c *Conn) battleMobID() uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.battleRoster) > 0 && c.battleRoster[0].MobID != 0 {
 		return c.battleRoster[0].MobID
 	}
-	return cfg.DefaultMobID
+	return defaultMobID
 }
 
 // ---------- 上行 handler ----------
 
 // handleBattleStart30 处理 C→S 0x30：进战斗，同批下发三连。
 func handleBattleStart30(c *Conn, args []byte) {
-	if !cfg.BattleEnabled {
-		return
-	}
 	if len(args) < 22 {
 		c.log.Errorf("[#%d] 0x30 进战斗长度异常 %d（需 ≥22），忽略", c.id, len(args))
 		return
@@ -401,31 +352,24 @@ func handleBattleStart30(c *Conn, args []byte) {
 	if err := c.send(cmdAck82, buildStatus82(c.account, battleStatusFighting)); err != nil {
 		c.log.Errorf("[#%d] 回 0x82(战斗中) 失败: %v", c.id, err)
 	}
-	if cfg.BattleOpenDD {
-		if err := c.send(cmdBattleOpenDD, buildBattleOpenDD(c.account, uint32(v.Qi))); err != nil {
-			c.log.Errorf("[#%d] 回 0xDD 失败: %v", c.id, err)
-		}
-	} else if err := c.send(cmdBattleOpenDC, buildBattleOpenDC(c.account, uint32(v.Qi))); err != nil {
-		c.log.Errorf("[#%d] 回 0xDC 失败: %v", c.id, err)
+	if err := c.send(cmdBattleOpenDD, buildBattleOpenDD(c.account, uint32(v.Qi))); err != nil {
+		c.log.Errorf("[#%d] 回 0xDD 失败: %v", c.id, err)
 	}
 
 	mapx := binary.LittleEndian.Uint32(args[10:14])
-	pt := uint32(0)
-	if len(args) >= 26 {
-		pt = binary.LittleEndian.Uint32(args[18:22])
-	}
 
 	c.mu.Lock()
 	c.battleActive = true
+	c.battleLeaveDone = false // 新一场：离场收尾权归零（防上一场的幂等标记带到这里）
 	c.battleTargetEid = target
 	if mapx%100 == 0 && mapx > 0 {
 		c.battleMap = uint16(mapx / 100)
 	} else {
 		c.battleMap = c.lastMap
 	}
-	c.battlePoint = pt
 	c.battleSurrendered = false
 	c.battleSettled = 0
+	c.battleSettledEIDs = nil
 	c.battleEnemyD5Pend = false
 	c.battleRoster = nil
 	c.battleMob = nil
@@ -434,6 +378,8 @@ func handleBattleStart30(c *Conn, args []byte) {
 	c.battleGridPool = nil
 	c.battleGridMask = 0
 	c.battleGridMaskSet = false
+	c.battlePlayerGrid = [2]byte{}
+	c.battlePlayerGridSet = false
 	c.battleMotionSeq = 0
 	c.battleEnemyHits = make(map[uint32]enemyHitState)
 	c.battleHitCursor = 0
@@ -451,9 +397,6 @@ func handleBattleStart30(c *Conn, args []byte) {
 
 // handleBattleRosterE3 处理 C→S 0xE3：下发我方 / 敌方两条 0xD5 名册。
 func handleBattleRosterE3(c *Conn, args []byte) {
-	if !cfg.BattleEnabled {
-		return
-	}
 	if !c.battleIsActive() {
 		c.log.Debugf("[#%d] 0xE3 但本连接不在战斗态，忽略", c.id)
 		return
@@ -478,31 +421,21 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 		eids = append(eids, u.EID)
 	}
 
-	// 非权威图（5000 京城这类客户端自带场景怪的地图）：敌方名单**必须等 0xDA 定稿**。
+	// 敌方名单**必须等 0xDA 定稿**（2026-12-15 起所有地图统一，不再有「服务端权威图」例外）。
 	//
 	// 官服 20:09 暗雷样本的顺序是 E3 → C→S D9/D2/DA/DB → S→C D5(我方) + D5(敌方)，
 	// 敌方 D5 全程只发一次，内容就是 0xDA 上报的场景怪 eid。
-	// Go 服原本在 E3 就先发刷怪表名单（如 2 只黄狗），0xDA 到达后再补一条 D5 覆盖；
-	// 客户端若把 D5 当增量，名册里会多出两只**永远没有位置帧**的黄狗，
-	// 画面表现为「多出来的怪卡在地图外/边角」。所以这里只发我方，敌方延后。
-	if cfg.PreferSceneEIDs && cfg.BattleEnabled && !isSpawnAuthorityMap(mapID) {
-		c.mu.Lock()
-		c.battleEnemyD5Pend = true
-		c.mu.Unlock()
-		c.log.Debugf("[#%d] 参战名单：我方 1 / 敌方延后（非权威图 map=%d，等 0xDA 定稿后只发一次；预置刷怪表 %d 只 eid=%s）",
-			c.id, mapID, len(units), formatEIDs(eids))
-		return
-	}
-
-	if err := c.send(cmdBattleRosterD5, buildBattleRoster(units)); err != nil {
-		c.log.Errorf("[#%d] 回 0xD5 敌方名单失败: %v", c.id, err)
-	}
+	// 若 E3 先发预置名单、DA 到达后再补一条 D5 覆盖，客户端把 D5 当增量时
+	// 名册里会多出**永远没有位置帧**的预置怪，画面表现为「怪卡在地图外/边角」；
+	// 更严重的是服务端没有任何可靠分布来源，猜出来的怪种/数量常与场景不符
+	// （17:36 白羊 6≠7、17:40 白羊≠流氓），名册对不上就打不到。
+	// 所以 E3 只发我方，敌方一律延后到 0xDA；万一 0xDA 没来或 eid 全部反查失败，
+	// 由 0xDB 兜底补发这份预置名册（兜底怪 ×1）。
 	c.mu.Lock()
-	c.battleEnemyD5Pend = false
+	c.battleEnemyD5Pend = true
 	c.mu.Unlock()
-
-	c.log.Infof("[#%d] 参战名单：我方 1 / 敌方 %d（mob=%d，eid=%s）",
-		c.id, len(units), units[0].MobID, formatEIDs(eids))
+	c.log.Debugf("[#%d] 参战名单：我方 1 / 敌方延后（map=%d，等 0xDA 定稿后只发一次；预置 %d 只 eid=%s）",
+		c.id, mapID, len(units), formatEIDs(eids))
 }
 
 // handleBattleActD4 处理 C→S 0xD4：攻击动作，回 6B ack。
@@ -515,9 +448,6 @@ func handleBattleRosterE3(c *Conn, args []byte) {
 // 单/双怪场严格 1 请求 1 ack；只有多怪场（≥3）且显式开启
 // battle_motion_enabled 时才补发其它单位位置帧（样本③ 20:26）。
 func handleBattleActD4(c *Conn, args []byte) {
-	if !cfg.BattleEnabled {
-		return
-	}
 	if len(args) < 6 {
 		c.log.Errorf("[#%d] 0xD4 攻击长度异常 %d，忽略", c.id, len(args))
 		return
@@ -574,16 +504,25 @@ func handleBattleActD4(c *Conn, args []byte) {
 // handleBattleMiscD3 处理 C→S 0xD3（7B）：前 2B 是战斗格坐标，后 4B 是时钟，尾 03。
 //
 // 四场真服样本对 0xD3 **无任何 S→C 回包**（含 10:11 单怪场的 2 条）。
-// 11-30 首版借 0xD3 驱动位置广播属误判，已撤回；这里只记诊断日志。
+// 11-30 首版借 0xD3 驱动位置广播属误判，已撤回；这里只记坐标与诊断日志。
+// 2026-12-15：前 2B 是**玩家自己的战斗格坐标**（如 `17 1A` = (23,26)，
+// 与官方羊毛落地帧 `17 1a 18 ad` 的 (23,26) 一致），掉落 0xE4 的落点必须用它，
+// 不能再用世界地图 lastX/lastY（会被 clamp 成 255）。
 func handleBattleMiscD3(c *Conn, args []byte) {
+	if len(args) >= 2 {
+		c.mu.Lock()
+		c.battlePlayerGrid = [2]byte{args[0], args[1]}
+		c.battlePlayerGridSet = true
+		c.mu.Unlock()
+		c.log.Debugf("[#%d] 0xD3 len=%d 玩家战斗格(%d,%d)（真服不回包）",
+			c.id, len(args), args[0], args[1])
+		return
+	}
 	c.log.Debugf("[#%d] 0xD3 len=%d（格坐标上报，真服不回包）", c.id, len(args))
 }
 
 // handleBattleFleeF9 处理 C→S 0xF9：主动认输。回 01 并标记离场结果码 02。
 func handleBattleFleeF9(c *Conn, args []byte) {
-	if !cfg.BattleEnabled {
-		return
-	}
 	c.mu.Lock()
 	c.battleSurrendered = true
 	c.mu.Unlock()
@@ -600,11 +539,32 @@ func handleBattleFleeF9(c *Conn, args []byte) {
 // 客户端 0xDF 只是过程上报（逆向分析-67 §4）。
 // 离场 0x7B 18 01 下发的是实时当前气血，别写死 58000。
 func handleBattleLeaveE5(c *Conn, args []byte) {
-	if !cfg.BattleEnabled {
+	c.mu.Lock()
+	// 幂等：血空时服务端已主动收尾过，客户端随后那次 0xE5 直接忽略。
+	// 同一场四连/战败后续只走一次（进战时 battleLeaveDone 重置）。
+	if c.battleLeaveDone {
+		c.mu.Unlock()
+		c.log.Debugf("[#%d] 重复 0xE5：本场离场已收尾，忽略", c.id)
 		return
 	}
-	c.mu.Lock()
+	c.battleLeaveDone = true
 	surrendered := c.battleSurrendered
+	defeated := c.battleDefeated
+	deathMap := c.battleMap
+	if deathMap == 0 {
+		deathMap = c.lastMap
+	}
+	deathX, deathY := c.lastX, c.lastY
+	owner := c.account
+	var name []byte
+	birthMap := uint16(0)
+	if c.charName != nil {
+		name = append([]byte(nil), c.charName...)
+	}
+	if c.evState != nil {
+		birthMap = uint16(c.evState.Attrs[attrBirthMap])
+	}
+	c.battleDefeated = false
 	c.battleActive = false
 	c.battleEnemyD5Pend = false
 	c.battleRoster = nil
@@ -614,17 +574,20 @@ func handleBattleLeaveE5(c *Conn, args []byte) {
 	c.battleGridPool = nil
 	c.battleGridMask = 0
 	c.battleGridMaskSet = false
+	c.battlePlayerGrid = [2]byte{}
+	c.battlePlayerGridSet = false
 	c.battleMotionSeq = 0
 	c.battleEnemyHits = nil
 	c.battleHitCursor = 0
 	c.battleSettled = 0
+	c.battleSettledEIDs = nil
 	c.battleSurrendered = false
 	c.battleTargetEid = 0
 	c.battleFrom6F = false
 	c.mu.Unlock()
 
 	code := byte(0x01)
-	if surrendered {
+	if surrendered || defeated {
 		code = 0x02
 	}
 	if err := c.send(cmdBattleResult81, []byte{code}); err != nil {
@@ -641,4 +604,9 @@ func handleBattleLeaveE5(c *Conn, args []byte) {
 		c.log.Errorf("[#%d] 离场下发 0x7B 气血失败: %v", c.id, err)
 	}
 	c.log.Infof("[#%d] 离开战斗：结果码 0x%02X，当前气血 %d（地图未变）", c.id, code, v.Qi)
+
+	// 战败后续必须在离场四连**之后**：回城换图会重设 lastMap，掉骨要拿死亡地旧值。
+	if defeated {
+		c.runDefeatAftermath(deathMap, deathX, deathY, owner, name, birthMap)
+	}
 }

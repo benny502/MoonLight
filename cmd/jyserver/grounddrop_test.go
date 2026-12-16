@@ -8,10 +8,14 @@ package main
 //	C→S 0x0D  16:55:30.553  A9 AC 00 00 C8 F0 22 AB 0B   (同一件，另一坐标)
 
 import (
+	"encoding/binary"
+	"strings"
 	"testing"
+	"time"
 
 	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
+	"jyserver/internal/jyproto"
 )
 
 // dropTestConn 造一条只带内存 socket 的连接（账号/地图/背包都填好）。
@@ -174,6 +178,65 @@ func TestPickup0FRealFrame(t *testing.T) {
 	groundMu.Unlock()
 	if n != 0 {
 		t.Fatalf("拾取后地面表应清空，还有 %d 件", n)
+	}
+}
+
+// TestPickupTombstoneKeepsHighBit 覆盖捡骨回包：itemID 高 16 位的「墓碑物品」
+// 标志必须原样回显，否则客户端按普通地面物品找记录，服务端记了账却看不到东西。
+// 真帧（jyserver.log 2026-12-15 21:49:38）：
+//
+//	C->S 0x0F FA 2A 01 00 00 3E 01 32 01 02   （11002，墓碑标志 1，坐标 318,306）
+func TestPickupTombstoneKeepsHighBit(t *testing.T) {
+	dropTestTables(t)
+	resetTombstones()
+	t.Cleanup(resetTombstones)
+	c, sock := dropTestConn(t, 11, 42, 13016, map[int]int{})
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 13016, X: 318, Y: 306,
+		Items: []tombItem{{ID: 11002, State: 20}}, Born: time.Now(),
+		Permits: map[uint32]bool{},
+	})
+
+	pick := []byte{0xFA, 0x2A, 0x01, 0x00, 0x00, 0x3E, 0x01, 0x32, 0x01, 0x02}
+	handlePickup0F(c, pick)
+
+	ok := framesByCmd(sock, cmdPickupOK10)
+	if len(ok) != 1 {
+		t.Fatalf("捡骨应回 1 帧 0x10，得到 %d", len(ok))
+	}
+	if got := binary.LittleEndian.Uint32(ok[0][0:4]); got != 0x00012AFA {
+		t.Errorf("0x10 itemID = %08X，应原样回显 00012AFA（含墓碑高 16 位）", got)
+	}
+	if ok[0][4] != 0 {
+		t.Errorf("0x10 状态应原样回显 0，得到 %d", ok[0][4])
+	}
+	if c.evState.Items[11002] != 1 {
+		t.Errorf("背包应入 1 件 11002，得到 %d", c.evState.Items[11002])
+	}
+	// 墓碑物品没有客户端本地副本，必须补 0x77 才能让背包 UI 显示。
+	if in := framesByCmd(sock, cmdItemIn77); len(in) != 1 {
+		t.Errorf("捡骨应补 1 帧 0x77 入包，实际 %d", len(in))
+	} else if binary.LittleEndian.Uint16(in[0][0:2]) != 11002 {
+		t.Errorf("0x77 入包物品 = %d，应为 11002", binary.LittleEndian.Uint16(in[0][0:2]))
+	}
+	// 到账提示：0x14「获得 <名字> ×1」，玩家能分清到底捡没捡到。
+	msgs := framesByCmd(sock, 0x14)
+	if len(msgs) != 1 {
+		t.Fatalf("捡骨应发 1 帧 0x14 到账提示，实际 %d", len(msgs))
+	}
+	_, text, err := jyproto.ParseDialog14(msgs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSuffix, err := jyproto.ToBig5(jyproto.SanitizeForBig5("×1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(text), string(wantSuffix)) {
+		t.Errorf("到账提示文本 = %X，应含 Big5 的 ×1 (%X)", text, wantSuffix)
+	}
+	if tombSnapshot() != 0 {
+		t.Errorf("唯一物品捡走后墓碑应从表里移除，剩余 %d", tombSnapshot())
 	}
 }
 

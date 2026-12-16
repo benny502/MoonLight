@@ -1,43 +1,34 @@
 package main
 
-// C→S 0x6E —— 门派练习「月影舞步」小游戏成功上报（用户一手实测，2026-12-14）。
+// C→S 0x6E —— 门派练习小游戏成功上报（7 字节）。
 //
 // ⚠️ 与 S→C 0x6E 上下行同号、语义不同：
 //   - S→C 0x6E（equip.go）：0x61 灯笼勾选的 3 字节确认帧，写客户端灯笼槽表；
-//   - C→S 0x6E（本文件）：小游戏成功的 7 字节上报，服务端给 3604 熟练度 +2。
+//   - C→S 0x6E（本文件）：小游戏成功的 7 字节上报。
 // 两者不要混：上行 handler 只认 7 字节，3 字节回声仍走 equip.go。
 //
-// === 证据链 ===
+// === 载荷布局（2026-12-15 按客户端 FUN_00abe63c 反汇编修正）===
 //
-// 1. 用户抓包（本服日志 2026-12-14，地图 5101 灵鹫宫，坐标在练习点附近）共 4 帧：
+//	<u32 实体/会话号><u8 类型><u8 子项><u8 校验>
 //
-//	C->S 0x6E 6A 00 00 00 03 00 7D
-//	C->S 0x6E 1E 00 00 00 03 00 4E
-//	C->S 0x6E 25 00 00 00 03 00 0A
-//	C->S 0x6E 33 00 00 00 03 00 A6
+// wrapper FUN_00abe63c(EAX=对象, DL=类型, CL=子项) 把 DL/CL 作为两个独立字节写入
+// 载荷 @4/@5；旧文档按 `<u16 槽标记=3>` 读，把 (1,1)/(1,2) 读成了 257/513。
+// 校验字节由 (实体+子项+0x4E-类型) 经客户端 switch 得出，服务端不校验。
 //
-//   载荷布局 <u32 A><u16 B=3><u8 C>：A 每轮变化（客户端本地对象/场景实体 id，
-//   与地图坐标无对应），B 恒为 3，C 是校验字节。服务端不依赖 A/C，只校验长度与 B。
+// === 规则表 ===
 //
-// 2. 客户端静态（_re/out/wrappers.txt FUN_00abe63c，jy_cmdrefs.csv 6E→FUN_00abe63c）：
-//   该函数是 C→S 0x6E 的发包 wrapper，模板常量 DAT_00abe820 = `6E 00 00 00`，
-//   组 5 个字段发出；B=3 由调用点传入、C 由 (A+B+0x4E-C)%N+1 的 switch 得出。
-//   坐实 0x6E 确有上行发包路径，不是只有 equip.go 的下行确认。
+// 各练习点调用 wrapper 时传的（类型,子项）不同，客户端同时按它查增量：
 //
-// 3. 用户一手实测：客户端在小游戏成功时提示「月影舞步熟练度+2」，
-//   确认本包=一次成功上报，+2 落在**武功 3604（月影舞步）的熟练度**。
+//	类型 3 子项 0 → 月影舞步（3604），+2（2026-12-14 用户实测 4 帧）
+//	类型 1 子项 1..5 → 搏击格斗（8012，灵鹫宫练习点），+3/+8/+12/+17/+25
+//	    （客户端 FUN 0x7202c0/0x72030d/0x72035a/0x7203a7/0x7203f4 五个分支）
 //
-// 4. 私服源码（最新版20231016）与 JYPanda 均没有 0x6E 上行处理：
-//   私服上行只有 0x61（装备武功）、0x6E 仅作下行确认；JYPanda 服务端加壳
-//   （Themida，VMware anti-VM 本机跑不起来），明文只给出 3604=月影舞步代号。
-//   故本 handler 的「+2 落库 + 0x70 回包」是用户定案行为，非私服照抄。
+// 同一 (类型=1, 子项) 在恒山/暗器练习点对应别的武功（客户端按练习对象 +0x2a 区分，
+// 19=恒山身法、25=搏击格斗、30=基本暗器），所以规则带 MapID 限定，服务端按当前
+// 地图选武功；不在表内的组合只记日志，不改状态。
 //
-// 月影舞步在 武学系数.csv 为 3604（灵鹫宫，{轻;闪;}，上限 200）。
-//
-// 5. 扣精（2026-12-14 用户定案，**工程选择**，非官服机制）：
-//   客户端在本地把精扣掉且上报包里没有消耗量，服务端不补这一手面板就停在
-//   错误值。故由服务端按 `cost_minigame_jing` 扣一次并用 0x7B 回绝对值；
-//   「每次扣多少」官服真值未取证，暂定 10。
+// 扣精（2026-12-14 用户定案，工程选择）：客户端在本地把精扣掉且上报包里没有消耗量，
+// 服务端不补这一手面板就停在错误值。按 cost_minigame_jing 扣一次并用 0x7B 回绝对值。
 
 import (
 	"encoding/binary"
@@ -47,21 +38,52 @@ import (
 )
 
 const (
-	cmdMiniGameReport6E = 0x6E // C→S：月影舞步小游戏成功上报（7 字节）
+	cmdMiniGameReport6E = 0x6E // C→S：小游戏成功上报（7 字节）
+	miniGameReportLen   = 7    // 载荷固定 7 字节
 
-	miniGameSkillID    = 3604 // 月影舞步
-	miniGameExpGain    = 2    // 每次成功的熟练度增量（用户实测 +2）
-	miniGameReportLen  = 7    // 载荷固定 7 字节
-	miniGameSlotMarker = 3    // args[4:6] 恒为 u16=3
+	miniGameSkillMoon  = 3604 // 月影舞步（灵鹫宫轻功练习）
+	miniGameSkillFight = 8012 // 搏击格斗（灵鹫宫练习点）
+	miniGameGainMoon   = 2    // 月影舞步每次成功的熟练度增量
+	miniGameMapLingJiu = 5101 // 灵鹫宫地图 ID（练习点所在）
 )
 
-// handleMiniGameReport6E 处理 C→S 0x6E 7 字节上报：给月影舞步(3604)熟练度 +2，
+// miniGameRule 描述一种小游戏上报（类型 + 子项）的结算规则。
+type miniGameRule struct {
+	Kind  byte
+	Sub   byte
+	MapID uint16 // 0 = 不限地图；非 0 时只在当前地图匹配
+	Skill uint32
+	Gain  int
+}
+
+var miniGameRules = []miniGameRule{
+	// 月影舞步：2026-12-14 用户实测 4 帧全为 (3,0)，客户端提示「月影舞步熟练度+2」。
+	{Kind: 3, Sub: 0, Skill: miniGameSkillMoon, Gain: miniGameGainMoon},
+	// 搏击格斗：2026-12-15 用户实测 3 帧 (1,1)/(1,1)/(1,2)。
+	// 增量由客户端按子项查表：1→+3 2→+8 3→+12 4→+17 5→+25。
+	{Kind: 1, Sub: 1, MapID: miniGameMapLingJiu, Skill: miniGameSkillFight, Gain: 3},
+	{Kind: 1, Sub: 2, MapID: miniGameMapLingJiu, Skill: miniGameSkillFight, Gain: 8},
+	{Kind: 1, Sub: 3, MapID: miniGameMapLingJiu, Skill: miniGameSkillFight, Gain: 12},
+	{Kind: 1, Sub: 4, MapID: miniGameMapLingJiu, Skill: miniGameSkillFight, Gain: 17},
+	{Kind: 1, Sub: 5, MapID: miniGameMapLingJiu, Skill: miniGameSkillFight, Gain: 25},
+}
+
+// miniGameRuleFor 按（类型,子项,当前地图）查规则。
+func miniGameRuleFor(kind, sub byte, mapID uint16) (miniGameRule, bool) {
+	for _, r := range miniGameRules {
+		if r.Kind == kind && r.Sub == sub && (r.MapID == 0 || r.MapID == mapID) {
+			return r, true
+		}
+	}
+	return miniGameRule{}, false
+}
+
+// handleMiniGameReport6E 处理 C→S 0x6E 7 字节上报：按规则表给对应武功加熟练度，
 // 按升级阈值判定是否升级，落库后按 cost_minigame_jing 扣精并回 0x7B，
 // 再回一帧 S→C 0x70 刷新该武功面板。
 //
-// 非法包（长度不对 / 槽标记不是 3）只记日志，不改状态、不回包、不扣精。
-// 未在本次学会 3604 的玩家也照常记熟练度（门派练习本就围绕这门武功；
-// Skills 表没有 3604 时按 0 级起算，回包会把 3604 带等级/熟练度下发）。
+// 非法包（长度不对 / 类型+子项+地图无匹配规则）只记日志，不改状态、不回包、不扣精。
+// 未学会对应武功的玩家也照常记熟练度（Skills 表没有时按 0 级起算，回包会带等级/熟练度）。
 func handleMiniGameReport6E(c *Conn, args []byte) {
 	raw := fmt.Sprintf("% X", args)
 	if len(args) != miniGameReportLen {
@@ -69,34 +91,42 @@ func handleMiniGameReport6E(c *Conn, args []byte) {
 			c.id, len(args), miniGameReportLen, raw)
 		return
 	}
-	if marker := binary.LittleEndian.Uint16(args[4:6]); marker != miniGameSlotMarker {
-		c.log.Debugf("[#%d] 0x6E 小游戏上报槽标记=%d（期望 %d）：%s —— 只记录不处理",
-			c.id, marker, miniGameSlotMarker, raw)
+	kind, sub := args[4], args[5]
+
+	c.mu.Lock()
+	curMap := c.lastMap
+	c.mu.Unlock()
+	rule, ok := miniGameRuleFor(kind, sub, curMap)
+	if !ok {
+		c.log.Debugf("[#%d] 0x6E 小游戏上报类型=%d 子项=%d 地图=%d 无匹配规则：%s —— 只记录不处理",
+			c.id, kind, sub, curMap, raw)
 		return
 	}
 
 	entity := binary.LittleEndian.Uint32(args[0:4])
-	coef := skillCoefOf(miniGameSkillID)
-	limit := skillMaxLevelOf(miniGameSkillID)
+	skill := rule.Skill
+	coef := skillCoefOf(skill)
+	limit := skillMaxLevelOf(skill)
 
-	expKey := skillExpKey(miniGameSkillID)
+	expKey := skillExpKey(int(skill))
 	c.mu.Lock()
 	if c.evState == nil {
 		c.evState = jyevents.NewState()
 	}
-	cur := c.evState.Skills[miniGameSkillID]
+	cur := c.evState.Skills[int(skill)]
 	exp := c.evState.Attrs[expKey]
-	level, left := applyLearnExpFor(cur, exp, miniGameExpGain, limit, coef, miniGameSkillID)
-	c.evState.Skills[miniGameSkillID] = level
+	level, left := applyLearnExpFor(cur, exp, rule.Gain, limit, coef, skill)
+	c.evState.Skills[int(skill)] = level
 	c.evState.Attrs[expKey] = left
 	c.mu.Unlock()
 
 	// 武学等级与熟练度按各自域落盘，和消点路径一致（handlers.go handleLearn5E）。
-	c.saveSkill(miniGameSkillID, level)
+	c.saveSkill(int(skill), level)
 	c.saveAttr(expKey, left)
 
-	c.log.Infof("[#%d] 月影舞步小游戏成功：实体=%d 熟练度 +%d → %d 级/熟练度 %d",
-		c.id, entity, miniGameExpGain, level, left)
+	name := skillNameOf(skill)
+	c.log.Infof("[#%d] %s小游戏成功（类型=%d 子项=%d 实体=%d）：熟练度 +%d → %d 级/熟练度 %d",
+		c.id, name, kind, sub, entity, rule.Gain, level, left)
 
 	// 扣精：客户端在本地扣一次且**不上报消耗量**，不补这一手的话面板会停在
 	// 「见底」的错误值。扣多少由服务端定（用户 2026-12-14 定案暂定 10）；
@@ -104,10 +134,10 @@ func handleMiniGameReport6E(c *Conn, args []byte) {
 	// 顺序放在 0x70 之前：客户端先拿到正确的精，再刷新武学面板。
 	if cost := cfg.CostMiniGameJing; cost > 0 {
 		if v, changed := c.spendVitals(vitalsDelta{Jing: cost}); changed {
-			c.log.Infof("[#%d] 月影舞步小游戏扣精 -%d → 精 %d/%d", c.id, cost, v.Jing, v.JingMax)
+			c.log.Infof("[#%d] %s小游戏扣精 -%d → 精 %d/%d", c.id, name, cost, v.Jing, v.JingMax)
 		} else {
-			c.log.Debugf("[#%d] 月影舞步小游戏扣精 -%d：精已是 %d，未变化故不发 0x7B",
-				c.id, cost, v.Jing)
+			c.log.Debugf("[#%d] %s小游戏扣精 -%d：精已是 %d，未变化故不发 0x7B",
+				c.id, name, cost, v.Jing)
 		}
 	}
 
@@ -115,10 +145,10 @@ func handleMiniGameReport6E(c *Conn, args []byte) {
 	// 前 4 字节必须带服务端当前的学点与精：客户端 FUN_0067a600 会把 @0 写进 +0x52
 	// （学点）、@2 写进 +0x4a（当前精），填 0 会把刚扣完发的精又清零。
 	study, jing := c.skill70PanelState()
-	p := buildSkill70(miniGameSkillID, study, jing, uint16(level), uint32(left))
+	p := buildSkill70(uint16(skill), study, jing, uint16(level), uint32(left))
 	if err := c.send(0x70, p); err != nil {
 		c.log.Errorf("[#%d] 0x6E 小游戏回 0x70 刷新失败: %v", c.id, err)
 	} else {
-		c.log.Debugf("[#%d] 0x70 月影舞步刷新：% X", c.id, p)
+		c.log.Debugf("[#%d] 0x70 %s刷新：% X", c.id, name, p)
 	}
 }

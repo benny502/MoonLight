@@ -66,7 +66,9 @@ func (c *Conn) dropForKills(eids []uint32) {
 			if item == 0 {
 				continue
 			}
-			if !dropRoll(d.Rate) {
+			// 原表 6397 行掉宝率全是 100 ⇒ 不改配置就是必掉；
+			// [drop] drop_rate 叠加一个总概率（50 = 每件独立 50%）。
+			if !dropRoll(dropChance(d.Rate)) {
 				continue
 			}
 			x, y := c.dropPos()
@@ -104,10 +106,26 @@ func (c *Conn) mobForEID(eid uint32) uint32 {
 			return id
 		}
 	}
-	return cfg.DefaultMobID
+	return defaultMobID
 }
 
-// dropRoll 判定一次掉宝率。Rate 是百分比（老虎=100 必掉）。
+// dropChance 把 NPC掉落.csv 的掉宝率与 [drop] drop_rate（百分比）合成最终概率。
+//
+// 原表 6397 行的掉宝率全是 100，所以默认 100% 就是必掉；想改概率掉落不必改 CSV，
+// 在 config.ini 的 [drop] 段填 drop_rate=50 即可（每件物品独立判定）。
+// 代码默认值 100 保证不带配置文件时行为不变；两段相乘后钳到 0..100。
+func dropChance(tableRate uint32) uint32 {
+	rate := int(tableRate) * cfg.DropRate / 100
+	if rate < 0 {
+		return 0
+	}
+	if rate > 100 {
+		return 100
+	}
+	return uint32(rate)
+}
+
+// dropRoll 判定一次掉宝率。rate 是百分比（100 必掉、0 必不掉）。
 func dropRoll(rate uint32) bool {
 	if rate == 0 {
 		return false
@@ -118,12 +136,25 @@ func dropRoll(rate uint32) bool {
 	return rand.Intn(100) < int(rate)
 }
 
-// dropPos 返回一个围绕玩家的落点（±3 格，夹在 0..255）。
+// dropPos 返回一个围绕玩家战斗格的落点（±1 格，夹在 0..255）。
+//
+// 2026-12-15 修正：0xE4 的坐标空间是**战斗格**（官服真帧 (24,28)、羊毛落地帧
+// `17 1a 18 ad` = (23,26)），不是世界地图坐标。旧实现拿 lastX/lastY（如
+// (8582,2978)）再 clamp 成 u8，结果恒为 (255,255)；groundPut 只能在 253~255
+// 这 3×3 格里塞，第 10 件起全部覆盖回 (255,255)，客户端看不到掉落也捡不到。
+// 现在优先用 C→S 0xD3 上报的玩家战斗格；没有 0xD3 时用 0xD9 格池包围盒中心
+// （无 0xD9 则用默认矩形 4..27 中心）兜底，永远落在战斗棋盘内。
+// 散布范围用户实测定为 ±1（±3 在画面上离人物太远），一格相邻最多 9 个落点。
 func (c *Conn) dropPos() (byte, byte) {
 	c.mu.Lock()
-	px, py := int(c.lastX), int(c.lastY)
+	px, py := int(c.battlePlayerGrid[0]), int(c.battlePlayerGrid[1])
+	set := c.battlePlayerGridSet
+	if !set {
+		r := battleGridRectFromPool(c.battleGridPool)
+		px, py = (int(r.loX)+int(r.hiX))/2, (int(r.loY)+int(r.hiY))/2
+	}
 	c.mu.Unlock()
-	return clampByte(px + rand.Intn(7) - 3), clampByte(py + rand.Intn(7) - 3)
+	return clampByte(px + rand.Intn(3) - 1), clampByte(py + rand.Intn(3) - 1)
 }
 
 // clampByte 把坐标夹到 0..255。

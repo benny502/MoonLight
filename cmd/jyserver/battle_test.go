@@ -135,39 +135,36 @@ func TestKillReward(t *testing.T) {
 	}
 }
 
-// TestRewardGateOpen 验证门槛判定：比值过低关闭、拿不到怪或玩家实战时放行。
+// TestRewardGateOpen 验证门槛判定（阈值固定 rewardGateRatio=0.05）：
+// 比值过低关闭、拿不到怪或玩家实战时放行。
 func TestRewardGateOpen(t *testing.T) {
-	oldCfg, oldTables := cfg, setup.tables
-	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	oldTables := setup.tables
+	defer func() { setup.tables = oldTables }()
 
-	// 怪实战 1,000,000，玩家 100,000,000 → 比值 0.01
+	// 怪实战 1,000,000
 	setup.tables = jydata.NewTables()
 	setup.tables.Mobs[40071] = &jydata.Mob{ID: 40071, Combat: 1_000_000}
-	cfg.DefaultMobID = 40071
 
-	cfg.GateRatio = 0.05
+	// 玩家 100,000,000 → 比值 0.01 < 0.05 → 关闭
 	if (&Conn{}).rewardGateOpen(100_000_000) {
 		t.Error("比值 0.01 < 0.05，应判定无收益")
 	}
-	cfg.GateRatio = 0.001
-	if !(&Conn{}).rewardGateOpen(100_000_000) {
-		t.Error("比值 0.01 > 0.001，应判定有收益")
+	// 玩家 10,000,000 → 比值 0.1 ≥ 0.05 → 放行
+	if !(&Conn{}).rewardGateOpen(10_000_000) {
+		t.Error("比值 0.1 > 0.05，应判定有收益")
+	}
+	// 恰好等于阈值 → 放行
+	if !(&Conn{}).rewardGateOpen(20_000_000) {
+		t.Error("比值恰为 0.05 时应放行")
 	}
 	// 玩家实战未知（新号）→ 放行
-	cfg.GateRatio = 0.05
 	if !(&Conn{}).rewardGateOpen(0) {
 		t.Error("玩家实战为 0 时应放行")
 	}
-	// 没配默认怪 → 放行
-	cfg.DefaultMobID = 0
+	// 兜底怪在 MOB 表里查不到 → 放行
+	setup.tables = jydata.NewTables()
 	if !(&Conn{}).rewardGateOpen(100_000_000) {
 		t.Error("拿不到怪实战时应放行")
-	}
-	// 门槛比为 0 → 一律放行
-	cfg.DefaultMobID = 40071
-	cfg.GateRatio = 0
-	if !(&Conn{}).rewardGateOpen(1) {
-		t.Error("门槛比为 0 时应放行")
 	}
 }
 
@@ -179,7 +176,6 @@ func TestKillReportTypeFilter(t *testing.T) {
 	oldCfg := cfg
 	defer func() { cfg = oldCfg }()
 	cfg = defaultServerConfig()
-	cfg.BattleEnabled = true
 
 	newConn := func() (*Conn, *captureSock) {
 		s := &captureSock{}

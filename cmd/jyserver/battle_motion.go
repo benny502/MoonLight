@@ -260,7 +260,7 @@ func motionPoint(baseX, baseY byte, seq uint32) (byte, byte) {
 // 仅当 battle_motion_enabled=1 且敌方单位 ≥3 时才复刻样本③。
 // ⚠️ 不能在持 c.mu 时调用 c.send（send 内部会自己加锁），所以先取快照再发。
 func (c *Conn) broadcastBattleMotion(baseX, baseY byte, primaryEID uint32) {
-	if !cfg.BattleEnabled || !cfg.BattleMotionEnabled {
+	if !cfg.BattleMotionEnabled {
 		return
 	}
 	c.mu.Lock()
@@ -304,9 +304,9 @@ func handleBattleInitD2(c *Conn, args []byte) {
 
 // handleBattleDoneDB 处理 C→S 0xDB（1B 初始化结束），真服无回包。
 //
-// 兜底：E3 时对非权威图把敌方 D5 延后了，正常应由 0xDA 定稿后下发。
+// 兜底：E3 时把敌方 D5 延后了（所有地图统一），正常应由 0xDA 定稿后下发。
 // 若 0xDA 没来、或上报的 eid 全部无法反查 mob（名册为空没发），
-// 这里补发 E3 时预置的刷怪表名册，避免客户端整场没有敌方名单。
+// 这里补发 E3 时预置的占位名册（兜底怪 ×1），避免客户端整场没有敌方名单。
 func handleBattleDoneDB(c *Conn, args []byte) {
 	c.mu.Lock()
 	pending := c.battleEnemyD5Pend
@@ -320,7 +320,7 @@ func handleBattleDoneDB(c *Conn, args []byte) {
 		if err := c.send(cmdBattleRosterD5, buildBattleRoster(units)); err != nil {
 			c.log.Errorf("[#%d] 0xDB 兜底发 0xD5 敌方名单失败: %v", c.id, err)
 		} else {
-			c.log.Debugf("[#%d] 0xDB 兜底：0xDA 未定稿，按刷怪表名册发 0xD5（%d 只）", c.id, len(units))
+			c.log.Debugf("[#%d] 0xDB 兜底：0xDA 未定稿，按预置名册发 0xD5（%d 只）", c.id, len(units))
 		}
 	}
 	c.log.Debugf("[#%d] 0xDB 战斗初始化结束 len=%d（真服不回包）", c.id, len(args))
