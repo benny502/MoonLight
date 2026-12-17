@@ -8,14 +8,16 @@ package main
 //	C→S 0x0D  16:55:30.553  A9 AC 00 00 C8 F0 22 AB 0B   (同一件，另一坐标)
 
 import (
+	"bytes"
 	"encoding/binary"
-	"strings"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
 	"jyserver/internal/jyproto"
+	"jyserver/internal/jystore"
 )
 
 // dropTestConn 造一条只带内存 socket 的连接（账号/地图/背包都填好）。
@@ -219,21 +221,9 @@ func TestPickupTombstoneKeepsHighBit(t *testing.T) {
 	} else if binary.LittleEndian.Uint16(in[0][0:2]) != 11002 {
 		t.Errorf("0x77 入包物品 = %d，应为 11002", binary.LittleEndian.Uint16(in[0][0:2]))
 	}
-	// 到账提示：0x14「获得 <名字> ×1」，玩家能分清到底捡没捡到。
-	msgs := framesByCmd(sock, 0x14)
-	if len(msgs) != 1 {
-		t.Fatalf("捡骨应发 1 帧 0x14 到账提示，实际 %d", len(msgs))
-	}
-	_, text, err := jyproto.ParseDialog14(msgs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantSuffix, err := jyproto.ToBig5(jyproto.SanitizeForBig5("×1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(text), string(wantSuffix)) {
-		t.Errorf("到账提示文本 = %X，应含 Big5 的 ×1 (%X)", text, wantSuffix)
+	// 拾骨不再逐件发「获得 <名字> ×1」到账提示，全部结束后只发一条合计 0x14。
+	if msgs := framesByCmd(sock, 0x14); len(msgs) != 0 {
+		t.Fatalf("单件捡骨不发逐件到账提示，实际 %d 帧", len(msgs))
 	}
 	if tombSnapshot() != 0 {
 		t.Errorf("唯一物品捡走后墓碑应从表里移除，剩余 %d", tombSnapshot())
@@ -248,6 +238,179 @@ func TestPickupTombstoneKeepsHighBit(t *testing.T) {
 //
 // 前 9 字节与丢弃帧完全一致，第 10 字节（0x91）是客户端多带的，私服不看。
 // 曾经因为把长度校验写成「恰好 9」而整条丢弃，导致拾取永不记账。
+// TestPickupTombAllAtOnce 官服/仿真服行为：点骨上任意物品即整骨一次收走。
+//
+// 真机 0x0F（jyserver.log 22:46:40）：7B AC 01 00 00 1E 01 5E 01 1A
+// = itemID 0x0001AC7B（高 16 位墓碑标志）、坐标 (286,350) 骨实体坐标。
+func TestPickupTombAllAtOnce(t *testing.T) {
+	dropTestTables(t)
+	resetTombstones()
+	t.Cleanup(resetTombstones)
+	c, sock := dropTestConn(t, 12, 42, 13016, map[int]int{})
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 13016, X: 286, Y: 350,
+		Items: []tombItem{
+			{ID: 44155, State: 200, X: 286, Y: 350, HasCoord: true},
+			{ID: 44156, State: 200, X: 287, Y: 351, HasCoord: true},
+			{ID: 44330, State: 200, X: 288, Y: 352, HasCoord: true},
+			{ID: 44330, State: 200, X: 289, Y: 352, HasCoord: true},
+		},
+		Born: time.Now(), Permits: map[uint32]bool{},
+	})
+
+	witnessSock := &captureSock{}
+	witness := &Conn{id: 13, log: &Logger{}, sock: witnessSock, account: 77,
+		lastMap: 13016, authed: true, entered: true, evState: jyevents.NewState()}
+	onlineAdd(witness)
+	t.Cleanup(func() { onlineRemove(witness) })
+
+	pick := make([]byte, 10)
+	binary.LittleEndian.PutUint32(pick[0:4], 0x0001AC7B)
+	pick[4] = 0
+	binary.LittleEndian.PutUint32(pick[5:9], 0x015E011E)
+	pick[9] = 0x1A
+	handlePickup0F(c, pick)
+
+	if tombSnapshot() != 0 {
+		t.Errorf("整骨拾取后墓碑应移除，实际 %d 具", tombSnapshot())
+	}
+	if got := c.evState.Items[44155]; got != 1 {
+		t.Errorf("44155 应有 1 件，实际 %d", got)
+	}
+	if got := c.evState.Items[44156]; got != 1 {
+		t.Errorf("44156 应有 1 件，实际 %d", got)
+	}
+	if got := c.evState.Items[44330]; got != 2 {
+		t.Errorf("44330 同物品 2 件应都进包，实际 %d", got)
+	}
+	ok := framesByCmd(sock, cmdPickupOK10)
+	if len(ok) != 4 {
+		t.Fatalf("每件物品各回一帧 0x10，实际 %d 帧", len(ok))
+	}
+	seen := map[uint32]bool{}
+	for _, f := range ok {
+		id := binary.LittleEndian.Uint32(f[0:4])
+		if id&0xFFFF0000 == 0 {
+			t.Errorf("0x10 itemID 丢了墓碑高 16 位：%08X", id)
+		}
+		seen[id&0xFFFF] = true
+	}
+	if !seen[44155] || !seen[44156] || !seen[44330] {
+		t.Errorf("0x10 未覆盖全部物品：%v", seen)
+	}
+	if in := framesByCmd(sock, cmdItemIn77); len(in) != 4 {
+		t.Errorf("每件物品各补一帧 0x77，实际 %d", len(in))
+	}
+	if got := len(framesByCmd(witnessSock, cmdDropGone11)); got != 4 {
+		t.Errorf("旁观者应收 4 帧 0x11，实际 %d", got)
+	}
+	// 合计提示走 0x1A 左上角滚动讯息，不是 0x14 左中聊天栏。
+	if n := len(framesByCmd(sock, 0x14)); n != 0 {
+		t.Fatalf("合计提示不应发 0x14 聊天栏信息，实际 %d 帧", n)
+	}
+	msgs := framesByCmd(sock, cmdSysText1A)
+	if len(msgs) != 1 {
+		t.Fatalf("不再逐件发到账提示，应只有 1 条 0x1A 合计滚动提示，实际 %d", len(msgs))
+	}
+	if len(msgs[0]) == 0 || msgs[0][0] != sysTextPrefix {
+		t.Fatalf("0x1A 前缀应为 %#x，实际载荷 % X", sysTextPrefix, msgs[0])
+	}
+	want, err := jyproto.ToBig5(jyproto.SanitizeForBig5("共計獲得物品4件"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(msgs[0][1:], want) {
+		t.Errorf("合计提示 = %X，应为 % X", msgs[0][1:], want)
+	}
+}
+
+// TestPickupTombAllWithScatteredCoord 点被我们打散坐标的单件记录也整骨收走。
+// 真机 23:02:37：`2A AD 01 00 00 01 01 46 01` → 坐标 (257,326) 是逐件展示坐标，
+// 骨本体在 (249,323)；旧代码因此漏进单件分支，一件件点了 48 次。
+func TestPickupTombAllWithScatteredCoord(t *testing.T) {
+	dropTestTables(t)
+	resetTombstones()
+	t.Cleanup(resetTombstones)
+	c, sock := dropTestConn(t, 14, 42, 13100, map[int]int{})
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 13100, X: 249, Y: 323,
+		Items: []tombItem{
+			{ID: 44330, State: 200, X: 257, Y: 326, HasCoord: true},
+			{ID: 44330, State: 200, X: 258, Y: 326, HasCoord: true},
+			{ID: 44155, State: 200, X: 249, Y: 323, HasCoord: true},
+		},
+		Born: time.Now(), Permits: map[uint32]bool{},
+	})
+
+	pick := make([]byte, 10)
+	binary.LittleEndian.PutUint32(pick[0:4], 0x0001AD2A) // 44330 + 高16位墓碑标志
+	pick[4] = 0
+	binary.LittleEndian.PutUint32(pick[5:9], 0x01460101) // (257,326) 逐件坐标
+	pick[9] = 0x4E
+	handlePickup0F(c, pick)
+
+	if tombSnapshot() != 0 {
+		t.Errorf("逐件坐标点击也应整骨取空，剩余 %d 具", tombSnapshot())
+	}
+	if got := c.evState.Items[44330]; got != 2 {
+		t.Errorf("44330 应有 2 件，实际 %d", got)
+	}
+	if got := c.evState.Items[44155]; got != 1 {
+		t.Errorf("44155 应随整骨一起入包，实际 %d", got)
+	}
+	if got := len(framesByCmd(sock, cmdPickupOK10)); got != 3 {
+		t.Errorf("应有 3 帧 0x10，实际 %d", got)
+	}
+	if got := len(framesByCmd(sock, cmdItemIn77)); got != 3 {
+		t.Errorf("应有 3 帧 0x77，实际 %d", got)
+	}
+}
+
+// TestPickupTombAllSavesAbsoluteCounts 整骨拾取落库必须写累加后的绝对值。
+// 回归真机 23:03 后「重登材料变少、堆叠物消失」：旧代码把本次增量当绝对值写库。
+func TestPickupTombAllSavesAbsoluteCounts(t *testing.T) {
+	dropTestTables(t)
+	resetTombstones()
+	t.Cleanup(resetTombstones)
+
+	dir := t.TempDir()
+	st, err := jystore.Open(filepath.Join(dir, "jy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldStore := setup.store
+	setup.store = st
+	t.Cleanup(func() { setup.store = oldStore })
+
+	c, _ := dropTestConn(t, 15, 42, 13100, map[int]int{44330: 5})
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 13100, X: 249, Y: 323,
+		Items: []tombItem{
+			{ID: 44330, State: 200, X: 249, Y: 323, HasCoord: true},
+			{ID: 44330, State: 200, X: 250, Y: 324, HasCoord: true},
+			{ID: 44330, State: 200, X: 251, Y: 324, HasCoord: true},
+		},
+		Born: time.Now(), Permits: map[uint32]bool{},
+	})
+
+	pick := make([]byte, 10)
+	binary.LittleEndian.PutUint32(pick[0:4], 0x0001AD2A)
+	binary.LittleEndian.PutUint32(pick[5:9], 0x014301F9) // (249,323) 骨坐标
+	handlePickup0F(c, pick)
+
+	if got := c.evState.Items[44330]; got != 8 {
+		t.Fatalf("内存背包 44330 = %d，应为 5+3=8", got)
+	}
+	p, ok, err := st.Load(42)
+	if err != nil || !ok {
+		t.Fatalf("读回存档失败: ok=%v err=%v", ok, err)
+	}
+	if got := p.Items["44330"]; got != 8 {
+		t.Errorf("存档 44330 = %d，应为绝对值 8（不是本次增量 3）", got)
+	}
+}
+
 func TestPickup0FTenByteFrame(t *testing.T) {
 	dropTestTables(t)
 	c, sock := dropTestConn(t, 1, 1, 5000, map[int]int{44201: 1})

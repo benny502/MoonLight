@@ -283,7 +283,7 @@ func (c *Conn) farmHarvest(plot byte) {
 		// S→C 0x64：<u16 产物><u8 01><u8 08><u8 等级><u32 熟练度>
 		c.sendFarm64(product, 0x01, level, exp)
 		// 产物入包 + 落盘（私服 物品保存 + 0x64 帧）。
-		dur := loginItemDurability(uint32(product))
+		dur := c.itemDurability(uint32(product))
 		c.addItem(product, dur, 1)
 		c.log.Infof("[#%d] 农夫收获：种子 %d → 产物 %d（等级 %d 熟练度 %d）", c.id, seed, product, level, exp)
 		// 成功时**不立刻**复位 0x82：客户端会马上接着锄地，多发一个 00 会让图标闪一下。
@@ -305,7 +305,7 @@ func (c *Conn) farmHarvest(plot byte) {
 	// 30% 额外物品（私服 另外物品几率 = 30）。
 	if rand.Intn(100) < farmExtraItemRate {
 		extra := farmExtraItems[rand.Intn(len(farmExtraItems))]
-		dur := loginItemDurability(uint32(extra))
+		dur := c.itemDurability(uint32(extra))
 		if err := c.sendItemIn(extra, dur, 1, 1); err != nil {
 			c.log.Errorf("[#%d] 农夫额外物品入包失败: %v", c.id, err)
 		} else {
@@ -349,7 +349,7 @@ func (c *Conn) farmSkillGrow() {
 	}
 	level := c.evState.Attrs[attrFarmLevel]
 	exp := c.evState.Attrs[attrFarmExp]
-	wit := c.evState.Attrs["悟性"]
+	wit := effectiveAttr(c.evState, "悟性")
 	if wit <= 0 {
 		wit = 20
 	}
@@ -488,7 +488,7 @@ func (c *Conn) addItem(itemID uint16, dur byte, count int) {
 // removeItemFrames 发 count 帧 0x0B 把物品从客户端背包移除（私服 技能删除物品 的可见帧）。
 // 本服回收/卖出也用同一帧（见 recycle.go）。
 func (c *Conn) removeItemFrames(itemID uint16, count int) {
-	dura := loginItemDurability(uint32(itemID))
+	dura := c.itemDurability(uint32(itemID))
 	remove := make([]byte, 6)
 	binary.LittleEndian.PutUint16(remove[0:2], itemID)
 	remove[4] = dura

@@ -24,6 +24,7 @@ package main
 import (
 	"encoding/binary"
 	"sync/atomic"
+	"time"
 )
 
 // 上行命令字（C→S）。
@@ -322,6 +323,21 @@ func handleBattleStart30(c *Conn, args []byte) {
 		c.log.Errorf("[#%d] 0x30 进战斗长度异常 %d（需 ≥22），忽略", c.id, len(args))
 		return
 	}
+
+	// 自动练功面板的 0x30 控制帧带 F5 32：私服遇到 F5 直接跳过整条进战斗链路，
+	// 本服也必须早返回，否则关闭面板时会误回 0xD1/0x82 02/0xDD 导致客户端黑屏。
+	if isAutoPracticeControl30(args) {
+		if isAutoPracticeStop30(args) {
+			c.log.Infof("[#%d] 自动练功停止（0x30 args[18]=01 F5 32），不进战斗", c.id)
+			if cfg.AutoPracticeEnabled {
+				clearAutoPracticeBattleState(c, "面板停止")
+			}
+		} else {
+			c.log.Debugf("[#%d] 自动练功开始/续练控制帧（0x30 F5 32），不进战斗", c.id)
+		}
+		return
+	}
+
 	target := binary.LittleEndian.Uint32(args[0:4])
 
 	// 2026-12-02 20:09 官服抓包定案：服务端不屏蔽走路暗雷，
@@ -383,6 +399,8 @@ func handleBattleStart30(c *Conn, args []byte) {
 	c.battleMotionSeq = 0
 	c.battleEnemyHits = make(map[uint32]enemyHitState)
 	c.battleHitCursor = 0
+	// 自动练功防加速基准：点「開始練功」也是走 0x30 进战斗，从这一刻起算 7 秒。
+	c.autoPracticeAt = time.Now()
 	from6F := c.battleFrom6F
 	mapAtBattle := c.lastMap
 	c.mu.Unlock()
@@ -539,6 +557,12 @@ func handleBattleFleeF9(c *Conn, args []byte) {
 // 客户端 0xDF 只是过程上报（逆向分析-67 §4）。
 // 离场 0x7B 18 01 下发的是实时当前气血，别写死 58000。
 func handleBattleLeaveE5(c *Conn, args []byte) {
+	// 自动练功心跳：载荷只有 2 字节（F5 00，整帧 6 字节），与普通离场 0xE5
+	// （6 字节载荷）靠长度区分。开关关闭时退回旧的离场行为。
+	if isAutoPracticeE5(args) && cfg.AutoPracticeEnabled {
+		handleAutoPractice(c, args)
+		return
+	}
 	c.mu.Lock()
 	// 幂等：血空时服务端已主动收尾过，客户端随后那次 0xE5 直接忽略。
 	// 同一场四连/战败后续只走一次（进战时 battleLeaveDone 重置）。

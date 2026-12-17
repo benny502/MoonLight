@@ -243,6 +243,9 @@ func patchCharDataBackpack(payload []byte, st *jyevents.State, newAccount bool) 
 	entries := make([]charItemEntry, 0, len(stacks))
 	for _, s := range stacks {
 		dura := loginItemDurability(uint32(s.id))
+		if s.id == sleepBagItemID {
+			dura = clampByte(sleepBagUsesFromAttrs(st.Attrs))
+		}
 		for i := 0; i < s.count; i++ {
 			entries = append(entries, charItemEntry{ID: uint16(s.id), Dura: dura})
 		}

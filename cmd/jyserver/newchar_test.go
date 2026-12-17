@@ -7,29 +7,35 @@ import (
 	"jyserver/internal/jyproto"
 )
 
-// TestLoginReplyNewCharShape 核对新号 0x01 应答的结构与私服源码逐字节一致。
+func setSessionKeyForTest(t *testing.T, key byte) {
+	t.Helper()
+	old := setup.sessionKey
+	setup.sessionKey = key
+	t.Cleanup(func() { setup.sessionKey = old })
+}
+
+// TestLoginReplyNewCharShape 核对新号 0x01 应答的结构。
 //
-// 私服 `窗口1程序集.ecode:3745`：
-//
-//	F4 44 21 01 01 A2 BC 08 5F 0C 25 26 77 65 6E 21 65 6C 6F 72 2A 32 03 2E 2E 2E 17 12 15 14 12 13 15
-//
-// 去掉 4 字节包头后载荷 29 字节（0x21 = 33 = 4 + 29）。
+// 私服 `窗口1程序集.ecode:3745` 原帧前 4 字节是 A2 BC 08 5F；本服按目标 key 反解，
+// 默认 key=0x7D 得 A2 BC 28 37。其余字段仍照私服；载荷 29 字节。
 func TestLoginReplyNewCharShape(t *testing.T) {
+	setSessionKeyForTest(t, 0x7D)
+	reply := buildLoginReplyNewChar()
 	want := []byte{
-		0x01, 0xA2, 0xBC, 0x08, 0x5F,
+		0x01, 0xA2, 0xBC, 0x28, 0x37,
 		0x0C, 0x25, 0x26, 0x77, 0x65, 0x6E, 0x21, 0x65, 0x6C, 0x6F, 0x72, 0x2A, 0x32,
 		0x03, 0x2E, 0x2E, 0x2E,
 		0x17, 0x12, 0x15, 0x14, 0x12, 0x13, 0x15,
 	}
-	if !bytes.Equal(loginReplyNewChar, want) {
-		t.Fatalf("新号应答 = % X，应为 % X", loginReplyNewChar, want)
+	if !bytes.Equal(reply, want) {
+		t.Fatalf("新号应答 = % X，应为 % X", reply, want)
 	}
-	if len(loginReplyNewChar) != 29 {
-		t.Fatalf("新号应答 %d 字节，应为 29", len(loginReplyNewChar))
+	if len(reply) != 29 {
+		t.Fatalf("新号应答 %d 字节，应为 29", len(reply))
 	}
 
 	// 结构自检：01 + u32 + <len><数据> + <len><数据> + 七维 7 字节
-	p := loginReplyNewChar
+	p := reply
 	if p[0] != 0x01 {
 		t.Fatalf("首字节应为 01，实际 %02X", p[0])
 	}
@@ -54,6 +60,52 @@ func TestLoginReplyNewCharShape(t *testing.T) {
 	// 私服用三个点表示「还没有角色」，这是新号/老号的区分标志。
 	if string(title) != "..." {
 		t.Fatalf("外号段 = %q，应为 \"...\"", title)
+	}
+}
+
+// clientSessionKeyFromReply 独立复刻客户端换钥仿射，避免直接调用生产 helper 自证。
+// 实测样本：A2 BC 28 37→7D、11 22 33 44→BF、A2 BC 08 5F→34。
+func clientSessionKeyFromReply(reply []byte) int {
+	if len(reply) < 5 {
+		return -1
+	}
+	v := 199 + 138*int(reply[1]) + 307*int(reply[2]) + 93*int(reply[3]) + 78*int(reply[4])
+	return (v + 0xA3) % 0xD9
+}
+
+// TestRekeyBytesForEveryKey 任意 0..216 的目标 key 都必须能反解出 0x01 前 4 字节。
+func TestRekeyBytesForEveryKey(t *testing.T) {
+	for target := 0; target < 0xD9; target++ {
+		b := rekeyBytesForSessionKey(target)
+		reply := append([]byte{0x01}, b[:]...)
+		if got := clientSessionKeyFromReply(reply); got != target {
+			t.Fatalf("key %d 反解 = % X，客户端换到 0x%02X", target, b, got)
+		}
+	}
+}
+
+// TestLoginRepliesAgreeOnClientSessionKey 新号/老号应答必须换到同一个目标 key。
+// config=0 走自动识别，但仍发历史默认 key=0x7D；D9(=217) 表示目标 key 0。
+func TestLoginRepliesAgreeOnClientSessionKey(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  byte
+		want int
+	}{{0x00, 0x7D}, {0x7D, 0x7D}, {0x34, 0x34}, {0xD9, 0x00}} {
+		setSessionKeyForTest(t, tc.cfg)
+		replyNew := buildLoginReplyNewChar()
+		replyOld := buildLoginReplyExisting(
+			[]byte{0xA4, 0x70, 0xC2, 0xCE},
+			[]byte{0xA4, 0x70, 0xC2, 0xCE},
+			[7]byte{0x14, 0x12, 0x11, 0x17, 0x15, 0x13, 0x16},
+		)
+		for name, reply := range map[string][]byte{"new": replyNew, "old": replyOld} {
+			if got := clientSessionKeyFromReply(reply); got != tc.want {
+				t.Errorf("cfg=%02X %s 应答换钥 = 0x%02X，应为 0x%02X", tc.cfg, name, got, tc.want)
+			}
+		}
+		if !bytes.Equal(replyNew[:5], replyOld[:5]) {
+			t.Errorf("cfg=%02X 新号/老号前 4 字节不一致：% X vs % X", tc.cfg, replyNew[:5], replyOld[:5])
+		}
 	}
 }
 

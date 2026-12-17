@@ -43,6 +43,11 @@ const (
 	basicSkillHi = 0x1F50 // 8016，取不到
 )
 
+// readSkillID 是读书识字在武学系数/存档里的 ID。客户端不走 0xAA/0x70：
+// 登录时由 0x1E「基本状态」第 16 组（len-562）带等级/熟练度，消点回执走 0x68
+// 的专属代码 0xD903。若混进 0xAA 的 50 槽表会多出一行重复的「讀書識字」。
+const readSkillID = 8017
+
 // skillRow 是「已学武学表」里的一条。
 type skillRow struct {
 	ID    uint16
@@ -87,6 +92,10 @@ func splitSkillRows(
 ) (basics, advanced []skillRow, skipped []int) {
 	for id, lv := range skills {
 		if id <= 0 || id > 0xFFFF || lv < 0 {
+			continue
+		}
+		if id == readSkillID {
+			// 读书识字由 0x1E 第 16 组 / 0x68 0xD903 专属字段承载，不进 0xAA 进阶表。
 			continue
 		}
 		if valid != nil && !valid(id) {

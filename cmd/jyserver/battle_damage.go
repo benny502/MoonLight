@@ -200,18 +200,71 @@ func battleDamageDiff(atk, def int32, jitterPct int) int32 {
 
 // battleHitRoll 命中判定。ratePct 为命中率百分比；<=0 或 >=100 视为必中。
 //
-// ⚠️ 2026-12-07 起**主链路不再调用**（用户定案：不做闪避，全部按命中）。
-// 依据：私服源码 辅助.ecode「战斗打怪去血计算」(1538) 的 PVE 分支没有闪避 roll，
-// 闪避只存在于 PVP「PK扣血计算」(1830)，用被PK者.闪避（心法查表/250×心法级数）。
-// 没有可行的 PVE 闪避算法，所以不保留固定 62% 的假 roll。函数留着供以后接真实公式。
-//
-// 历史实测：一场战斗 45 次「我→敌」攻击上报，只有 28 次紧跟敌方掉血 ⇒ 62.2%，
-// 与玩家资料里「闪避是伤害之前的独立 roll，命中即免伤」吻合。
+// ⚠️ 主链路不调用：它原本是按固定命中率掷值的旧实现。2026-12-07 用户定案
+// 曾「不做闪避，全部按命中」；2026-12-17 起 PVE 闪避改由 tryPlayerDodge
+// 按有效机敏判定（见下方），本函数只留作通用百分比 roll 备用。
 func battleHitRoll(ratePct int) bool {
 	if ratePct <= 0 || ratePct >= 100 {
 		return true
 	}
 	return rand.Intn(100) < ratePct
+}
+
+// 玩家闪避判定（2026-12-17 用户定案：PVE 闪避上线）。
+//
+// 官服说明给出的定量入口只有两条：
+//   - 机敏越高，战斗中被攻击时回避成功率越高；
+//   - 闪躲纵跃（8013）每 10 级 +1 机敏。
+//
+// 因此闪避只认「有效机敏」这一个轴：闪躲纵跃通过每 10 级 +1 机敏
+// 间接生效，不在公式里再单独加等级项，避免双重计数。
+// 有效机敏 = 账本机敏（建角 + 装备）+ skillGrowthBonus（见 attr_growth.go）。
+//
+// 公式是工程拟合（L0，不是官服真帧定量）：每点有效机敏 +0.4% 闪避，
+// 上限 40%。新建角机敏约 18 → 7%；闪躲纵跃 150 级再 +15 → 典型区间 20%~30%。
+// 只作用于「怪打玩家」；玩家打怪保持必中（MOB 表回避/命中全表恒 100/1000，
+// 没有可用的怪物回避数据）。
+const (
+	battleDodgePerAgiFactor = 4  // 有效机敏 × 4 / 10 = 0.4% / 点（整数运算）
+	battleDodgeCapPct       = 40 // 闪避率上限（%）
+)
+
+// battleDodgeRollFn 默认取 rand.Intn；测试可替换成固定结果，避免随机性。
+var battleDodgeRollFn = rand.Intn
+
+// dodgePctFromAgility 把有效机敏换算成闪避率百分比（0..40）。
+func dodgePctFromAgility(agi int) int {
+	if agi <= 0 {
+		return 0
+	}
+	pct := agi * battleDodgePerAgiFactor / 10
+	if pct > battleDodgeCapPct {
+		pct = battleDodgeCapPct
+	}
+	return pct
+}
+
+// battleDodgeRatePct 返回玩家当前被攻击时的闪避率（%）。
+func (c *Conn) battleDodgeRatePct() int {
+	return dodgePctFromAgility(c.effectiveAttr("机敏"))
+}
+
+// tryPlayerDodge 掷一次玩家闪避。
+//
+// 闪避成立时：不扣血、不发 0xD8（没出现血条），发 `S→C 0xEF <玩家eid> 0x0A`
+// 让客户端冒「Miss」（docs/战斗机制.md §4.2）。返回 true 表示本次攻击被闪掉。
+func (c *Conn) tryPlayerDodge() bool {
+	agi := c.effectiveAttr("机敏")
+	pct := dodgePctFromAgility(agi)
+	if pct <= 0 || battleDodgeRollFn(100) >= pct {
+		return false
+	}
+	c.log.Infof("[#%d] 怪打玩家被闪避：有效机敏=%d → 闪避率 %d%%，本次不扣血并回 0xEF Miss",
+		c.id, agi, pct)
+	if err := c.send(cmdBattleFxEF, buildBattleFxEF(c.account, battleFxMiss)); err != nil {
+		c.log.Errorf("[#%d] 闪避回 0xEF Miss 失败: %v", c.id, err)
+	}
+	return true
 }
 
 // mobAttack / mobDefense 取 MOB 表的攻防；缺表时给实测兜底（不良少年 2/2）。

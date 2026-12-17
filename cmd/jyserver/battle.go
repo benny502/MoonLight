@@ -58,6 +58,16 @@ func handleUnitStateD7(c *Conn, args []byte) {
 	}
 	eid := binary.LittleEndian.Uint32(args[0:4])
 
+	// 自动练功面板的 0xD7 是 22B、type=0xA8（2026-12-16 真机日志：
+	// `CF 07 00 00 A8 00 16 0E 00…`，[6:10] 是武学 ID 3606 而不是招式编号），
+	// 私服要求 0xD7 元素数 > 30（载荷 > 26B）才处理，这帧直接忽略。
+	// 这里显式挡掉，避免它污染 battleSkillNo/battleSkillType。
+	if len(args) == 22 && args[4] == 0xA8 {
+		c.log.Debugf("[#%d] 0xD7 22B 自动练功面板上报（type=A8 武学=%d），忽略",
+			c.id, binary.LittleEndian.Uint32(args[6:10]))
+		return
+	}
+
 	// 记录玩家自己这一路的当前招式（逆向分析-74 §8.6 定案）。
 	// 0xD7 是「谁用什么招打谁」的上行帧：玩家和怪各发一路，客户端连怪的招也代报。
 	// 只对 eid == 自己账号的那一路记 T/W，免得把怪的秦氏劍法当成玩家的基础武功。
@@ -139,7 +149,10 @@ func handleAtkReportD8(c *Conn, args []byte) {
 	default:
 		// 怪物打我：伤害同样由服务端算（文档 72 §3.3）。
 		// MOB 表「不良少年」攻=2、玩家防=1 ⇒ 恒 1，与官服 32 次 −1 的实测完全一致。
-		c.sendCombatAck(c.mobHitDamage())
+		// 2026-12-17 起先判玩家闪避（有效机敏）；闪掉只回 0xEF Miss，不扣血也不发 0xD8。
+		if !c.tryPlayerDodge() {
+			c.sendCombatAck(c.mobHitDamage())
+		}
 	}
 	// 攻击扣精气神（默认全 0 = 不扣；规则未实测，见 config.ini [vitals]）
 	c.spendVitals(vitalsDelta{
@@ -571,7 +584,9 @@ func handleKillReportDF(c *Conn, args []byte) {
 	// 方向优先于目标解密：args[3] 是攻击者 eid 密文的最高字节，key<1e6 不影响它。
 	// 该判据与 0xD8 的 combatAckSide 同源，已由 9 条真帧零例外验证。
 	if side := combatAckSide(args); side == 0 {
-		c.sendCombatAck(c.mobHitDamage())
+		if !c.tryPlayerDodge() {
+			c.sendCombatAck(c.mobHitDamage())
+		}
 		return
 	} else if side < 0 {
 		c.log.Debugf("[#%d] 0xDF %dB 上报（真服不回包）", c.id, len(args))
@@ -682,7 +697,7 @@ func (c *Conn) battleUnitInRoster(eid uint32) bool {
 type battleHitResult struct {
 	HP, MaxHP int32
 	Dead      bool // 这一击**导致**死亡（尸体再挨打是 Dead=false）
-	Hit       bool // 命中（本项目 PVE 恒为 true，闪避未实现）
+	Hit       bool // 命中（玩家打怪恒 true；怪打玩家的闪避走 tryPlayerDodge）
 	Special   bool // 走的是特技链路
 	Crit      bool // 暴击触发
 	NoInner   bool // 内力不足，攻击被中断，未扣血

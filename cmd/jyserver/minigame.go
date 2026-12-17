@@ -151,4 +151,7 @@ func handleMiniGameReport6E(c *Conn, args []byte) {
 	} else {
 		c.log.Debugf("[#%d] 0x70 %s刷新：% X", c.id, name, p)
 	}
+
+	// 搏击格斗（8012）跨整十时 臂力 +1，补 0x7B 刷新七维面板。
+	c.maybeSendGrowthRefresh(int(skill), cur, level)
 }

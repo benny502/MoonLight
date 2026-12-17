@@ -251,6 +251,7 @@ func handleLearn5E(c *Conn, args []byte) {
 	masterID := uint32(args[0]) | uint32(args[1])<<8
 	skill := uint32(args[2]) | uint32(args[3])<<8
 	pts := int(uint16(args[4]) | uint16(args[5])<<8)
+	skill = normalizeLearnSkillID(skill)
 
 	tgt, terr := resolveLearnTarget(setup.masterSkills[masterID], c.lastMap, skill,
 		skillNameOf(skill), skillMaxLevelOf(skill))
@@ -321,7 +322,7 @@ func handleLearn5E(c *Conn, args []byte) {
 	// 0x68 末 2 字节回的是「当前精」，客户端拿它刷新面板。
 	// 早期当成固定 0xDB92，导致一消点面板精就变成 56210（上限仍是 260）。
 	jing := ja.Jing
-	p := buildSkill68(uint16(skill), uint16(next), uint32(expLeft), uint16(left),
+	p := buildSkill68(clientLearnSkillID(skill), uint16(next), uint32(expLeft), uint16(left),
 		uint16(clampInt(jing, 0, 0xFFFF)))
 	if err := c.send(0x68, p); err != nil {
 		c.log.Errorf("[#%d] 回 0x68 失败: %v", c.id, err)
@@ -363,6 +364,9 @@ func handleLearn5E(c *Conn, args []byte) {
 	c.saveSkill(int(skill), next)
 	c.saveAttrs(map[string]int{expKey: expLeft, attrStudyPoints: left})
 
+	// 基本功跨整十（9→10 / 19→20 …）时，对应的七维成长当场刷新面板。
+	c.maybeSendGrowthRefresh(int(skill), cur, next)
+
 	// 消点后**不重发**已学武功整表（0xAA/0x70）。
 	//
 	// 2026-12-04 曾在这里加过 sendSkillList()，动机是「同一会话内刚学的武功在
@@ -399,6 +403,31 @@ type learnTarget struct {
 	Taught     bool // 该武功是否列在这位师傅的授课清单里
 }
 
+// normalizeLearnSkillID 把客户端消点窗口上报的特殊技能代码归一到武学系数 ID。
+//
+// 客户端点「读书识字」时 0x5E 上报的是 0xD903（55555），不是 8017（0x1F51）。
+// 私服 `FUN_006ef0f0` 在 0x6f01xx 处同样先做 `if (skill == 0xd903) skill = 0x1f51;`
+// （见 逆向分析-30 / `_re/out/sf_xiaodian_FUN_006ef0f0.c:513`），否则会查不到这门武功。
+func normalizeLearnSkillID(skill uint32) uint32 {
+	if skill == 0xD903 {
+		return 8017
+	}
+	return skill
+}
+
+// clientLearnSkillID 是 normalizeLearnSkillID 的反向映射：内部武学 ID → 0x68 回执给客户端的技能代码。
+//
+// 客户端 0x68 处理器 FUN_007fff48 对 0xD903 有专属分支，写角色 +0x5E（等级 u16）
+// 与 +0x160（熟练度 u32）；属性栏/消点列表的固定「讀書識字」行就读这两个字段
+// （渲染代码在 0x851e63 附近，非 0 才显示）。若回 8017，客户端会把它当普通进阶
+// 武学写进 50 槽表，专属字段仍为 0，于是界面显示 0 级 0 熟练度（2026-12-17 真机）。
+func clientLearnSkillID(skill uint32) uint16 {
+	if skill == 8017 {
+		return 0xD903
+	}
+	return uint16(skill)
+}
+
 // resolveLearnTarget 判定「这次消点能不能投、最多投到几级」。
 //
 // 只校验三件事：师傅存在、师傅与玩家同图、能查到这门武功的等级上限。
@@ -417,8 +446,22 @@ func resolveLearnTarget(masters []masterSkill, playerMap uint16, skill uint32,
 		return learnTarget{}, errNoSuchMaster
 	}
 	t := learnTarget{MasterName: masters[0].MasterName, SkillName: skillName}
-	if m := masters[0].Map; m != 0 && playerMap != 0 && m != playerMap {
-		return t, errLearnWrongMap
+	// 同一师傅代码可能出现在多个城市（例：四城私塾的落第书生共用 39032），
+	// 任意一行地图与玩家当前地图相同即放行；全不匹配才拒绝。
+	if playerMap != 0 {
+		hasMap, matched := false, false
+		for i := range masters {
+			if m := masters[i].Map; m != 0 {
+				hasMap = true
+				if m == playerMap {
+					matched = true
+					break
+				}
+			}
+		}
+		if hasMap && !matched {
+			return t, errLearnWrongMap
+		}
 	}
 	for i := range masters {
 		if masters[i].SkillCode == skill {
@@ -478,9 +521,10 @@ func buildSkill68(skillID, level uint16, exp uint32, ptsLeft, jing uint16) []byt
 
 // basicSkillUpdate 是一次「基本:xxx:N」事件对某门基本武功的结算结果。
 type basicSkillUpdate struct {
-	ID    int
-	Level int
-	Exp   int
+	ID       int
+	OldLevel int
+	Level    int
+	Exp      int
 }
 
 // settleBasicSkillsLocked 把事件引擎记下的 basic 域变更换算成等级/剩余熟练度。
@@ -514,7 +558,7 @@ func (c *Conn) settleBasicSkillsLocked(st *jyevents.State, changes []jyevents.Ch
 		}
 		st.Skills[id] = level
 		st.Attrs[expKey] = left
-		updates = append(updates, basicSkillUpdate{ID: id, Level: level, Exp: left})
+		updates = append(updates, basicSkillUpdate{ID: id, OldLevel: cur, Level: level, Exp: left})
 		derived = append(derived,
 			jyevents.Change{Domain: "attr", Key: expKey, Val: left},
 			jyevents.Change{Domain: "basicskill", Key: itoa(id), Val: level},
@@ -534,6 +578,7 @@ func (c *Conn) sendBasicSkill68(updates []basicSkillUpdate) {
 			continue
 		}
 		c.log.Infof("[#%d] 事件基本武功 %d → 等级 %d 熟练度 %d（0x68）", c.id, u.ID, u.Level, u.Exp)
+		c.maybeSendGrowthRefresh(u.ID, u.OldLevel, u.Level)
 	}
 }
 
@@ -1256,7 +1301,7 @@ func (c *Conn) execClickEvent(mapID, pageID uint16) bool {
 			continue
 		}
 		itemID := uint16(id64)
-		dura := itemDurability(itemID)
+		dura := c.itemDurability(uint32(itemID))
 		if ch.Delta < 0 {
 			// ch.Val 是扣减后的值，扣减前持有 = Val - Delta。
 			// 事件可能扣得比持有多（如 -5 但只有 2 件），删除帧不能超过真实持有。
@@ -1436,29 +1481,29 @@ func handleLogin(c *Conn, args []byte) {
 		return
 	}
 	c.log.Infof("[#%d] 存档里没有角色 → 发新号应答，等客户端进摇点建角页", c.id)
-	if err := c.send(jyproto.CmdLogin, loginReplyNewChar); err != nil {
+	if err := c.send(jyproto.CmdLogin, buildLoginReplyNewChar()); err != nil {
 		c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
 	}
 	c.applyPresetSessionKey()
 }
 
-// applyPresetSessionKey 在 0x01 应答发出后把收发密钥切到预设值。
+// applyPresetSessionKey 在 0x01 应答发出后把收发密钥切到目标值。
 //
-// 客户端收到登录应答就会换键，换出来的值由应答里那 4 字节决定（见
-// servercfg.SessionKey 的注释）。应答本身必须用旧键 0x9F 发完才能切，
-// 所以调用点都在 c.send(CmdLogin, …) 之后。
+// buildLoginReplyNewChar / buildLoginReplyExisting 已按同一个目标 key 反解
+// 0x01 应答前 4 字节（见 newchar.go），所以这里可以直接切，不必 GuessKey。
+// 应答本身必须用旧键 0x9F 发完才能切，调用点都在 c.send(CmdLogin, …) 之后。
 //
-// 配 0（默认）时什么也不做，仍然走 serve() 里的 GuessKey 自动识别。
-// 配了但客户端实际换的不是这个值时也不会崩：GuessKey 先试 current，
-// 失败才扫 256 个值，只是多花一次搜索。
+// 配 0（默认）时服务端不预设，仍走 serve() 里的 GuessKey 自动识别；
+// 此时应答仍按历史默认 key=0x7D 构造。配 1..216 直接切到该值；
+// 配 D9(=217) 表示目标 key 0，其余按 mod 0xD9 归一，避免与客户端失步。
 func (c *Conn) applyPresetSessionKey() {
 	if setup.sessionKey == 0 {
 		return
 	}
-	c.keyIn = setup.sessionKey
-	c.keyOut = setup.sessionKey
-	c.log.Infof("[#%d] 会话密钥预设 0x%02X（0x01 应答 4 字节固定 → 客户端换键值恒定，不搜索）",
-		c.id, setup.sessionKey)
+	key := byte(int(setup.sessionKey) % 0xD9)
+	c.keyIn = key
+	c.keyOut = key
+	c.log.Infof("[#%d] 会话密钥预设 0x%02X（0x01 应答 4 字节由该值反解，不搜索）", c.id, key)
 }
 
 // handleReady 处理 cmd=0x19（客户端准备就绪）。// 真实服务端的顺序：收到 0x19 之后才开始下发角色数据与场景初始化。
@@ -1661,10 +1706,10 @@ func (c *Conn) sendCharData() {
 				attrPatch[k] = v
 			}
 		}
-		// 七维：建角时客户端摇出来的资质，存在存档里（见 newchar.go applyBuildChar）。
+		// 七维：建角资质（账本）+ 装备增减 + 基本功每 10 级成长，登录时写有效值。
 		for _, k := range jyproto.AttrNames {
-			if v, ok := st.Attrs[k]; ok {
-				attrPatch[k] = v
+			if _, ok := st.Attrs[k]; ok {
+				attrPatch[k] = effectiveAttr(st, k)
 			}
 		}
 		// 装备界面的「功/防」读 0x1E 里的武器强度/防具强度。私服登录包也是
@@ -1676,6 +1721,8 @@ func (c *Conn) sendCharData() {
 		if v, ok := st.Attrs[attrTotalArmorStrength]; ok {
 			attrPatch["防具强度"] = v
 		}
+		// 最大负重 = 60 + 5 × 有效臂力（官服规则 1 臂力=5 负重，见 attr_growth.go）。
+		attrPatch["最大负重"] = effectiveMaxLoad(st)
 		// 外观：头像/造型/生日/性别，同样是建角时存下来的。
 		// 不写这一段，客户端就按模板默认值显示成男角色（2026-12-08 实测问题）。
 		for _, k := range appearanceAttrKeys {
@@ -1736,6 +1783,13 @@ func (c *Conn) sendCharData() {
 	// 偏移按「当前包长 − 1413 模板长」动态补，兼容标记插入导致的前移。
 	if patched, err := patchCharDataTradeSkill(payload, st); err != nil {
 		c.log.Errorf("[#%d] 0x1E 写入交易之道失败: %v", c.id, err)
+	} else {
+		payload = patched
+	}
+	// 读书识字（基本状态第 16 组，len-562）：客户端固定「讀書識字」行读的是
+	// 角色 +0x5E/+0x160，不走 0xAA 进阶表；不写则重登后等级/熟练度显示 0。
+	if patched, err := patchCharDataReadSkill(payload, st); err != nil {
+		c.log.Errorf("[#%d] 0x1E 写入读书识字失败: %v", c.id, err)
 	} else {
 		payload = patched
 	}
@@ -1883,7 +1937,8 @@ func (c *Conn) sendDialogID(id uint16, tag string) {
 	c.log.Infof("[#%d] 发对话 0x7D（%s，id=%d，无选项）", c.id, tag, id)
 }
 
-// sendSysMsg 发一条系统讯息（0x14 副通道），自动做 Big5 规范化。
+// sendSysMsg 发一条系统讯息到左边中间聊天栏（0x14 sub=03，客户端显示「系统讯息：…」），
+// 自动做 Big5 规范化。⚠️ 要发左上角滚动提示请用 sendSysText（0x1A），别混。
 func (c *Conn) sendSysMsg(text string) {
 	_ = c.sendPossessionChange(jyproto.DialogSubSystem, text)
 }

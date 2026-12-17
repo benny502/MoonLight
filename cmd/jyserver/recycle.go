@@ -43,6 +43,11 @@ const (
 	// 0x1E 新布局（1413/1358/1428）里「基本状态 17×6」从 len-652 起，
 	// 交易之道是第 17 组，组头在 len-556。三份官服模板逐字节核对过。
 	tradeLifeSkillTailOff = 556
+
+	// 读书识字是「基本状态」第 16 组，紧挨在交易之道之前：len-562..len-556。
+	// 客户端 0x1E 解析把这组写进角色 +0x5E（等级 u16）/+0x160（熟练度 u32）
+	// （见 _re/out/1e_parse_u8.txt），属性栏与消点列表的「讀書識字」固定行就读它。
+	readLifeSkillTailOff = 562
 )
 
 // handleRecycle23 处理 C→S 0x99 23：卖物品给 NPC 并涨交易之道熟练度。
@@ -100,7 +105,7 @@ func handleRecycle23(c *Conn, args []byte) {
 	c.evState.Attrs["金钱"] = money
 
 	// 熟练度：悟性 × 倍率 × 件数。悟性取存档七维，缺字段时按 20 兜底。
-	wit := c.evState.Attrs["悟性"]
+	wit := effectiveAttr(c.evState, "悟性")
 	if wit <= 0 {
 		wit = 20
 	}
@@ -139,7 +144,7 @@ func handleRecycle23(c *Conn, args []byte) {
 
 	// 客户端背包里把卖掉的物品移走：私服 删除物品 发的就是这一帧。
 	// 原型 `F4 44 0A 0B <u32 id><u8 耐久><u8 1>`，耐久同样取装备表，不采信上行字节。
-	dura := loginItemDurability(itemID)
+	dura := c.itemDurability(uint32(itemID))
 	remove := make([]byte, 6)
 	binary.LittleEndian.PutUint16(remove[0:2], uint16(itemID))
 	remove[4] = dura
@@ -252,6 +257,32 @@ func clampTrade(v, lo, hi int) int {
 	return v
 }
 
+// patchCharDataReadSkill 把读书识字（存档键 8017）的等级/熟练度写进 0x1E 的
+// 「基本状态」第 16 组（len-562）。客户端 0x1E 解析会把它落到角色 +0x5E/+0x160，
+// 属性栏和消点窗口右侧列表的「讀書識字」行只读这两个字段。
+//
+// 同样必须在物品区插入（patchCharDataMarks 等）之后调用：按距包尾定位，
+// 中段物品区变长时这一组整体后移，距尾不变。
+func patchCharDataReadSkill(payload []byte, st *jyevents.State) ([]byte, error) {
+	if st == nil || len(st.Skills) == 0 {
+		return payload, nil
+	}
+	level := st.Skills[readSkillID]
+	exp := st.Attrs[skillExpKey(readSkillID)]
+	if level <= 0 && exp <= 0 {
+		return payload, nil
+	}
+	off := len(payload) - readLifeSkillTailOff
+	if off < 0 || off+6 > len(payload) {
+		// 模板变了就跳过这一项，绝不能让登录因为展示字段失败。
+		return payload, nil
+	}
+	out := append([]byte(nil), payload...)
+	binary.LittleEndian.PutUint16(out[off:off+2], uint16(clampTrade(level, 0, 0xFFFF)))
+	binary.LittleEndian.PutUint32(out[off+2:off+6], uint32(clampTrade(exp, 0, math.MaxInt32)))
+	return out, nil
+}
+
 // fmtSprintf 只是把 fmt.Sprintf 收在一个地方，避免上面那句长消息反复折行。
 func fmtSprintf(format string, args ...interface{}) string {
 	return fmt.Sprintf(format, args...)
@@ -343,7 +374,7 @@ func handleSell32(c *Conn, args []byte) {
 	price = money - c.moneyNow
 
 	// 熟练度：沿用卖 NPC 规则，悟性 × 倍率 × 件数。
-	wit := c.evState.Attrs["悟性"]
+	wit := effectiveAttr(c.evState, "悟性")
 	if wit <= 0 {
 		wit = 20
 	}

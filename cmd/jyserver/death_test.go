@@ -6,11 +6,15 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
+	"jyserver/internal/jyproto"
+	"jyserver/internal/jystore"
 )
 
 func TestBuildTombFrames(t *testing.T) {
@@ -76,6 +80,26 @@ func TestDefeatSkillDownSkipsBasicsAndTies(t *testing.T) {
 	if got := binary.LittleEndian.Uint16(frames[0][6:8]); got != 2 {
 		t.Errorf("0x70 等级 = %d", got)
 	}
+
+	// 左上角滚动提示（0x1A）必须点名掉级的那门武功，不是左中聊天栏 0x14。
+	if n := len(framesByCmd(c.sock.(*captureSock), 0x14)); n != 0 {
+		t.Errorf("掉级提示不应发 0x14 聊天栏信息，实际 %d 帧", n)
+	}
+	msgs := framesByCmd(c.sock.(*captureSock), cmdSysText1A)
+	if len(msgs) != 1 {
+		t.Fatalf("应发 1 帧 0x1A 滚动提示，实际 %d", len(msgs))
+	}
+	if len(msgs[0]) == 0 || msgs[0][0] != sysTextPrefix {
+		t.Errorf("0x1A 前缀应为 %#x，实际载荷 % X", sysTextPrefix, msgs[0])
+	}
+	want, err := jyproto.ToBig5(jyproto.SanitizeForBig5(
+		fmt.Sprintf("%s 等级下降 1 级", skillNameOf(1001))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(msgs[0][1:], want) {
+		t.Errorf("滚动提示文本 = %q，应为 %q", msgs[0][1:], want)
+	}
 }
 
 func TestDefeatSkillDownNoAdvanced(t *testing.T) {
@@ -89,6 +113,9 @@ func TestDefeatSkillDownNoAdvanced(t *testing.T) {
 	if len(framesByCmd(c.sock.(*captureSock), 0x70)) != 0 {
 		t.Fatal("不该发 0x70")
 	}
+	if n := len(framesByCmd(c.sock.(*captureSock), cmdSysText1A)); n != 0 {
+		t.Fatalf("没掉级不该发 0x1A 滚动提示，实际 %d 帧", n)
+	}
 }
 
 func TestFindTombItemPermissions(t *testing.T) {
@@ -101,21 +128,21 @@ func TestFindTombItemPermissions(t *testing.T) {
 		Permits: map[uint32]bool{99: true},
 	})
 
-	if _, _, ok := findTombItem(42, 44201, 1240, 484, 8105); !ok {
+	if findTombForPickup(42, 0x00010000|44201, 1240, 484, 8105) == nil {
 		t.Error("骨主本人应能捡")
 	}
-	if _, _, ok := findTombItem(99, 44201, 1240, 484, 8105); !ok {
+	if findTombForPickup(99, 0x00010000|44201, 1240, 484, 8105) == nil {
 		t.Error("被授权的账号应能捡")
 	}
-	if _, _, ok := findTombItem(77, 44201, 1240, 484, 8105); ok {
+	if findTombForPickup(77, 0x00010000|44201, 1240, 484, 8105) != nil {
 		t.Error("无授权外人不应能捡")
 	}
-	if _, _, ok := findTombItem(42, 44201, 1241, 484, 8105); ok {
-		t.Error("坐标不符不应命中")
+	if findTombForPickup(42, 0x00010000|44201, 900, 900, 8105) == nil {
+		t.Error("同图有该物品的骨应能兜底命中（统一整骨拾取不再要求坐标等于骨坐标）")
 	}
 
 	tombstones[0].Anonymous = true
-	if _, _, ok := findTombItem(77, 44201, 1240, 484, 8105); !ok {
+	if findTombForPickup(77, 0x00010000|44201, 1240, 484, 8105) == nil {
 		t.Error("无名骸骨应人人可捡")
 	}
 }
@@ -154,9 +181,9 @@ func TestTombDuplicatesGetDistinctCoords(t *testing.T) {
 	})
 
 	for i, it := range items {
-		_, idx, ok := findTombItem(42, it.ID, it.X, it.Y, 13016)
-		if !ok || idx != i {
-			t.Errorf("第 %d 件按坐标应命中下标 %d，得到 ok=%v idx=%d", i, i, ok, idx)
+		ix, iy := tombstones[0].itemCoord(it)
+		if !it.HasCoord || ix != it.X || iy != it.Y {
+			t.Errorf("第 %d 件按坐标应保持 (%d,%d)，得到 (%d,%d)", i, it.X, it.Y, ix, iy)
 		}
 	}
 }
@@ -293,6 +320,83 @@ func TestOnBattleDefeatIntegration(t *testing.T) {
 	}
 }
 
+// TestSubstituteDollWaivesDeathPenalty 背包有替身娃娃时死亡只扣 1 个娃娃：
+// 不掉装备/背包物品、不建墓碑、武功不掉级，但仍回记录点。
+func TestSubstituteDollWaivesDeathPenalty(t *testing.T) {
+	resetTombstones()
+	t.Cleanup(resetTombstones)
+	oldTables, oldStore := setup.tables, setup.store
+	setup.tables = nil
+	setup.store = nil
+	t.Cleanup(func() { setup.tables, setup.store = oldTables, oldStore })
+
+	sock := &captureSock{}
+	c := &Conn{
+		id: 7, log: &Logger{}, sock: sock, account: 42,
+		battleActive: true, battleMap: 13016, lastMap: 13016,
+		lastX: 100, lastY: 200, charName: []byte{0xA4, 0x40},
+	}
+	c.authed, c.entered = true, true
+	c.evState = jyevents.NewState()
+	d := defaultVitals()
+	c.evState.Attrs[kVitJing], c.evState.Attrs[kVitJingMax] = d.Jing, d.JingMax
+	c.evState.Attrs[kVitQi], c.evState.Attrs[kVitQiMax] = d.Qi, d.QiMax
+	c.evState.Attrs[kVitShen], c.evState.Attrs[kVitShenMax] = d.Shen, d.ShenMax
+	c.evState.Attrs[kVitNei], c.evState.Attrs[kVitNeiMax] = d.Nei, d.NeiMax
+	c.evState.Attrs[kVitFood], c.evState.Attrs[kVitFoodMax] = d.Food, d.FoodMax
+	c.evState.Attrs[kVitWater], c.evState.Attrs[kVitWaterMax] = d.Water, d.WaterMax
+	c.evState.Attrs[attrBirthMap] = 8105
+	c.evState.Attrs[kVitQi] = 0
+	c.evState.Attrs[itemEquipAttrKey(6)] = 44201
+	c.evState.Attrs[itemEquipDuraAttrKey(6)] = 200
+	c.evState.Items[substituteDollItemID] = 2
+	c.evState.Items[44201] = 3
+	c.evState.Skills[1001] = 4
+
+	witnessSock := &captureSock{}
+	witness := &Conn{id: 8, log: &Logger{}, sock: witnessSock, account: 77,
+		lastMap: 13016, authed: true, entered: true, evState: jyevents.NewState()}
+	onlineAdd(witness)
+	t.Cleanup(func() { onlineRemove(witness) })
+
+	c.markBattleDefeat(0)
+
+	if got := c.evState.Items[substituteDollItemID]; got != 1 {
+		t.Errorf("替身娃娃应只扣 1 个，剩 %d", got)
+	}
+	if got := c.evState.Items[44201]; got != 3 {
+		t.Errorf("背包物品不应掉骨，实际 %d", got)
+	}
+	if got := c.evState.Attrs[itemEquipAttrKey(6)]; got != 44201 {
+		t.Errorf("装备不应被卸下，实际 %d", got)
+	}
+	if got := c.evState.Skills[1001]; got != 4 {
+		t.Errorf("武功不应掉级，实际 %d", got)
+	}
+	if tombSnapshot() != 0 {
+		t.Errorf("有替身娃娃不应建墓碑，实际 %d 具", tombSnapshot())
+	}
+	if len(framesByCmd(witnessSock, cmdTombSceneAC)) != 0 || len(framesByCmd(witnessSock, cmdDropReq0D)) != 0 {
+		t.Error("旁观者不应收到任何掉骨广播")
+	}
+	if len(framesByCmd(sock, 0x70)) != 0 {
+		t.Error("不应发武功掉级 0x70")
+	}
+	dels := framesByCmd(sock, cmdItemDel6B)
+	if len(dels) != 1 || binary.LittleEndian.Uint16(dels[0][0:2]) != substituteDollItemID {
+		t.Errorf("应只发一帧替身娃娃删包 0x6B，实际 %X", dels)
+	}
+	if len(framesByCmd(sock, 0x14)) == 0 {
+		t.Error("应发替身娃娃生效的下方通知（0x14）")
+	}
+	if c.lastMap != 8105 {
+		t.Errorf("仍应回出生地图 8105，实际 %d", c.lastMap)
+	}
+	if len(framesByCmd(sock, cmdBattleResult81)) != 1 {
+		t.Error("离场四连仍应正常发生")
+	}
+}
+
 func TestAgeTombstones(t *testing.T) {
 	resetTombstones()
 	t.Cleanup(resetTombstones)
@@ -328,5 +432,308 @@ func TestAgeTombstones(t *testing.T) {
 	newFrames := framesByCmd(accA.sock.(*captureSock), cmdDropReq0D)
 	if len(newFrames) != 1 || binary.LittleEndian.Uint32(newFrames[0][0:4]) != 0 {
 		t.Errorf("应收账号 0 的 0x0D 无名骸骨帧，实际 %X", newFrames)
+	}
+}
+
+// soulRecallTestTables 给追魂令单测装最小装备表：查耐久用，不依赖真实 CSV。
+func soulRecallTestTables(t *testing.T) {
+	t.Helper()
+	old := setup.tables
+	t.Cleanup(func() { setup.tables = old })
+	setup.tables = &jydata.Tables{Equipment: map[uint32]*jydata.Equipment{
+		soulRecallCharmID: {ItemID: soulRecallCharmID, Name: "追魂令", Durability: 200},
+		44330:             {ItemID: 44330, Name: "材料", Durability: 200},
+	}}
+}
+
+// 用户 23:44:08 真帧：61 F8 00 00 C8 01 03 00 00 00 1A。
+func soulRecallArgs() []byte {
+	return []byte{0x61, 0xF8, 0x00, 0x00, 0xC8, 0x01, 0x03, 0x00, 0x00, 0x00, 0x1A}
+}
+
+func TestSoulRecallCharmRecallsOwnTombstone(t *testing.T) {
+	resetTombstones()
+	t.Cleanup(resetTombstones)
+	soulRecallTestTables(t)
+
+	st, err := jystore.Open(filepath.Join(t.TempDir(), "jy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldStore := setup.store
+	setup.store = st
+	t.Cleanup(func() { setup.store = oldStore })
+
+	c, sock := dropTestConn(t, 20, 42, 13100, map[int]int{
+		soulRecallCharmID: 2, 44330: 5,
+	})
+	onlineAdd(c)
+	t.Cleanup(func() { onlineRemove(c) })
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 13100, X: 249, Y: 323,
+		Items: []tombItem{
+			{ID: 44330, State: 200, X: 249, Y: 323, HasCoord: true},
+			{ID: 44330, State: 200, X: 250, Y: 324, HasCoord: true},
+			{ID: 44330, State: 200, X: 251, Y: 324, HasCoord: true},
+		},
+		Born: time.Now(), Permits: map[uint32]bool{},
+	})
+
+	handleUseItem(c, soulRecallArgs())
+
+	if tombSnapshot() != 0 {
+		t.Errorf("召回后骸骨应移除，实际 %d 具", tombSnapshot())
+	}
+	if got := c.evState.Items[soulRecallCharmID]; got != 1 {
+		t.Errorf("追魂令应只扣 1 个，剩 %d", got)
+	}
+	if got := c.evState.Items[44330]; got != 8 {
+		t.Errorf("背包 44330 应为 5+3=8，实际 %d", got)
+	}
+	p, ok, err := st.Load(42)
+	if err != nil || !ok {
+		t.Fatalf("读回存档失败: ok=%v err=%v", ok, err)
+	}
+	if got := p.Items["44330"]; got != 8 {
+		t.Errorf("存档 44330 应为绝对值 8，实际 %d", got)
+	}
+	if got := p.Items[fmt.Sprint(soulRecallCharmID)]; got != 1 {
+		t.Errorf("存档追魂令应为 1，实际 %d", got)
+	}
+
+	echo := framesByCmd(sock, cmdUseItem0B)
+	if len(echo) != 1 || !bytes.Equal(echo[0], soulRecallArgs()[:6]) {
+		t.Errorf("0x0B 应原样回声前 6 字节，实际 %X", echo)
+	}
+	if n := len(framesByCmd(sock, cmdPickupOK10)); n != 3 {
+		t.Errorf("骨上 3 件应各回一帧 0x10，实际 %d", n)
+	}
+	if n := len(framesByCmd(sock, cmdItemIn77)); n != 3 {
+		t.Errorf("骨上 3 件应各补一帧 0x77，实际 %d", n)
+	}
+	delAC := framesByCmd(sock, cmdTombSceneAC)
+	if len(delAC) != 1 || len(delAC[0]) < 6 || delAC[0][5] != 0 {
+		t.Errorf("应广播 0xAC 样式 0 删墓碑，实际 %X", delAC)
+	}
+	msgs := framesByCmd(sock, cmdSysText1A)
+	if len(msgs) == 0 {
+		t.Fatal("应发追魂令生效的 0x1A 滚动提示")
+	}
+	want, err := jyproto.ToBig5(jyproto.SanitizeForBig5("追魂令已將骸骨上的物品召回。"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(msgs[len(msgs)-1], want) {
+		t.Errorf("末条 0x1A = %q，应含 %q", msgs[len(msgs)-1], want)
+	}
+}
+
+func TestSoulRecallCharmRejectsInvalidTomb(t *testing.T) {
+	cases := []struct {
+		name     string
+		tomb     *tombstone
+		wantLeft int
+	}{
+		{"没有骸骨", nil, 0},
+		{"无名骸骨", &tombstone{Owner: 42, MapID: 13100, X: 1, Y: 2,
+			Items: []tombItem{{ID: 44330, State: 200}}, Born: time.Now(), Anonymous: true}, 1},
+		{"他人骸骨", &tombstone{Owner: 99, MapID: 13100, X: 1, Y: 2,
+			Items: []tombItem{{ID: 44330, State: 200}}, Born: time.Now()}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTombstones()
+			t.Cleanup(resetTombstones)
+			soulRecallTestTables(t)
+			oldStore := setup.store
+			setup.store = nil
+			t.Cleanup(func() { setup.store = oldStore })
+
+			c, sock := dropTestConn(t, 21, 42, 13100, map[int]int{
+				soulRecallCharmID: 1,
+			})
+			if tc.tomb != nil {
+				tombstones = append(tombstones, tc.tomb)
+			}
+
+			handleUseItem(c, soulRecallArgs())
+
+			if got := c.evState.Items[soulRecallCharmID]; got != 1 {
+				t.Errorf("失败时追魂令不应扣账，实际 %d", got)
+			}
+			if got := tombSnapshot(); got != tc.wantLeft {
+				t.Errorf("骸骨数量 = %d，应为 %d", got, tc.wantLeft)
+			}
+			if n := len(framesByCmd(sock, cmdPickupOK10)); n != 0 {
+				t.Errorf("失败时不应发 0x10，实际 %d", n)
+			}
+			if n := len(framesByCmd(sock, cmdTombSceneAC)); n != 0 {
+				t.Errorf("失败时不应删墓碑，实际 %d", n)
+			}
+			in := framesByCmd(sock, cmdItemIn77)
+			if len(in) != 1 {
+				t.Fatalf("客户端本地已消耗，失败时应补一帧 0x77 放回追魂令，实际 %d", len(in))
+			}
+			if got := binary.LittleEndian.Uint16(in[0][0:2]); got != soulRecallCharmID {
+				t.Errorf("放回的物品应为追魂令，实际 %d", got)
+			}
+			if len(framesByCmd(sock, cmdUseItem0B)) != 1 {
+				t.Error("应回一帧 0x0B 确认")
+			}
+		})
+	}
+}
+
+// tombExpiryTestConns 建两个在线同图连接（账号 11/12），并清空骨表。
+// 定时器在清空时被停表，用例结束再清一次，避免残留 AfterFunc 影响后续用例。
+func tombExpiryTestConns(t *testing.T) (*Conn, *Conn) {
+	t.Helper()
+	resetTombstones()
+	t.Cleanup(resetTombstones)
+	old := setup.tables
+	setup.tables = nil
+	t.Cleanup(func() { setup.tables = old })
+
+	accA, accB := &Conn{id: 21, log: &Logger{}, sock: &captureSock{}},
+		&Conn{id: 22, log: &Logger{}, sock: &captureSock{}}
+	for _, c := range []*Conn{accA, accB} {
+		c.authed, c.entered, c.lastMap = true, true, 8105
+		c.evState = jyevents.NewState()
+		onlineAdd(c)
+		t.Cleanup(func() { onlineRemove(c) })
+	}
+	return accA, accB
+}
+
+// 惰性判定：骨刚过期但定时器还没跑（Anonymous 仍为 false）时，
+// 非主人拾取入口应先把骨改判无名再判权限，并推 0x11 + 0x0D(账号 0)。
+func TestTombExpiryLazyOnPickup(t *testing.T) {
+	accA, _ := tombExpiryTestConns(t)
+	_ = accA
+	tombMu.Lock()
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 8105, X: 1240, Y: 484,
+		Items:   []tombItem{{ID: 44201, State: 200}},
+		Born:    time.Now().Add(-tombLifetime - time.Second),
+		Permits: map[uint32]bool{77: true},
+	})
+	tombMu.Unlock()
+
+	// 账号 99 既不是主人也没被授权：过期前捡不到，过期后应能定位到骨。
+	if got := findTombForPickup(99, 0x00010000|44201, 1240, 484, 8105); got == nil {
+		t.Fatal("已到期的骨应转为无名，任何人都能捡")
+	}
+	if !tombstones[0].Anonymous {
+		t.Fatal("读入口应先惰性改判无名")
+	}
+	if len(tombstones[0].Permits) != 0 {
+		t.Error("变无名后授权应清空")
+	}
+	if len(framesByCmd(accA.sock.(*captureSock), cmdDropGone11)) != 1 {
+		t.Error("惰性转无名也应广播 0x11 删旧主人记录")
+	}
+	newFrames := framesByCmd(accA.sock.(*captureSock), cmdDropReq0D)
+	if len(newFrames) != 1 || binary.LittleEndian.Uint32(newFrames[0][0:4]) != 0 {
+		t.Errorf("惰性转无名也应广播账号 0 的 0x0D，实际 %X", newFrames)
+	}
+}
+
+// 追魂令入口同样先惰性刷新：刚到期的骨不能再被追魂令认领。
+func TestTombExpiryLazyOnSoulRecall(t *testing.T) {
+	tombExpiryTestConns(t)
+	tombMu.Lock()
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 8105, X: 1240, Y: 484,
+		Items: []tombItem{{ID: 44201, State: 200}},
+		Born:  time.Now().Add(-tombLifetime - time.Second),
+	})
+	tombMu.Unlock()
+
+	if got := findOwnTombForRecall(42); got != nil {
+		t.Fatal("已过期的骨不该再被追魂令找到")
+	}
+	if !tombstones[0].Anonymous {
+		t.Fatal("追魂令入口应先惰性改判无名")
+	}
+}
+
+// 未到期的骨仍按有主处理，不能被别人捡，也不能被追魂令误判。
+func TestTombExpiryNotDueKeepsOwner(t *testing.T) {
+	tombExpiryTestConns(t)
+	tombMu.Lock()
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 8105, X: 1240, Y: 484,
+		Items: []tombItem{{ID: 44201, State: 200}},
+		Born:  time.Now().Add(-tombLifetime + time.Minute),
+	})
+	tombMu.Unlock()
+
+	if got := findTombForPickup(99, 0x00010000|44201, 1240, 484, 8105); got != nil {
+		t.Fatal("未到期的有主骨，未授权账号不该捡到")
+	}
+	if got := findOwnTombForRecall(42); got == nil {
+		t.Fatal("未到期的骨应能被追魂令找到")
+	}
+	if tombstones[0].Anonymous {
+		t.Fatal("未到期的骨不该被改判无名")
+	}
+}
+
+// 事件驱动：定时器只朝「最早到期的那具骨」排一次，到点自动转无名并重排。
+func TestScheduleTombExpiryFiresAtDueTime(t *testing.T) {
+	accA, _ := tombExpiryTestConns(t)
+	due := 120 * time.Millisecond
+	tombMu.Lock()
+	tombstones = append(tombstones,
+		&tombstone{
+			Owner: 42, MapID: 8105, X: 1240, Y: 484,
+			Items: []tombItem{{ID: 44201, State: 200}},
+			Born:  time.Now().Add(-tombLifetime + due),
+		},
+		&tombstone{ // 更晚到期的另一具骨，不该抢在它前面
+			Owner: 43, MapID: 8105, X: 1300, Y: 484,
+			Items: []tombItem{{ID: 44202, State: 200}},
+			Born:  time.Now(),
+		})
+	tombMu.Unlock()
+
+	scheduleTombExpiry()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tombMu.Lock()
+		first, second := tombstones[0].Anonymous, tombstones[1].Anonymous
+		tombMu.Unlock()
+		if first {
+			if second {
+				t.Fatal("只该转最早到期的那具骨，晚到期的骨不能提前转无名")
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tombstones[0].Anonymous {
+		t.Fatal("定时器到点后应自动转无名")
+	}
+	if len(framesByCmd(accA.sock.(*captureSock), cmdDropGone11)) != 1 {
+		t.Error("到点转无名应广播 0x11 删旧主人记录")
+	}
+}
+
+// 没有未匿名骨时不排表（tombTimer 为 nil），不留空转唤醒。
+func TestScheduleTombExpiryNoTimerWhenNothingPending(t *testing.T) {
+	tombExpiryTestConns(t)
+	tombMu.Lock()
+	tombstones = append(tombstones, &tombstone{
+		Owner: 42, MapID: 8105, X: 1240, Y: 484, Anonymous: true,
+		Born: time.Now(),
+	})
+	tombMu.Unlock()
+	scheduleTombExpiry()
+	tombTimerMu.Lock()
+	armed := tombTimer != nil
+	tombTimerMu.Unlock()
+	if armed {
+		t.Fatal("只剩已匿名骨时不该再排定时器")
 	}
 }

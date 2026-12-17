@@ -491,10 +491,10 @@ func tradeSettle(s *tradeSlot, by *Conn) {
 	// 可选：用 0x77 把收到的物品推给客户端（默认关，理由见文件头）。
 	if cfg.TradeSendItemFrames {
 		for _, it := range s.itemsA {
-			_ = bc.sendItemIn(uint16(it.ItemID), loginItemDurability(it.ItemID), 1, 0)
+			_ = bc.sendItemIn(uint16(it.ItemID), bc.itemDurability(it.ItemID), 1, 0)
 		}
 		for _, it := range s.itemsB {
-			_ = ac.sendItemIn(uint16(it.ItemID), loginItemDurability(it.ItemID), 1, 0)
+			_ = ac.sendItemIn(uint16(it.ItemID), ac.itemDurability(it.ItemID), 1, 0)
 		}
 	}
 

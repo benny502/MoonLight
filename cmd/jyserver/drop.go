@@ -285,7 +285,7 @@ func (c *Conn) sendBackpackOnLogin() {
 
 	sent := 0
 	for _, stack := range stacks {
-		dur := loginItemDurability(stack.id)
+		dur := c.itemDurability(stack.id)
 		for i := 0; i < stack.count; i++ {
 			if err := c.sendItemIn(uint16(stack.id), dur, 1, 0); err != nil {
 				c.log.Errorf("[#%d] 登录补发背包物品 %d 失败: %v", c.id, stack.id, err)
@@ -341,7 +341,7 @@ func (c *Conn) pickUp(itemID uint16, x, y byte, auto bool) {
 	jyid := c.account
 	c.mu.Unlock()
 
-	dura := itemDurability(itemID)
+	dura := c.itemDurability(uint32(itemID))
 	if err := c.sendItemIn(itemID, dura, 1, 1); err != nil {
 		c.log.Errorf("[#%d] 发 0x77 失败: %v", c.id, err)
 	}
@@ -375,7 +375,10 @@ func itemDurability(itemID uint16) byte {
 	return 1
 }
 
-// sendSysText 发 S→C 0x1A：系统栏文本（前缀 0x64 + Big5）。
+// sendSysText 发 S→C 0x1A：左上角滚动提示（滚动讯息），载荷 = 前缀 0x64 + Big5。
+//
+// ⚠️ 界面有三处信息栏，别混：左上角滚动 = 0x1A（本函数）；左边中间聊天栏 =
+// 0x14 sub=03（sendSysMsg）；右下角信息栏当前未确证通道、未使用。
 func (c *Conn) sendSysText(s string) {
 	// 事件表/师傅表的文本是简体（「金钱」），Big5 表只有繁体（「金錢」）。
 	// 这里必须先简→繁，否则整条 0x1A 系统提示会被丢弃（21:23 实测报错）。

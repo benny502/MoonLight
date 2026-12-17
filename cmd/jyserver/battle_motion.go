@@ -64,8 +64,11 @@ const (
 	// （另一档 10 是玩家自己）。私服在「空内力却用非基础武功」时发
 	// `0xEF <eid> 0x10` 并中断攻击（名门程序集.ecode:159 战斗扣内）。
 	battleFxEnemyState = 0x10
-	battleGridMin      = 4    // 四场真服 ack 的最小格坐标
-	battleGridMax      = 0x1B // 四场真服 ack 的最大格坐标 27
+	// battleFxMiss 是 0xEF 动作号 0x0A（值 1–19 / 70 这一支客户端都写「Miss」浮字，
+	// docs/战斗机制.md §4.2）。服务端掷出闪避时发这一帧，且不扣血、不发 0xD8。
+	battleFxMiss  = 0x0A
+	battleGridMin = 4    // 四场真服 ack 的最小格坐标
+	battleGridMax = 0x1B // 四场真服 ack 的最大格坐标 27
 )
 
 // battleGridRect 是本场合法战斗格矩形。

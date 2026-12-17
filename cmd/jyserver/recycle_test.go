@@ -256,6 +256,56 @@ func TestPatchCharDataTradeSkill(t *testing.T) {
 	}
 }
 
+// TestPatchCharDataReadSkillSkipsEmpty 没有读书识字数据时不动包。
+func TestPatchCharDataReadSkillSkipsEmpty(t *testing.T) {
+	payload := jyproto.CharTemplateNew()
+	out, err := patchCharDataReadSkill(payload, jyevents.NewState())
+	if err != nil {
+		t.Fatalf("空数据不应报错: %v", err)
+	}
+	if len(out) != len(payload) {
+		t.Fatalf("空数据改了包长：%d → %d", len(payload), len(out))
+	}
+}
+
+// TestPatchCharDataReadSkill 登录包基本状态第 16 组写入（len-562，紧挨交易之道前）。
+func TestPatchCharDataReadSkill(t *testing.T) {
+	payload := jyproto.CharTemplateNew()
+	if len(payload) != 1413 {
+		t.Fatalf("模板长度 %d，期望 1413", len(payload))
+	}
+	// 三个已知基本状态分组：第 17 组交易在 len-556，组后 len-550 是 0x0A；
+	// 第 16 组读书识字应紧挨其前，且模板里为 0。
+	if got := payload[len(payload)-readLifeSkillTailOff : len(payload)-readLifeSkillTailOff+6]; !bytes.Equal(got, []byte{0, 0, 0, 0, 0, 0}) {
+		t.Fatalf("模板第 16 组应为全 0，实际 % X", got)
+	}
+	if payload[len(payload)-readLifeSkillTailOff+6] != payload[len(payload)-tradeLifeSkillTailOff] {
+		t.Fatal("第 16 组与第 17 组位置不连续，尾偏移可能错了")
+	}
+
+	// 模拟标记插入：物品区每条记录 5 字节，插入 2 条后全包 +10，仍须按距尾定位。
+	inserted := make([]byte, len(payload)+10)
+	copy(inserted, payload[:charItemSlotStart])
+	copy(inserted[charItemSlotStart+10:], payload[charItemSlotStart:])
+	payload = inserted
+
+	st := jyevents.NewState()
+	st.Skills[readSkillID] = 22
+	st.Attrs[skillExpKey(readSkillID)] = 2521
+
+	out, err := patchCharDataReadSkill(payload, st)
+	if err != nil {
+		t.Fatalf("写入读书识字失败: %v", err)
+	}
+	off := len(out) - readLifeSkillTailOff
+	if got := binary.LittleEndian.Uint16(out[off : off+2]); got != 22 {
+		t.Fatalf("等级 = %d，期望 22", got)
+	}
+	if got := binary.LittleEndian.Uint32(out[off+2 : off+6]); got != 2521 {
+		t.Fatalf("熟练度 = %d，期望 2521", got)
+	}
+}
+
 // TestPatchCharDataTradeSkillSkipsEmpty 没有交易之道数据时不动包。
 func TestPatchCharDataTradeSkillSkipsEmpty(t *testing.T) {
 	payload := jyproto.CharTemplateNew()

@@ -168,7 +168,7 @@ func (c *Conn) gatherTake(kind byte) {
 	roll := gatherRoll()
 	item := gatherItem(kind, newLevel, roll)
 	if item != 0 {
-		dur := loginItemDurability(uint32(item))
+		dur := c.itemDurability(uint32(item))
 		c.addItem(item, dur, 1)
 	}
 	// S→C 0x64：<u16 物品><u8 01><u8 槽><u8 等级><u32 熟练度>。
@@ -185,7 +185,7 @@ func (c *Conn) vitWuxing() int {
 	if c.evState == nil {
 		return 20
 	}
-	w := c.evState.Attrs["悟性"]
+	w := effectiveAttr(c.evState, "悟性")
 	if w <= 0 {
 		return 20
 	}

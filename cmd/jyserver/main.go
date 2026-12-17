@@ -283,6 +283,9 @@ type Conn struct {
 	battleEnemyHits     map[uint32]enemyHitState // 0xD8 受击者句柄 → 敌人 eid/受击次数（每只独立计数）
 	battleHitCursor     int                      // 新句柄按名册顺序轮转分配 eid 的游标
 
+	// 自动练功（见 autopractice.go）：上次进战斗(0x30)或上次成功练功的时间，7 秒防加速基准。
+	autoPracticeAt time.Time
+
 	// 玩家最近一次 0xD7 上报的当前招式（见 battle.go / 逆向分析-74 §8.6）。
 	// 客户端每击都把「谁用什么招打谁」写进上行包，服务端直接取用，不按武器/灯笼猜。
 	//	[0:4] 攻击者 eid  [4] type(02基础/03门派绝技/AE内功)  [6:10] 招式编号=武学ID×100+式序
@@ -292,6 +295,7 @@ type Conn struct {
 	// 状态恢复（见 vitals.go / regen.go）
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）
 	vitTickN  int  // 定时器累计拍数（只用于日志降噪）
+	restKind  int  // 当前休息类型：0=无，1=客栈，2=睡袋（见 rest.go）
 
 	// 农夫种地（见 farm.go）：当前种下的种子 + 上次收获时间（防加速）。
 	farmSeed        uint16
@@ -361,6 +365,7 @@ var s2cSharedButHandled = map[byte]bool{
 	0xD5: true,
 	0xD8: true,
 	0xDC: true,
+	0xDD: true, // 官服开战帧 14B，客户端处理函数 FUN_00aa5137（文档 55 §12.1）；漏了会误报「无处理函数」
 	0xE4: true,
 	0xE6: true,
 	0xE8: true,
@@ -733,9 +738,9 @@ func main() {
 	// 登录成功的 0x01 应答不再用写死常量：新号/老号两条由 newchar.go 生成。
 	setup.replyFail, _ = parseHex("00 00")
 	setup.money = moneyDefault
-	// 登录换键后的会话密钥：0 = 自动识别（扫 256 个值）。
-	// 客户端每次收到 0x01 应答都会换键，而换出来的值只由应答里那 4 字节决定，
-	// 所以应答固定 ⇒ 密钥恒定。见 servercfg.SessionKey 的注释。
+	// 登录换键目标：0 = 自动识别；1..216 任意指定；D9=217 表示 key 0。
+	// newchar.go 会按该值反解 0x01 应答前 4 字节，客户端换到的就是它。
+	// 见 servercfg.SessionKey / newchar.go 的仿射公式。
 	setup.sessionKey = cfg.SessionKey
 
 	dir := dataDir()

@@ -402,7 +402,7 @@ func deleteWebItem(account uint32, itemID uint32, count int) (int, error) {
 		//
 		// 耐久用 itemDurability 与入包口径一致；发包在放锁后，避免持 c.mu 调 send。
 		if itemID <= 65535 {
-			dura := itemDurability(uint16(itemID))
+			dura := c.itemDurability(itemID)
 			for i := 0; i < removed; i++ {
 				if err := c.send(cmdItemDel6B, buildItemIn(uint16(itemID), dura, 1)); err != nil {
 					c.log.Errorf("[#%d] Web 删除 0x6B 发包失败 item=%d: %v", c.id, itemID, err)

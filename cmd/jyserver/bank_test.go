@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"jyserver/internal/jydata"
 	"jyserver/internal/jyevents"
 )
 
@@ -210,7 +211,8 @@ func TestHandleBankStoreItem(t *testing.T) {
 	}
 }
 
-// 取物品：钱庄减 1、背包加 1，回 0x27（11 字节无耐久尾）+ 0x77 入包。
+// 取物品：钱庄减 1、背包加 1，只回 0x27（11 字节无耐久尾）；
+// 客户端 0x27 handler 本地入包，服务端不能再发 0x77（否则多出一件）。
 func TestHandleBankTakeItem(t *testing.T) {
 	c, sock, done := bankTestConn(t, 500)
 	defer done()
@@ -235,8 +237,8 @@ func TestHandleBankTakeItem(t *testing.T) {
 	if frames[0][7] != 0xF4 || frames[0][8] != 0x01 {
 		t.Fatalf("取物品 0x27 现金字段应是 500，实际 % X", frames[0][7:11])
 	}
-	if len(framesByCmd(sock, 0x77)) != 1 {
-		t.Fatal("取物品应发 0x77 入包帧")
+	if len(framesByCmd(sock, 0x77)) != 0 {
+		t.Fatal("客户端 0x27 已本地入包，取物品不该再发 0x77")
 	}
 }
 
@@ -319,5 +321,50 @@ func TestBankQuery23List(t *testing.T) {
 	}
 	if got := binary.LittleEndian.Uint16(p[16:18]); got != 2 {
 		t.Fatalf("第二条数量应 2，实际 %d", got)
+	}
+}
+
+// 不可存放物品（装备表「存放」列为 0，对应客户端类别 4/5/8/12 与 0x64B204 硬编码 30 个 ID）：
+// 服务端自查拒绝，不扣保管费、不动背包/账本、不回 0x27，只回 0x1A 系统提示。
+func TestBankStoreItemBlockedByStoreColumn(t *testing.T) {
+	c, sock, done := bankTestConn(t, 500)
+	defer done()
+	old := setup.tables
+	setup.tables = &jydata.Tables{Equipment: map[uint32]*jydata.Equipment{
+		40049: {ItemID: 40049, Name: "溪山行旅图", Store: 0},
+		37474: {ItemID: 37474, Name: "权杖兑换券", Store: 1},
+	}}
+	defer func() { setup.tables = old }()
+
+	c.evState.Items[40049] = 2
+	frame := append([]byte(nil), officialBankStoreItemFrame...)
+	binary.LittleEndian.PutUint32(frame[1:5], 40049)
+	handleBankItem22(c, frame)
+
+	if c.evState.Items[40049] != 2 {
+		t.Fatalf("被拒后背包应仍 2 件，实际 %d", c.evState.Items[40049])
+	}
+	if got := c.evState.Attrs[bankItemAttr(40049)]; got != 0 {
+		t.Fatalf("被拒后钱庄账本应 0，实际 %d", got)
+	}
+	if c.moneyNow != 500 {
+		t.Fatalf("被拒后不应扣保管费，现金 %d", c.moneyNow)
+	}
+	if len(framesByCmd(sock, cmdBankItem27)) != 0 {
+		t.Fatal("被拒后不应回 0x27")
+	}
+	if len(framesByCmd(sock, cmdSysText1A)) != 1 {
+		t.Fatalf("被拒应回 1 帧 0x1A 提示，实际 %d", len(framesByCmd(sock, cmdSysText1A)))
+	}
+
+	// 同表里 Store=1 的物品仍可正常存入（回归）。
+	sock.frames = nil
+	c.evState.Items[37474] = 1
+	handleBankItem22(c, officialBankStoreItemFrame)
+	if len(framesByCmd(sock, cmdBankItem27)) != 1 {
+		t.Fatal("Store=1 的物品应正常存入并回 0x27")
+	}
+	if c.moneyNow != 480 {
+		t.Fatalf("正常存入应扣 20 保管费，现金 %d", c.moneyNow)
 	}
 }

@@ -259,5 +259,7 @@ func handleNeigong62(c *Conn, args []byte) {
 	if changed {
 		c.saveSkill(int(skill), next)
 		c.saveAttr(expKey, expLeft)
+		// 若揣着的内功正好是带成长的基本功，跨整十时同步刷新七维。
+		c.maybeSendGrowthRefresh(int(skill), cur, next)
 	}
 }

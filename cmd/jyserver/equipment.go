@@ -256,7 +256,7 @@ func itemEquipSevenAttrChanges(c *Conn, itemID uint32, sign int) map[string]int 
 // 压根没有「神上限」这个键（精气神单独存 vit.* 域），旧代码读成 0 后
 // 出现「脱装备神上限=8 / 穿减益装备跳回 308」的乱跳。
 func equipAttrSnapshotLocked(c *Conn) equipAttrSnapshot {
-	wisdom := c.evState.Attrs["悟性"]
+	wisdom := effectiveAttr(c.evState, "悟性")
 	// 当前装备贡献的悟性增量 = 已穿装备悟性列之和
 	var equipWisdom int
 	for pos := range itemEquipSlotNames {
@@ -273,12 +273,12 @@ func equipAttrSnapshotLocked(c *Conn) equipAttrSnapshot {
 		shenMax = 0
 	}
 	return equipAttrSnapshot{
-		Strength:     c.evState.Attrs["臂力"],
+		Strength:     effectiveAttr(c.evState, "臂力"),
 		Courage:      c.evState.Attrs["胆识"],
 		Wisdom:       wisdom,
 		Fortune:      c.evState.Attrs["富源"],
 		Constancy:    c.evState.Attrs["定力"],
-		Agility:      c.evState.Attrs["机敏"],
+		Agility:      effectiveAttr(c.evState, "机敏"),
 		ShenMax:      shenMax,
 		WeaponPow:    c.evState.Attrs[attrTotalWeaponStrength],
 		ArmorPow:     c.evState.Attrs[attrTotalArmorStrength],

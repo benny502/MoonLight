@@ -26,21 +26,53 @@ const (
 	cmdRollAck5A = 0x5A // S→C 摇属性结果：`03` + 七维 7 字节
 )
 
-// loginReplyNewChar 是私服「账号下还没有角色」时的 0x01 应答，逐字节照抄
-// `窗口1程序集.ecode:3745`：
+// 客户端换钥是关于 0x01 应答前 4 字节的严格仿射（受控实验定案）：
 //
-//	发送数据 (“F4 44 21 01 01 A2 BC 08 5F 0C 25 26 77 65 6E 21 65 6C 6F 72 2A 32
-//	          03 2E 2E 2E 17 12 15 14 12 13 15”, 取回客户)
+//	v   = 199 + 138*b0 + 307*b1 + 93*b2 + 78*b3
+//	key = (v + 0xA3) mod 0xD9
+//	    = (145 + 138*b0 + 90*b1 + 93*b2 + 78*b3) mod 217
 //
-// 结构（29 字节）= 01 结果 + u32 + <长度 0C><12B 会话令牌> + <长度 03>“...” + 七维。
-// 两段「长度+数据」是老号帧放名字/外号的位置；新号这里放令牌 + `...`。
+// 客户端不校验这 4 字节的语义，所以服务端可以按目标 key 反解它们。
+// 这里固定 b0..b2；78 在 mod 217 下的逆元是 64，b3 唯一落在 0..216。
+var loginRekeyPrefix = [3]byte{0xA2, 0xBC, 0x28}
+
+func clientKeyFromRekeyBytes(b [4]byte) int {
+	v := 199 + 138*int(b[0]) + 307*int(b[1]) + 93*int(b[2]) + 78*int(b[3])
+	return (v + 0xA3) % 0xD9
+}
+
+// rekeyBytesForSessionKey 按目标 key 生成 0x01 应答前 4 字节（key 可为 0..216）。
+// config 的 0 表示自动识别，由 buildLoginReply* 改用历史默认 key=0x7D。
+func rekeyBytesForSessionKey(key int) [4]byte {
+	target := ((key % 0xD9) + 0xD9) % 0xD9
+	var b [4]byte
+	copy(b[:], loginRekeyPrefix[:])
+	base := (145 + 138*int(b[0]) + 90*int(b[1]) + 93*int(b[2])) % 0xD9
+	b[3] = byte((64 * (target - base + 0xD9)) % 0xD9)
+	return b
+}
+
+// targetSessionKey 给应答生成用：config=0（自动识别）时仍发历史默认 key=0x7D，
+// 由 GuessKey 兜底；非零值（含 D9=217 表示 key 0）直接作为目标。
+func targetSessionKey() int {
+	if setup.sessionKey == 0 {
+		return 0x7D
+	}
+	return int(setup.sessionKey)
+}
+
+// buildLoginReplyNewChar 是「账号下还没有角色」时的 0x01 应答。
+// 结构照私服 `窗口1程序集.ecode:3745`（29 字节）= 01 结果 + u32
+// + <长度 0C><12B 会话令牌> + <长度 03>“...” + 七维；u32 由目标 key 反解。
 // 七维 `17 12 15 14 12 13 15` = [23 18 21 20 18 19 21]，和恰为 140。
-var loginReplyNewChar = []byte{
-	0x01,
-	0xA2, 0xBC, 0x08, 0x5F, // u32：私服自己的常量，客户端不校验
-	0x0C, 0x25, 0x26, 0x77, 0x65, 0x6E, 0x21, 0x65, 0x6C, 0x6F, 0x72, 0x2A, 0x32, // "%&wen!elor*2"
-	0x03, 0x2E, 0x2E, 0x2E, // "..."
-	0x17, 0x12, 0x15, 0x14, 0x12, 0x13, 0x15, // 七维
+func buildLoginReplyNewChar() []byte {
+	rk := rekeyBytesForSessionKey(targetSessionKey())
+	out := make([]byte, 0, 29)
+	out = append(out, 0x01, rk[0], rk[1], rk[2], rk[3])
+	out = append(out, 0x0C, 0x25, 0x26, 0x77, 0x65, 0x6E, 0x21, 0x65, 0x6C, 0x6F, 0x72, 0x2A, 0x32) // "%&wen!elor*2"
+	out = append(out, 0x03, 0x2E, 0x2E, 0x2E)                                                       // "..."
+	out = append(out, 0x17, 0x12, 0x15, 0x14, 0x12, 0x13, 0x15)                                     // 七维
+	return out
 }
 
 // buildLoginReplyExisting 拼老号的 0x01 应答。
@@ -60,9 +92,9 @@ func buildLoginReplyExisting(name, title []byte, attrs [7]byte) []byte {
 	if len(title) > 0xFF {
 		title = title[:0xFF]
 	}
+	rk := rekeyBytesForSessionKey(targetSessionKey())
 	out := make([]byte, 0, 1+4+1+len(name)+1+len(title)+7)
-	out = append(out, 0x01)
-	out = append(out, 0xA2, 0xBC, 0x28, 0x37)
+	out = append(out, 0x01, rk[0], rk[1], rk[2], rk[3])
 	out = append(out, byte(len(name)))
 	out = append(out, name...)
 	out = append(out, byte(len(title)))

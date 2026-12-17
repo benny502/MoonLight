@@ -143,7 +143,7 @@ func (c *Conn) sendShopSellList1B() {
 		}
 		entries = append(entries, itemRefreshEntry{
 			ItemID: stack.id,
-			Dura:   loginItemDurability(stack.id),
+			Dura:   c.itemDurability(stack.id),
 			Extra:  loginItemSellPrice(stack.id), // 卖出页读 rec+7..10 当卖出价
 		})
 	}
@@ -309,7 +309,7 @@ func handleBuy0A(c *Conn, args []byte) {
 		recs = append(recs, buyAckRec{ItemID: l.ID, Money: c.moneyNow})
 		refresh = append(refresh, itemRefreshEntry{
 			ItemID: l.ID,
-			Dura:   loginItemDurability(l.ID),
+			Dura:   c.itemDurabilityLocked(l.ID),
 			// 卖出页的「卖出」按钮读记录尾 4 字节当卖出价：写 0 时按钮不激活，
 			// 买完当场点卖出没反应（关窗重开走 0x09 发正确价才能卖）。
 			// 与 sendShopSellList1B / 官服卖出页同源，买完即可直接卖。

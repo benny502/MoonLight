@@ -2529,7 +2529,7 @@ func handleSynth1B(c *Conn, args []byte) {
 	}
 
 	if chance < ref {
-		dur := loginItemDurability(uint32(recipe.prod))
+		dur := c.itemDurability(uint32(recipe.prod))
 		c.addItem(recipe.prod, dur, 1)
 		c.sendGather64Result(recipe.skill, recipe.prod, 0x01, level, exp)
 		c.log.Infof("[#%d] 合成 %s 成功：roll=%d 几率=%d 基准=%d → 产物 %d（%s %d 级 %d）",
@@ -2550,7 +2550,7 @@ func handleSynth1B(c *Conn, args []byte) {
 // 合成私服明确走 0x6B（`合成技能删除物品` 与 `辅助.ecode` 的通用 `技能删除物品`
 // 不是同一个子程序——后者发帧那行是注释掉的，只改服务端记账）。
 func (c *Conn) sendItemDel6B(itemID uint16, count int) {
-	dura := loginItemDurability(uint32(itemID))
+	dura := c.itemDurability(uint32(itemID))
 	p := buildItemIn(itemID, dura, 1)
 	for i := 0; i < count; i++ {
 		if err := c.send(cmdItemDel6B, p); err != nil {

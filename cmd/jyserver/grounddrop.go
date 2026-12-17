@@ -104,6 +104,7 @@ package main
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sync"
 
 	"jyserver/internal/jyevents"
@@ -284,6 +285,65 @@ func handleDrop0D(c *Conn, args []byte) {
 		c.id, itemID, state, coord, mp, sent, dropNotifySelf, total, left)
 }
 
+// pickupTombAll 一次把整具白骨的所有物品收进背包。
+//
+// 仿真服真机（2026-12-16 22:48，截图「共計獲得物品23件」）+ 官服《死亡教學》
+// 「若拾骨之玩家無法負荷骸骨上的裝備物品…」都说明：捡骨是**整骨一次搬走**，
+// 不是玩家逐件点击。旧实现照私服地面物品 `扔物品.ecode` 一件一取，与官服不符。
+//
+// 回包口径：骨上每件物品各一帧 0x10（客户端靠它删掉墓碑管理器里的每条记录）
+// 和一帧 0x11 广播；入包逐件 0x77（与已验证的单件拾取一致），账本聚合后一次落盘；
+// 全部结束后只发一条合计 0x14 滚动通知，不逐件发到账提示。
+func (c *Conn) pickupTombAll(t *tombstone, state byte) {
+	tombMu.Lock()
+	items := append([]tombItem(nil), t.Items...)
+	tombMu.Unlock()
+	if len(items) == 0 {
+		return
+	}
+	removeTombstone(t) // 内存表 + 库行一起清掉
+
+	owner, mapID := t.Owner, t.MapID
+	counts := make(map[int]int, len(items))
+	for _, it := range items {
+		ix, iy := t.itemCoord(it)
+		// 0x10 必须保留墓碑高 16 位，否则客户端不会从墓碑管理器删记录。
+		if err := c.send(cmdPickupOK10, buildPickupOK(0x00010000|it.ID, state, tombCoord(ix, iy))); err != nil {
+			c.log.Errorf("[#%d] 整骨拾取回 0x10 失败: %v", c.id, err)
+		}
+		broadcastMap(cmdDropGone11,
+			buildTombItemFrame(cmdDropGone11, owner, it.ID, it.State, ix, iy), mapID, nil)
+		if err := c.sendItemIn(uint16(it.ID), it.State, 1, 0); err != nil {
+			c.log.Errorf("[#%d] 整骨拾取补发 0x77 失败: %v", c.id, err)
+		}
+		counts[int(it.ID)]++
+	}
+
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	for id, n := range counts {
+		c.evState.Items[id] += n
+	}
+	// saveItems 写的是**绝对值**（intKVChanges 把值原样 Upsert，<=0 才是删除）。
+	// 之前这里误传了本次增量 counts，导致重登后堆叠物品只剩「这次捡到的件数」，
+	// 真机表现为材料变少、堆叠物消失。必须把累加后的账本值写回去。
+	saved := make(map[int]int, len(counts))
+	for id := range counts {
+		saved[id] = c.evState.Items[id]
+	}
+	c.mu.Unlock()
+	c.saveItems(saved)
+
+	// 拾骨不逐件发到账提示（会刷屏），只在全部结束后发一条合计滚动提示（0x1A 左上角滚动讯息）。
+	if len(items) > 1 {
+		c.sendSysText(fmt.Sprintf("共計獲得物品%d件", len(items)))
+	}
+	c.log.Infof("[#%d] 整骨拾取：骨主=%d 地图=%d (%d,%d)，共 %d 件 %d 类",
+		c.id, owner, mapID, t.X, t.Y, len(items), len(counts))
+}
+
 // handlePickup0F 处理 C→S 0x0F：对应私服 `捡取丢弃物品`。
 func handlePickup0F(c *Conn, args []byte) {
 	itemID, state, coord, ok := parseDropPayload(args)
@@ -317,42 +377,15 @@ func handlePickup0F(c *Conn, args []byte) {
 
 	if idx < 0 {
 		// 墓碑物品：客户端点白骨上的东西发的也是 0x0F（与地面物品同一帧），
-		// 只是坐标低/高 16 位是墓碑的 x/y。见 death.go 的协议说明。
+		// 只是坐标低/高 16 位是墓碑的 x/y，itemID 高 16 位 = 1 是墓碑标志。
+		// 官服/仿真服对这帧是整骨一次收走（真机 23 件一次拾取），统一走 pickupTombAll；
+		// 不再保留按 itemID 逐件匹配的单件捡骨兜底。
 		x, y := uint16(coord), uint16(coord>>16)
-		t, ti, onBone := findTombItem(acc, itemID, x, y, mp)
-		if onBone {
-			it := takeTombItem(t, ti)
-			// 0x10 必须把客户端 0x0F 的 itemID / 状态原样回显（地面拾取就是这样），
-			// 尤其 itemID 高 16 位的「墓碑物品」标志不能丢：客户端 FUN_006614f0
-			// 靠它决定从墓碑物品管理器（0x8285b8）而不是地面物品管理器删除记录。
-			// 旧代码回 it.ID（高 16 位 = 0），服务端记了账但客户端背包不刷新 ⇒「捡不起来」。
-			if err := c.send(cmdPickupOK10, buildPickupOK(itemID, state, coord)); err != nil {
-				c.log.Errorf("[#%d] 捡骨回 0x10 失败: %v", c.id, err)
+		if itemID&0xFFFF0000 != 0 {
+			if t := findTombForPickup(acc, itemID, x, y, mp); t != nil {
+				c.pickupTombAll(t, state)
+				return
 			}
-			// 0x11 删的是别人屏幕上那一条记录：坐标必须与建骨时下发的逐件坐标一致，
-			// 否则同物品多件时客户端删不掉对应记录。
-			ix, iy := t.itemCoord(it)
-			broadcastMap(cmdDropGone11,
-				buildTombItemFrame(cmdDropGone11, t.Owner, it.ID, it.State, ix, iy),
-				t.MapID, nil)
-			c.mu.Lock()
-			if c.evState == nil {
-				c.evState = jyevents.NewState()
-			}
-			c.evState.Items[int(it.ID)]++
-			got := c.evState.Items[int(it.ID)]
-			c.mu.Unlock()
-			c.saveItem(int(it.ID), got)
-			// 墓碑物品是重登后才从 0x0D 建出来的，客户端本地没有「刚丢的」乐观副本，
-			// 只发 0x10（删骨骼记录）不会把东西放进背包 UI —— 必须补一帧 0x77 入包。
-			// 账本上面已经加过，stateDelta=0：只发帧，绝不能再加一遍。
-			if err := c.sendItemIn(uint16(it.ID), it.State, 1, 0); err != nil {
-				c.log.Errorf("[#%d] 捡骨补发 0x77 入包失败: %v", c.id, err)
-			}
-			c.sendItemGainMsg(uint16(it.ID), 1) // 到账提示，和 Web 派发口径一致
-			c.log.Infof("[#%d] 捡骨：item=%d 骨主=%d 地图=%d (%d,%d)，背包共 %d",
-				c.id, it.ID, t.Owner, t.MapID, t.X, t.Y, got)
-			return
 		}
 		// 私服匹配不到就什么都不发（整段没有 else 分支）。
 		c.log.Infof("[#%d] 拾取未命中：item=%d 坐标=0x%08X 地图=%d（地面表/白骨表里都没有这一条）",

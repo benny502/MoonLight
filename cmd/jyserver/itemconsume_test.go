@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"testing"
 
 	"jyserver/internal/jydata"
@@ -171,5 +172,191 @@ func TestFindConsumableEquipmentIDSkipsNonConsumable(t *testing.T) {
 	}
 	if name != "天王保命丹(绑)" {
 		t.Fatalf("物品名 = %q", name)
+	}
+}
+
+// TestMemoryBookRequiresFullStudyPoints 学点未满 65200 时拒绝使用记忆天书(空)。
+func TestMemoryBookRequiresFullStudyPoints(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	cfg = defaultServerConfig()
+	cfg.ItemUseCheck = false
+	setup.tables = jydata.NewTables()
+	setup.tables.Equipment[memoryBookEmptyID] = &jydata.Equipment{
+		ItemID: memoryBookEmptyID, Type2: 235, Name: "记忆天书(空)", Durability: 200,
+	}
+	setup.tables.Equipment[memoryBookFullID] = &jydata.Equipment{
+		ItemID: memoryBookFullID, Type2: 235, Name: "记忆天书(满)", Durability: 200,
+	}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Items[memoryBookEmptyID] = 1
+	c.evState.Attrs[attrStudyPoints] = studyPointsCap - 1
+
+	args := []byte{0x45, 0xE3, 0x00, 0x00, 0xC8, 0x01, 0x01, 0x00, 0x00, 0x00, 0x4E}
+	handleUseItem(c, args)
+
+	if got := c.evState.Items[memoryBookEmptyID]; got != 1 {
+		t.Fatalf("学点未满时不该消耗空天书，实际 %d", got)
+	}
+	if got := c.evState.Items[memoryBookFullID]; got != 0 {
+		t.Fatalf("学点未满时不该发满天书，实际 %d", got)
+	}
+	if got := c.evState.Attrs[attrStudyPoints]; got != studyPointsCap-1 {
+		t.Fatalf("学点不应变化，实际 %d", got)
+	}
+	if n := len(framesByCmd(sock, cmdUseItem0B)); n != 0 {
+		t.Fatalf("被拒时不该回 0x0B，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdItemIn77)); n != 0 {
+		t.Fatalf("客户端不会扣除，被拒时不该补发 0x77，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdAttr7B)); n != 0 {
+		t.Fatalf("客户端不会扣除，被拒时不该补发 0x7B，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdAccount)); n == 0 {
+		t.Fatalf("被拒时应下发系统提示")
+	}
+}
+
+// TestMemoryBookConvertsAndResetsStudyPoints 学点满 65200：空天书消失、满天书入包、学点清零。
+func TestMemoryBookConvertsAndResetsStudyPoints(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	cfg = defaultServerConfig()
+	cfg.ItemUseCheck = false
+	setup.tables = jydata.NewTables()
+	setup.tables.Equipment[memoryBookEmptyID] = &jydata.Equipment{
+		ItemID: memoryBookEmptyID, Type2: 235, Name: "记忆天书(空)", Durability: 200,
+	}
+	setup.tables.Equipment[memoryBookFullID] = &jydata.Equipment{
+		ItemID: memoryBookFullID, Type2: 235, Name: "记忆天书(满)", Durability: 200,
+	}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Items[memoryBookEmptyID] = 1
+	c.evState.Attrs[attrStudyPoints] = studyPointsCap
+
+	args := []byte{0x45, 0xE3, 0x00, 0x00, 0xC8, 0x01, 0x01, 0x00, 0x00, 0x00, 0x4E}
+	handleUseItem(c, args)
+
+	if got := c.evState.Items[memoryBookEmptyID]; got != 0 {
+		t.Fatalf("空天书应被消耗，实际 %d", got)
+	}
+	if got := c.evState.Items[memoryBookFullID]; got != 1 {
+		t.Fatalf("应获得 1 本记忆天书(满)，实际 %d", got)
+	}
+	if got := c.evState.Attrs[attrStudyPoints]; got != 0 {
+		t.Fatalf("学点应清零，实际 %d", got)
+	}
+
+	// 客户端已本地扣掉空天书与学点，服务端只记账，不再发 0x0B/0x7B。
+	if got := framesByCmd(sock, cmdUseItem0B); len(got) != 0 {
+		t.Fatalf("不该回 0x0B 删除帧，得到 % X", got)
+	}
+	wantIn := []byte{0x46, 0xE3, 0x00, 0x00, 0xC8, 0x01} // 58182=0xE346，耐久 200
+	if got := framesByCmd(sock, cmdItemIn77); len(got) != 1 || !bytes.Equal(got[0], wantIn) {
+		t.Fatalf("0x77 应为 % X，得到 % X", wantIn, got)
+	}
+	if got := framesByCmd(sock, cmdAttr7B); len(got) != 0 {
+		t.Fatalf("客户端已本地扣学点，不该再发 0x7B，得到 % X", got)
+	}
+	if got := framesByCmd(sock, cmdItemRefresh1B); len(got) != 0 {
+		t.Fatalf("不是新获得物品，不该发 0x1B 新物品标记，得到 % X", got)
+	}
+	if n := len(framesByCmd(sock, cmdAccount)); n != 0 {
+		t.Fatalf("不是新获得物品，不该发 0x14 系统通知，实际 %d 帧", n)
+	}
+}
+
+// TestMemoryBookFullRequiresZeroStudyPoints 学点不为 0 时拒绝取出记忆天书(满)。
+func TestMemoryBookFullRequiresZeroStudyPoints(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	cfg = defaultServerConfig()
+	cfg.ItemUseCheck = false
+	setup.tables = jydata.NewTables()
+	setup.tables.Equipment[memoryBookFullID] = &jydata.Equipment{
+		ItemID: memoryBookFullID, Type2: 235, Name: "记忆天书(满)", Durability: 200,
+	}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Items[memoryBookFullID] = 1
+	c.evState.Attrs[attrStudyPoints] = 1
+
+	args := []byte{0x46, 0xE3, 0x00, 0x00, 0xC8, 0x01, 0x09, 0x00, 0x00, 0x00, 0x02}
+	handleUseItem(c, args)
+
+	if got := c.evState.Items[memoryBookFullID]; got != 1 {
+		t.Fatalf("学点不为 0 时不该消耗满天书，实际 %d", got)
+	}
+	if got := c.evState.Attrs[attrStudyPoints]; got != 1 {
+		t.Fatalf("学点不应变化，实际 %d", got)
+	}
+	if n := len(framesByCmd(sock, cmdUseItem0B)); n != 0 {
+		t.Fatalf("被拒时不该回 0x0B，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdItemIn77)); n != 0 {
+		t.Fatalf("被拒时不该发 0x77，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdAttr7B)); n != 0 {
+		t.Fatalf("被拒时不该发 0x7B，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdAccount)); n == 0 {
+		t.Fatalf("被拒时应发 0x14 系统提示，实际 0 帧")
+	}
+}
+
+// TestMemoryBookFullWithdrawsStudyPoints 学点为 0：满天书消耗、学点补满 65200、不补发空天书。
+func TestMemoryBookFullWithdrawsStudyPoints(t *testing.T) {
+	oldCfg, oldTables := cfg, setup.tables
+	defer func() { cfg, setup.tables = oldCfg, oldTables }()
+	cfg = defaultServerConfig()
+	cfg.ItemUseCheck = false
+	setup.tables = jydata.NewTables()
+	setup.tables.Equipment[memoryBookFullID] = &jydata.Equipment{
+		ItemID: memoryBookFullID, Type2: 235, Name: "记忆天书(满)", Durability: 200,
+	}
+
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Items[memoryBookFullID] = 1
+	c.evState.Attrs[attrStudyPoints] = 0
+
+	args := []byte{0x46, 0xE3, 0x00, 0x00, 0xC8, 0x01, 0x09, 0x00, 0x00, 0x00, 0x02}
+	handleUseItem(c, args)
+
+	if got := c.evState.Items[memoryBookFullID]; got != 0 {
+		t.Fatalf("满天书应被消耗，实际 %d", got)
+	}
+	if got := c.evState.Items[memoryBookEmptyID]; got != 0 {
+		t.Fatalf("不该补发空天书，实际 %d", got)
+	}
+	if got := c.evState.Attrs[attrStudyPoints]; got != studyPointsCap {
+		t.Fatalf("学点应恢复上限 %d，实际 %d", studyPointsCap, got)
+	}
+
+	// 客户端已本地扣满天书、补学点，服务端只记账，不下发任何帧。
+	if n := len(framesByCmd(sock, cmdUseItem0B)); n != 0 {
+		t.Fatalf("不该回 0x0B，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdItemIn77)); n != 0 {
+		t.Fatalf("不该发 0x77，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdAttr7B)); n != 0 {
+		t.Fatalf("客户端已本地补学点，不该发 0x7B，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdItemRefresh1B)); n != 0 {
+		t.Fatalf("不该发 0x1B，实际 %d 帧", n)
+	}
+	if n := len(framesByCmd(sock, cmdAccount)); n != 0 {
+		t.Fatalf("不该发 0x14 系统通知，实际 %d 帧", n)
 	}
 }

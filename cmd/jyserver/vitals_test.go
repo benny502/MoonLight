@@ -334,3 +334,147 @@ func TestLearnCapsResendWithoutLevelUp(t *testing.T) {
 		t.Fatalf("未升级上限不该变，得到 %+v", v)
 	}
 }
+
+// ── 睡袋休息（0x57 06）──
+
+func newSleepBagConn(t *testing.T) (*Conn, *captureSock) {
+	t.Helper()
+	oldCfg, oldTables := cfg, setup.tables
+	t.Cleanup(func() { cfg, setup.tables = oldCfg, oldTables })
+	cfg = defaultServerConfig()
+	setup.tables = &jydata.Tables{Equipment: map[uint32]*jydata.Equipment{
+		sleepBagItemID: {ItemID: sleepBagItemID, Name: "睡袋", Durability: 30},
+	}}
+	sock := &captureSock{}
+	c := &Conn{log: &Logger{}, sock: sock}
+	c.evState = jyevents.NewState()
+	c.evState.Items[sleepBagItemID] = 1
+	c.moneyNow = 500
+	c.moneyInit = true
+	c.initVitals()
+	return c, sock
+}
+
+// TestRestSleepBagFlow 睡袋与客栈共用 0x5F/0x7B 流程，不扣房钱，每次使用次数 -1。
+func TestRestSleepBagFlow(t *testing.T) {
+	c, sock := newSleepBagConn(t)
+	c.addVitals(vitalsDelta{Jing: -100, Qi: -50, Shen: -100, Food: -40, Water: -30})
+
+	handleRest57(c, []byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x02})
+
+	if c.restKind != restKindSleepBag {
+		t.Fatalf("休息类型应为睡袋，得到 %d", c.restKind)
+	}
+	if got := c.sleepBagRemainingUses(); got != 29 {
+		t.Fatalf("使用一次后应剩 29 次，得到 %d", got)
+	}
+	if got := c.itemDurability(sleepBagItemID); got != 29 {
+		t.Fatalf("耐久显示应为 29，得到 %d", got)
+	}
+	if got := framesByCmd(sock, cmdRestNight5F); len(got) != 1 || !bytes.Equal(got[0], []byte{0x01, 0x01, 0, 0, 0, 0}) {
+		t.Fatalf("开始帧应为 0x5F 01 01 0，得到 % X", got)
+	}
+	wantDel := []byte{0x8E, 0xBB, 0, 0, 30, 1} // 48014 = 0xBB8E，旧耐久 30
+	if got := framesByCmd(sock, cmdUseItem0B); len(got) != 1 || !bytes.Equal(got[0], wantDel) {
+		t.Fatalf("删旧睡袋帧应为 % X，得到 % X", wantDel, got)
+	}
+	wantIn := []byte{0x8E, 0xBB, 0, 0, 29, 1}
+	if got := framesByCmd(sock, cmdItemIn77); len(got) != 1 || !bytes.Equal(got[0], wantIn) {
+		t.Fatalf("新耐久入包帧应为 % X，得到 % X", wantIn, got)
+	}
+
+	handleRest57(c, []byte{0x02, 0x0D, 0x00, 0x00, 0x00, 0x0E})
+
+	if got := c.curMoney(); got != 500 {
+		t.Fatalf("睡袋不扣房钱，余额应保持 500，得到 %d", got)
+	}
+	v := c.vSnapshot()
+	if v.Jing != v.JingMax || v.Qi != v.QiMax || v.Shen != v.ShenMax || v.Nei != v.NeiMax {
+		t.Fatalf("精气神内力应补满：%+v", v)
+	}
+	if v.Food != v.FoodMax || v.Water != v.WaterMax {
+		t.Fatalf("饱食饮水应补满：%+v", v)
+	}
+	f5f := framesByCmd(sock, cmdRestNight5F)
+	if !bytes.Equal(f5f[len(f5f)-1], []byte{0x02, 0x01, 0xF4, 0x01, 0, 0}) {
+		t.Fatalf("结算帧应为 0x5F 02 01 500，得到 % X", f5f[len(f5f)-1])
+	}
+	if c.restKind != restKindNone {
+		t.Fatalf("结算后休息类型应清零，得到 %d", c.restKind)
+	}
+}
+
+// TestRestSleepBagDepletes 次数耗尽时删掉睡袋，之后再用被拒。
+func TestRestSleepBagDepletes(t *testing.T) {
+	c, sock := newSleepBagConn(t)
+	c.evState.Attrs[sleepBagUsesAttr] = 1
+
+	handleRest57(c, []byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x02})
+
+	if c.evState.Items[sleepBagItemID] != 0 {
+		t.Fatalf("次数耗尽后睡袋应从背包移除，余 %d", c.evState.Items[sleepBagItemID])
+	}
+	wantDel := []byte{0x8E, 0xBB, 0, 0, 1, 1}
+	if got := framesByCmd(sock, cmdUseItem0B); len(got) != 1 || !bytes.Equal(got[0], wantDel) {
+		t.Fatalf("耗尽删包帧应为 % X，得到 % X", wantDel, got)
+	}
+	if got := framesByCmd(sock, cmdItemIn77); len(got) != 0 {
+		t.Fatalf("耗尽后不该再入包，得到 % X", got)
+	}
+
+	handleRest57(c, []byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x02})
+	if got := len(framesByCmd(sock, cmdRestNight5F)); got != 1 {
+		t.Fatalf("没有睡袋时不该开始休息，0x5F 应为 1 帧，实际 %d", got)
+	}
+	if got := len(framesByCmd(sock, cmdAccount)); got == 0 {
+		t.Fatalf("没有睡袋时应下发系统提示")
+	}
+	if got := c.sleepBagRemainingUses(); got != 30 {
+		t.Fatalf("新睡袋应恢复 30 次，得到 %d", got)
+	}
+}
+
+// TestRestSleepBagRejectedInBattle 战斗中不得用睡袋（官服字符串）。
+func TestRestSleepBagRejectedInBattle(t *testing.T) {
+	c, sock := newSleepBagConn(t)
+	c.battleActive = true
+
+	handleRest57(c, []byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x02})
+
+	if got := len(framesByCmd(sock, cmdRestNight5F)); got != 0 {
+		t.Fatalf("战斗中不该回 0x5F，实际 %d 帧", got)
+	}
+	if got := len(framesByCmd(sock, cmdAccount)); got == 0 {
+		t.Fatalf("战斗中应下发系统提示")
+	}
+	if c.evState.Items[sleepBagItemID] != 1 {
+		t.Fatalf("被拒时不该消耗睡袋")
+	}
+	if got := c.sleepBagRemainingUses(); got != 30 {
+		t.Fatalf("被拒时不该扣使用次数，得到 %d", got)
+	}
+}
+
+// TestRestInnStillChargesFee 确认客栈流程仍收房钱，没有被睡袋分支改坏。
+func TestRestInnStillChargesFee(t *testing.T) {
+	c, sock := newSleepBagConn(t)
+
+	handleRest57(c, []byte{0x03, 0x01, 0x00, 0x00, 0x00, 0x02})
+	if got := len(framesByCmd(sock, cmdRestAsk8B)); got != 1 {
+		t.Fatalf("询价应回 0x8B，实际 %d 帧", got)
+	}
+	handleRest57(c, []byte{0x01, 0x09, 0x00, 0x00, 0x00, 0x82})
+	handleRest57(c, []byte{0x02, 0x0D, 0x00, 0x00, 0x00, 0x0E})
+
+	if got := c.curMoney(); got != 500-cfg.RestFee {
+		t.Fatalf("客栈应扣房钱 %d，余额应为 %d，得到 %d", cfg.RestFee, 500-cfg.RestFee, got)
+	}
+	f5f := framesByCmd(sock, cmdRestNight5F)
+	if len(f5f) != 2 || !bytes.Equal(f5f[0], []byte{0x01, 0x01, 10, 0, 0, 0}) {
+		t.Fatalf("客栈开始帧应为 0x5F 01 01 10，得到 % X", f5f)
+	}
+	wantEnd := []byte{0x02, 0x01, byte(500 - cfg.RestFee), 0x01, 0, 0}
+	if !bytes.Equal(f5f[1], wantEnd) {
+		t.Fatalf("客栈结算帧应为 0x5F 02 01 %d，得到 % X", 500-cfg.RestFee, f5f[1])
+	}
+}

@@ -213,6 +213,23 @@ func handleBankMoney21(c *Conn, args []byte) {
 // bankItemAttr 是钱庄独立账本的键；背包仍用 evState.Items，两者不能混。
 func bankItemAttr(itemID int) string { return attrBankItemPrefix + strconv.Itoa(itemID) }
 
+// bankItemStorable 判断物品能否存钱庄（装备表「存放」列，0 = 不可）。
+//
+// 客户端 loginp.exe 会在存之前先按运行时物品表拦截（0x74A158 edx=1 类别 ∈ {4,5,8,12}，
+// 以及 0x64B204 的 30 个硬编码 ID），所以正常客户端根本发不出不可存物品的 0x22。
+// 但服务端仍要自查，防止改包绕过；判定表已在 2026-12-17 按客户端表重填回
+// data/装备数据.csv 的「存放」列，这里只读列。药品表没有这一列，按可存处理。
+func bankItemStorable(itemID uint32) bool {
+	if setup.tables == nil || setup.tables.Equipment == nil {
+		return true
+	}
+	e := setup.tables.Equipment[itemID]
+	if e == nil {
+		return true
+	}
+	return e.Store != 0
+}
+
 // handleBankItem22 处理 C→S 0x22 —— 存物品 / 取物品。
 func handleBankItem22(c *Conn, args []byte) {
 	req, ok := parseBankReq(args, 13)
@@ -228,6 +245,13 @@ func handleBankItem22(c *Conn, args []byte) {
 	n := int(req.Field6)
 	if n <= 0 {
 		n = 1
+	}
+	// 存物品：先查「不可存储」——与客户端提示一致（此物品不可儲存），
+	// 命中直接拒绝，不扣保管费、不动背包和账本。
+	if req.Sub == bankSubDeposit && itemID > 0 && itemID <= 0xFFFF && !bankItemStorable(uint32(itemID)) {
+		c.sendSysText("此物品不可储存。")
+		c.log.Infof("[#%d] 存物品被拒：物品 %d 的「存放」列为 0（客户端不可存）", c.id, itemID)
+		return
 	}
 	key := bankItemAttr(itemID)
 
@@ -287,10 +311,8 @@ func handleBankItem22(c *Conn, args []byte) {
 	verb := "存"
 	if req.Sub == bankSubWithdraw {
 		verb = "取"
-		// 取回的物品要让客户端背包看到：走统一的 0x77 入包帧。
-		if err := c.sendItemIn(uint16(itemID), req.Field5, uint8(n), 0); err != nil {
-			c.log.Errorf("[#%d] 钱庄取物品 0x77 下发失败: %v", c.id, err)
-		}
+		// 0x27 取物回执已由客户端本地入包（FUN_006750f4 cVar1==1 分支直接调用入包），
+		// 不能再补发 0x77，否则取一件会在客户端显示两件（2026-12-17 真机重复）。
 	}
 	c.log.Infof("[#%d] 钱庄%s物品：id=%d 数量=%d 耐久=%d → 背包 %d 钱庄 %d 现金 %d",
 		c.id, verb, itemID, n, req.Field5, left, inBank, money)
@@ -329,7 +351,7 @@ func handleBankQuery23(c *Conn, args []byte) {
 	for _, id := range ids {
 		rec := make([]byte, 7)
 		binary.LittleEndian.PutUint32(rec[0:4], uint32(id))
-		rec[4] = itemDurability(uint16(id))
+		rec[4] = c.itemDurabilityLocked(uint32(id))
 		binary.LittleEndian.PutUint16(rec[5:7], uint16(c.evState.Attrs[bankItemAttr(id)]))
 		p = append(p, rec...)
 	}

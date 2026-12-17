@@ -112,6 +112,7 @@ func (c *Conn) wisdom() int {
 	c.mu.Lock()
 	if c.evState != nil {
 		if w, ok := c.evState.Attrs["悟性"]; ok {
+			w += skillGrowthBonus(c.evState, "悟性")
 			c.mu.Unlock()
 			return w
 		}

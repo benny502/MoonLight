@@ -56,10 +56,11 @@ func TestSplitSkillRows(t *testing.T) {
 		1006:  3, // 少林长拳
 		1001:  3, // 蒋家心法
 		1003:  39,
-		40071: 1, // 师傅 ItemID 被误当武学写进来
-		1009:  0, // 只登记没修炼 → 也要下发（0 级）
+		8017:  22, // 读书识字：走 0x1E 专属组，不进 0xAA
+		40071: 1,  // 师傅 ItemID 被误当武学写进来
+		1009:  0,  // 只登记没修炼 → 也要下发（0 级）
 	}
-	exp := map[int]int{8006: 13, 8007: 35, 1006: 52, 1001: 22, 1003: 34227, 40071: 0, 1009: 0}
+	exp := map[int]int{8006: 13, 8007: 35, 1006: 52, 1001: 22, 1003: 34227, 8017: 2521, 40071: 0, 1009: 0}
 	expOf := func(id int) int { return exp[id] }
 	valid := func(id int) bool { return id < 10000 }
 
@@ -85,6 +86,11 @@ func TestSplitSkillRows(t *testing.T) {
 	}
 	if len(skipped) != 1 || skipped[0] != 40071 {
 		t.Fatalf("跳过列表 = %v，应为 [40071]", skipped)
+	}
+	for _, r := range advanced {
+		if r.ID == 8017 {
+			t.Fatalf("读书识字 8017 不应进入 0xAA 进阶表：%+v", advanced)
+		}
 	}
 }
 

@@ -160,6 +160,50 @@ func TestLearn5E39023With8014RealData(t *testing.T) {
 	}
 }
 
+// TestLearn5E39032MultiplePrivateSchools 四城私塾的落第书生共用师傅 39032：
+// 在京城 2802（以及西夏 1302 / 大理 3302 / 扬州 8106）都应放行，无关地图仍拒绝。
+func TestLearn5E39032MultiplePrivateSchools(t *testing.T) {
+	byMaster, _, err := loadMasterSkills("data/师傅.csv")
+	if err != nil {
+		t.Fatalf("读 师傅.csv 失败: %v", err)
+	}
+	masters := byMaster[39032]
+	if len(masters) == 0 {
+		t.Fatal("师傅.csv 里找不到 39032 落第书生")
+	}
+	for _, mp := range []uint16{2802, 1302, 3302, 8106} {
+		got, err := resolveLearnTarget(masters, mp, 8017, "读书识字", 100)
+		if err != nil {
+			t.Fatalf("地图 %d 的 39032 被拒：%v", mp, err)
+		}
+		if !got.Taught || got.Limit != 100 {
+			t.Fatalf("地图 %d：Taught=%v Limit=%d，应为 true/100", mp, got.Taught, got.Limit)
+		}
+	}
+	if _, err := resolveLearnTarget(masters, 2501, 8017, "读书识字", 100); err != errLearnWrongMap {
+		t.Fatalf("无关地图 2501 应返回 errLearnWrongMap，实际 %v", err)
+	}
+}
+
+// TestNormalizeLearnSkillReadLegacyCode 客户端点读书识字上报 0xD903（55555），
+// 必须归一成 8017（0x1F51）；真机帧 78 98 03 D9 E8 03 2A 00 00 00 1A。
+func TestNormalizeLearnSkillReadLegacyCode(t *testing.T) {
+	if got := normalizeLearnSkillID(0xD903); got != 8017 {
+		t.Fatalf("0xD903 应归一成 8017，实际 %d", got)
+	}
+	if got := normalizeLearnSkillID(8008); got != 8008 {
+		t.Fatalf("普通技能不应被改写，实际 %d", got)
+	}
+	// 回执必须换回客户端专属代码 0xD903：客户端 0x68 处理器只对 0xD903 写
+	// 角色 +0x5E/+0x160（属性栏/消点列表的读书识字固定行读这两个字段）。
+	if got := clientLearnSkillID(8017); got != 0xD903 {
+		t.Fatalf("8017 回执应换成 0xD903，实际 %d", got)
+	}
+	if got := clientLearnSkillID(8008); got != 8008 {
+		t.Fatalf("普通技能回执不应被改写，实际 %d", got)
+	}
+}
+
 func TestD0BuildSkill68(t *testing.T) {
 	// 0x68 末 2 字节 = 当前精：D0 那两次消点时角色精是 56210 = 0xDB92，
 	// 官服样本是 253 = 0xFD —— 都是「当时的精」，不是协议常量。

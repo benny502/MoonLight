@@ -57,17 +57,15 @@ type serverConfig struct {
 	PickupSilent  bool            // true 时不刷「VIP自動撿寶﹗」
 	Source        string          // 实际读到的配置文件；空串表示全部走默认值
 
-	// SessionKey 是客户端登录换键后的 XOR 密钥（0 = 自动识别，扫 256 个值）。
+	// SessionKey 是目标会话 XOR 密钥（0 = 自动识别；1..216 任意指定；D9=217 表示 key 0）。
 	//
-	// 客户端收到 0x01 登录应答后会把密钥换掉，值由应答里那 4 字节算出
-	// （反汇编 0x009EA572 / 0x009EA68A / 0x009EB04D 三处同一段公式）：
+	// 客户端换钥是关于 0x01 应答前 4 字节 b0..b3 的严格仿射（受控实验定案）：
 	//
-	//	key = (v + 0xA3) mod 0xD9
+	//	key = (199 + 138*b0 + 307*b1 + 93*b2 + 78*b3 + 0xA3) mod 0xD9
 	//
-	// 其中 v 来自客户端内部结构，服务端拿不到；但**只要 0x01 应答的 4 字节固定，
-	// key 就恒定**——本服应答写死 A2 BC 28 37，实测 12 次登录全部换到 0x7D。
-	// 所以配成 7D 之后，登录应答一发出就直接切键，不必再暴力搜索。
-	// 换客户端版本导致 key 变化时，把这个值改掉即可；配 0 则退回自动识别。
+	// 所以服务端不再写死应答 4 字节：buildLoginReplyNewChar / buildLoginReplyExisting
+	// 会按本配置反解 b0..b3，客户端换到的就是这里配的值，登录后直接切键。
+	// 配 0 时不预设、仍走 GuessKey，应答用历史默认 key=0x7D 对应的字节。
 	SessionKey byte
 
 	// TradeEnabled：玩家间交易总开关（0x1C/0x1D/0x1E/0x1F）。
@@ -227,6 +225,18 @@ type serverConfig struct {
 	// 不是全图合法格。所以默认不钳 —— 钳了反而把正确坐标改错（19→21）。
 	// 只有确认某场出现「怪被画到地图外」且坐标明显离谱时才开。
 	BattleGridRectClamp bool
+
+	// 自动练功（客户端「自動練功」面板，见 autopractice.go）。
+	// 数值默认抄私服 config/自动练功.ini [ServerSet]：
+	// 学点 2500 / 实战 5000 / 杀气 30 / 金钱 100 / 自动战斗扣除内力 8，
+	// 防加速 7 秒（距上次 0x30 或上次成功练功）。
+	AutoPracticeEnabled bool
+	AutoPracticeStudy   int // 每次成功练功的学点
+	AutoPracticeCombat  int // 实战
+	AutoPracticeKill    int // 杀气
+	AutoPracticeMoney   int // 金钱
+	AutoPracticeNeiCost int // 每次扣当前内（不足时按 最大内×10 两 自动补满）
+	AutoPracticeMinGap  int // 两次成功练功最小间隔（秒），0 = 关闭防加速
 }
 
 // defaultServerConfig 是官方/私服现状对应的默认值。
@@ -321,6 +331,15 @@ func defaultServerConfig() serverConfig {
 		BattleMotionEnabled: false,
 		BattleGridMask:      -1,
 		BattleGridRectClamp: false,
+
+		// 自动练功：抄私服 自动练功.ini 现值（学点2500 实战5000 杀气30 金钱100 扣内8），防加速 7 秒。
+		AutoPracticeEnabled: true,
+		AutoPracticeStudy:   2500,
+		AutoPracticeCombat:  5000,
+		AutoPracticeKill:    30,
+		AutoPracticeMoney:   100,
+		AutoPracticeNeiCost: 8,
+		AutoPracticeMinGap:  7,
 	}
 }
 
@@ -723,6 +742,32 @@ func applyConfig(data []byte) {
 		case strings.EqualFold(string(key), "battle_grid_rect_clamp"):
 			// 1 = 把 ack 格坐标钳进本场 0xD9 矩形。默认 0：官服真值会越出该包围盒。
 			cfg.BattleGridRectClamp = truthy(val)
+		case strings.EqualFold(string(key), "autopractice_enabled"):
+			cfg.AutoPracticeEnabled = truthy(val)
+		case strings.EqualFold(string(key), "autopractice_study"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.AutoPracticeStudy = n
+			}
+		case strings.EqualFold(string(key), "autopractice_combat"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.AutoPracticeCombat = n
+			}
+		case strings.EqualFold(string(key), "autopractice_kill"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.AutoPracticeKill = n
+			}
+		case strings.EqualFold(string(key), "autopractice_money"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.AutoPracticeMoney = n
+			}
+		case strings.EqualFold(string(key), "autopractice_nei_cost"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.AutoPracticeNeiCost = n
+			}
+		case strings.EqualFold(string(key), "autopractice_min_gap"):
+			if n, ok := parseNonNeg(val); ok {
+				cfg.AutoPracticeMinGap = n
+			}
 		}
 		_ = section // 段名只用于可读性，键名已足够唯一
 	}
