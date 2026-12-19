@@ -122,7 +122,7 @@ var (
 
 // FromBig5 把 Big5 字节解成 UTF-8 文本（ToBig5 的逆操作）。
 //
-// 无头客户端用它显示 S→C 0x14 / 0x1A / 0xA9 文本。ASCII 原样透传；
+// 解码结果用于显示 S→C 0x14 / 0x1A / 0xA9 文本。ASCII 原样透传；
 // 表外双字节按 '?' 输出，不 panic、不截断后续字节。
 func FromBig5(b []byte) string {
 	big5ReverseOnce.Do(func() {

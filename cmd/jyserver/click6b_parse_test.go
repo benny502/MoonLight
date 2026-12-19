@@ -146,8 +146,8 @@ func TestParseClick6BOfficialTailIsNotOption(t *testing.T) {
 	}
 }
 
-// 9 条官服真帧逐字节回放：客户端侧 internal/jyclient/TestBuildClick6BMatchesOfficialWire
-// 已用反编译 FUN_00ac0510 的算法重算全部字段并逐字节吻合；这里从**服务端**侧断言
+// 9 条官服真帧逐字节回放：已用反编译 FUN_00ac0510 的算法重算全部字段并逐字节吻合；
+// 这里从**服务端**侧断言
 // 同一批帧的解析结果 —— 丢末位 u16 尾巴（0x0BEF/0x0449，连接级恒定，非选项），
 // 其余选项原样保留（含真实的 0「離開」），@18 起只当已走层数、不做门禁。
 // 若哪天有人把「trim trailing zero」或「按 total 做末级门禁」改回来，这组会立刻挂。
