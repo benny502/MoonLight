@@ -321,6 +321,19 @@ func handleUseItem(c *Conn, args []byte) {
 		c.handleMemoryBookWithdrawUse(args)
 		return
 	}
+	// 小记忆天书(空) 58264：itemtype2=235，不在药品表，必须先拦下。
+	// 学点 >= 10000 时消耗一本空书、扣 10000 学点，给一本小记忆天书(满) 58265。
+	// 注意 58265(满) 在药品表里（学点 +10000），走 findMedicine 的取出路径，不能在这里拦。
+	if isSmallMemoryBookEmptyUse(args) {
+		c.handleSmallMemoryBookUse(args)
+		return
+	}
+	// 中记忆天书(空) 63523：同小记忆天书，学点 >= 25000 时存 25000 换一本 63524(满)。
+	// 63524(满) 已在药品表（学点 +25000），走 findMedicine 取出，不能在这里拦。
+	if isMediumMemoryBookEmptyUse(args) {
+		c.handleMediumMemoryBookUse(args)
+		return
+	}
 	// 追魂令 63585 不是药品、也不是 itemtype2=219/220 的消耗品，
 	// 不先拦下来就会掉进「未匹配到药品」日志里，右键毫无效果（2026-12-16 真机）。
 	if isSoulRecallCharmUse(args) {
@@ -496,7 +509,33 @@ const (
 
 	memoryBookEmptyID = 58181 // 记忆天书(空)
 	memoryBookFullID  = 58182 // 记忆天书(满)
+
+	// 小记忆天书：入口是「空」58264（itemtype2=235，不在药品表）；
+	// 「满」58265 在 药品.csv 里配成 学点+10000，所以取出走普通药品路径（见 findMedicine）。
+	smallMemoryBookEmptyID = 58264 // 小记忆天书(空)
+	smallMemoryBookFullID  = 58265 // 小记忆天书(满)
+	smallMemoryBookStudy   = 10000 // 存/取一本小记忆天书转移的学点数（= 药品.csv 58265 的学点列）
+
+	mediumMemoryBookEmptyID = 63523 // 中记忆天书(空)
+	mediumMemoryBookFullID  = 63524 // 中记忆天书(满)
+	mediumMemoryBookStudy   = 25000 // 存/取一本中记忆天书转移的学点数（= 药品.csv 63524 的学点列）
 )
+
+// memoryBookDeposit 是三种「空书存学点」的共用配置：
+// 大/中/小三档只是空满 ID 与转移学点不同，存入流程完全一致，统一走 depositMemoryBook。
+// 满书取出不在表里：58182 走专用 handler，58265/63524 已在药品表走普通药品路径。
+type memoryBookDeposit struct {
+	emptyID, fullID uint32
+	study           int
+	name            string // 空书中文名，用于日志
+	shortageText    string // 学点不足时的系统提示（%d 填门槛）
+}
+
+var memoryBookDeposits = []memoryBookDeposit{
+	{memoryBookEmptyID, memoryBookFullID, studyPointsCap, "记忆天书(空)", "学点未满 %d，不能使用记忆天书(空)。"},
+	{smallMemoryBookEmptyID, smallMemoryBookFullID, smallMemoryBookStudy, "小记忆天书(空)", "学点不足 %d，不能使用小记忆天书(空)。"},
+	{mediumMemoryBookEmptyID, mediumMemoryBookFullID, mediumMemoryBookStudy, "中记忆天书(空)", "学点不足 %d，不能使用中记忆天书(空)。"},
+}
 
 // consumeItems 从账本里扣掉 count 件并落盘，返回剩余数量。
 //
@@ -617,58 +656,9 @@ func isMemoryBookEmptyUse(args []byte) bool {
 	return false
 }
 
-// handleMemoryBookUse 处理记忆天书(空) 58181：
-// 学点满 65200 才准使用 → 消耗 1 本空天书 → 给 1 本记忆天书(满) 58182 → 学点清零。
-//
-// 客户端右键使用时已在本地扣掉空天书并把学点扣为 0，所以成功后不再回 0x0B
-// 删除帧，也不再下发学点 0x7B；服务端只记账（扣空天书、入满书、学点归零），
-// 再发 0x77 把满天书交给客户端。条件不满足时客户端不会扣除，服务端只拒绝即可。
-func (c *Conn) handleMemoryBookUse(args []byte) {
-	if len(args) < 6 {
-		return
-	}
-	c.mu.Lock()
-	if c.evState == nil {
-		c.evState = jyevents.NewState()
-	}
-	have := c.evState.Items[memoryBookEmptyID]
-	study := studyPointsOf(c.evState.Attrs)
-	c.mu.Unlock()
-
-	if have <= 0 {
-		c.sendSysMsg("你身上没有记忆天书(空)。")
-		c.log.Infof("[#%d] 记忆天书(空)：背包没有物品，拒绝", c.id)
-		return
-	}
-	if study < studyPointsCap {
-		// 客户端自身会校验学点，未满时不会扣除；服务端这里只作保险拒绝。
-		c.sendSysMsg(fmt.Sprintf("学点未满 %d，不能使用记忆天书(空)。", studyPointsCap))
-		c.log.Infof("[#%d] 记忆天书(空)被拒：学点 %d < %d", c.id, study, studyPointsCap)
-		return
-	}
-
-	if left, ok := c.consumeItems(memoryBookEmptyID, 1); !ok {
-		c.log.Errorf("[#%d] 记忆天书(空)扣账失败：余 %d", c.id, left)
-		return
-	}
-
-	dur := c.itemDurability(memoryBookFullID)
-	if err := c.sendItemIn(uint16(memoryBookFullID), dur, 1, 1); err != nil {
-		c.log.Errorf("[#%d] 记忆天书(满)入包失败: %v", c.id, err)
-		return
-	}
-
-	// 学点只记账清零；客户端已本地扣为 0，不再发 0x7B。
-	c.mu.Lock()
-	if c.evState == nil {
-		c.evState = jyevents.NewState()
-	}
-	c.evState.Attrs[attrStudyPoints] = 0
-	c.mu.Unlock()
-	c.saveAttr(attrStudyPoints, 0)
-	// 对玩家而言不是新获得物品（只是把空天书存满），不发 0x1B 新物品标记和系统通知。
-	c.log.Infof("[#%d] 记忆天书(空)→(满)：学点 %d → 0，58182 耐久 %d", c.id, study, dur)
-}
+// handleMemoryBookUse 处理记忆天书(空) 58181 存入（存满 65200 学点）。
+// 与大/中/小三档共用 depositMemoryBook，见该函数说明。
+func (c *Conn) handleMemoryBookUse(args []byte) { c.depositMemoryBook(args, memoryBookDeposits[0]) }
 
 // isMemoryBookFullUse 在 0x0B 载荷里找记忆天书(满) 58182 的 ID。
 func isMemoryBookFullUse(args []byte) bool {
@@ -728,4 +718,100 @@ func (c *Conn) handleMemoryBookWithdrawUse(args []byte) {
 	c.saveAttr(attrStudyPoints, studyPointsCap)
 	// 不补发空天书，除系统提示外不下发任何帧。
 	c.log.Infof("[#%d] 记忆天书(满)取出：学点 0 → %d，58182 已消耗", c.id, studyPointsCap)
+}
+
+// isSmallMemoryBookEmptyUse 在 0x0B 载荷里找小记忆天书(空) 58264 的 ID。
+// 真机帧（2026-12-18）：98 E3 00 00 C8 01 06 00 00 00 4E —— 58264 = 0xE398 在前 4 字节。
+// 注意别把 58265（满，0xE399）也算进来：满本走药品路径取出学点，不能在这里拦下。
+func isSmallMemoryBookEmptyUse(args []byte) bool {
+	for off := 0; off <= 3; off++ {
+		if off+4 <= len(args) && binary.LittleEndian.Uint32(args[off:]) == smallMemoryBookEmptyID {
+			return true
+		}
+		if off+2 <= len(args) && binary.LittleEndian.Uint16(args[off:]) == smallMemoryBookEmptyID {
+			return true
+		}
+	}
+	return false
+}
+
+// handleSmallMemoryBookUse 处理小记忆天书(空) 58264 存入（存 10000 学点）。
+// 与大/中/小三档共用 depositMemoryBook，见该函数说明。
+func (c *Conn) handleSmallMemoryBookUse(args []byte) {
+	c.depositMemoryBook(args, memoryBookDeposits[1])
+}
+
+// isMediumMemoryBookEmptyUse 在 0x0B 载荷里找中记忆天书(空) 63523 的 ID。
+// 真机帧（2026-12-18）：23 F8 00 00 C8 01 05 00 00 00 8A —— 63523 = 0xF823 在前 4 字节。
+// 注意别把 63524（满，0xF824）也算进来：满本走药品路径取出学点，不能在这里拦下。
+func isMediumMemoryBookEmptyUse(args []byte) bool {
+	for off := 0; off <= 3; off++ {
+		if off+4 <= len(args) && binary.LittleEndian.Uint32(args[off:]) == mediumMemoryBookEmptyID {
+			return true
+		}
+		if off+2 <= len(args) && binary.LittleEndian.Uint16(args[off:]) == mediumMemoryBookEmptyID {
+			return true
+		}
+	}
+	return false
+}
+
+// handleMediumMemoryBookUse 处理中记忆天书(空) 63523 存入（存 25000 学点）。
+// 与大/中/小三档共用 depositMemoryBook，见该函数说明。
+func (c *Conn) handleMediumMemoryBookUse(args []byte) {
+	c.depositMemoryBook(args, memoryBookDeposits[2])
+}
+
+// depositMemoryBook 是记忆天书(空) / 小 / 中三档存入学点的**唯一实现**：
+// 学点 >= book.study 才准用 → 扣 1 本空书 → 发 1 本满书(0x77) → 学点扣 book.study 落库。
+//
+// 客户端右键时已在本地扣掉空书与对应学点，服务端成功后只记账：
+// 不回 0x0B 删除帧、不发学点 0x7B；只发 0x77 把满书交给客户端。
+// 学点不足时客户端不会扣除，服务端这里只作保险拒绝、不改账本、不发回补帧。
+// 满书不是新获得物品（只是把空书存满），不发 0x1B 新物品标记与 0x14 系统通知。
+func (c *Conn) depositMemoryBook(args []byte, book memoryBookDeposit) {
+	if len(args) < 6 {
+		return
+	}
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	have := c.evState.Items[int(book.emptyID)]
+	study := studyPointsOf(c.evState.Attrs)
+	c.mu.Unlock()
+
+	if have <= 0 {
+		c.sendSysMsg("你身上没有" + book.name + "。")
+		c.log.Infof("[#%d] %s：背包没有物品，拒绝", c.id, book.name)
+		return
+	}
+	if study < book.study {
+		// 客户端自身会校验学点，不足时不会扣除；服务端这里只作保险拒绝。
+		c.sendSysMsg(fmt.Sprintf(book.shortageText, book.study))
+		c.log.Infof("[#%d] %s被拒：学点 %d < %d", c.id, book.name, study, book.study)
+		return
+	}
+
+	if left, ok := c.consumeItems(int(book.emptyID), 1); !ok {
+		c.log.Errorf("[#%d] %s扣账失败：余 %d", c.id, book.name, left)
+		return
+	}
+
+	dur := c.itemDurability(book.fullID)
+	if err := c.sendItemIn(uint16(book.fullID), dur, 1, 1); err != nil {
+		c.log.Errorf("[#%d] %s满本入包失败: %v", c.id, book.name, err)
+		return
+	}
+
+	// 学点只记账扣除；客户端已本地扣除，不再发 0x7B。
+	c.mu.Lock()
+	if c.evState == nil {
+		c.evState = jyevents.NewState()
+	}
+	addStudyPoints(c.evState.Attrs, -book.study)
+	newStudy := studyPointsOf(c.evState.Attrs)
+	c.mu.Unlock()
+	c.saveAttr(attrStudyPoints, newStudy)
+	c.log.Infof("[#%d] %s→(满)：学点 %d → %d，%d 耐久 %d", c.id, book.name, study, newStudy, book.fullID, dur)
 }
