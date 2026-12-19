@@ -267,6 +267,73 @@ func (c *Conn) tryPlayerDodge() bool {
 	return true
 }
 
+// 易筋經绝内（官网特效，用户 2026-12-19 提供）：
+//
+//	抗麻痹；被攻击时有一定几率把伤害降低 70%（自身只受 30%），随等级提升触发机率越高；
+//	发动时在气血条上方显示「易筋經」。
+//
+// 本服只实现有战斗落点的减伤 + 浮字；抗麻痹暂无麻痹状态可挂。
+// ⚠️ 官网只写了「随等级提升触发机率越高」，**没有给出公式**。下面的触发率是工程近似实现，
+// 不是官服定案数值，不写进 docs/战斗机制.md；真帧取证后可只改这几个常量。
+const (
+	skillIDYiJinJing     = 4024 // 易筋經（绝内，装备位 {心;}，见逆向分析-74 §8）
+	yiJinJingBaseRatePct = 5    // 1 级起的基础触发率（%）
+	yiJinJingLevelPerPct = 5    // 每 5 级 +1%
+	yiJinJingRateCapPct  = 50   // 触发率上限（%）
+	yiJinJingTakenPct    = 30   // 触发后自身承伤比例 = 100 − 官网的减伤 70
+)
+
+// battleYiJinJingRollFn 默认取 rand.Intn；测试可替换成固定结果，避免随机性。
+var battleYiJinJingRollFn = rand.Intn
+
+// yiJinJingLevel 返回玩家已学易筋經等级（未学/存档为空返回 0）。
+func (c *Conn) yiJinJingLevel() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.evState == nil {
+		return 0
+	}
+	return c.evState.Skills[skillIDYiJinJing]
+}
+
+// yiJinJingRatePct 按已学等级换算绝内触发率（%）。未学返回 0，保证不掷、不发帧。
+func yiJinJingRatePct(level int) int {
+	if level <= 0 {
+		return 0
+	}
+	pct := yiJinJingBaseRatePct + level/yiJinJingLevelPerPct
+	if pct > yiJinJingRateCapPct {
+		pct = yiJinJingRateCapPct
+	}
+	return pct
+}
+
+// tryYiJinJingMitigation 判定本次「怪打玩家」是否触发易筋經绝内。
+//
+// 触发时把伤害压到 30% 并回 `S→C 0xEF <玩家eid> 0x23`，客户端在气血条上方冒「易筋經」；
+// 未学易筋經或概率未中时原样返回伤害且**不发任何帧**。
+// 返回 (减伤后的伤害, 是否触发)。
+//
+// 触发时机必须是「被攻击」：动作号 0x23 是绝内减伤提示，不是玩家攻击时的状态帧。
+// 旧实现挂在玩家自己的 0xD7 上无条件发，导致没学易筋经的角色也冒字（2026-12-19 修正）。
+func (c *Conn) tryYiJinJingMitigation(dmg int) (int, bool) {
+	level := c.yiJinJingLevel()
+	pct := yiJinJingRatePct(level)
+	if pct <= 0 || battleYiJinJingRollFn(100) >= pct {
+		return dmg, false
+	}
+	reduced := dmg * yiJinJingTakenPct / 100
+	if reduced < 1 && dmg > 0 {
+		reduced = 1
+	}
+	c.log.Infof("[#%d] 易筋經绝内触发：等级=%d 触发率=%d%% 伤害 %d → %d，回 0xEF 易筋經浮字",
+		c.id, level, pct, dmg, reduced)
+	if err := c.send(cmdBattleFxEF, buildBattleFxEF(c.account, battleFxYiJinJing)); err != nil {
+		c.log.Errorf("[#%d] 易筋經绝内回 0xEF 失败: %v", c.id, err)
+	}
+	return reduced, true
+}
+
 // mobAttack / mobDefense 取 MOB 表的攻防；缺表时给实测兜底（不良少年 2/2）。
 func mobAttack(t *jydata.Tables, mobID uint32) int32 {
 	if t != nil {

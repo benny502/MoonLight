@@ -59,7 +59,10 @@ const (
 )
 
 const (
-	battleFxPlayerState = 0x23 // C1：玩家自己的 0xD7 → 0xEF ... 23
+	// battleFxYiJinJing 是易筋經绝内的浮字动作号（docs/战斗机制.md §4.2 表① 0x23）。
+	// 旧代码把它当「玩家自己的 0xD7 应答」无条件发，导致没学易筋经的角色也冒字；
+	// 2026-12-19 修正为只在易筋經绝内触发时发（见 battle_damage.go）。
+	battleFxYiJinJing = 0x23
 	// battleFxEnemyState 是「敌方」状态码 16，对应官服真帧里 0xEF 的两个取值之一
 	// （另一档 10 是玩家自己）。私服在「空内力却用非基础武功」时发
 	// `0xEF <eid> 0x10` 并中断攻击（名门程序集.ecode:159 战斗扣内）。

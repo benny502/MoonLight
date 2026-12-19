@@ -47,10 +47,11 @@ const (
 // 首版把 11-28 C1 抓包里紧跟在 0xD7 后面的 0xD8 误归因为 0xD7 的应答，
 // 导致每次状态同步都多发一条血条，客户端战斗状态机被推乱。
 //
-// 唯一保留的例外：带 0xD9 站位初始化的场次里玩家自己的 0xD7 回
-// `0xEF <玩家eid> 23`（文档 42 C1 抓包 10:41:34.518 等三处）。
-// 文档 42 的 C1 抓包本身就是真服样本（见 §15），但 0xEF 与 0xD7 的因果
-// 尚未逐帧闭环；此处保守保留旧行为，不影响纯切磋场景。
+// 2026-12-19 修正：旧版在带 0xD9 的场次里对玩家自己的 0xD7 无条件回
+// `0xEF <玩家eid> 23`，误把 C1 抓包里同时出现的两帧当成因果。动作号 0x23
+// 的客户端浮字是「易筋經」（docs/战斗机制.md §4.2），是绝内减伤触发提示，
+// 不是玩家状态。用户一手实测：没门派/没学易筋经也会冒字，确认为误触发。
+// 该帧已移到受击路径，仅在「已学易筋经 + 按等级概率触发减伤」时发。
 func handleUnitStateD7(c *Conn, args []byte) {
 	if len(args) < 4 {
 		c.log.Errorf("[#%d] 0xD7 长度异常 %d，忽略", c.id, len(args))
@@ -82,14 +83,6 @@ func handleUnitStateD7(c *Conn, args []byte) {
 			c.id, skillNo, skillNo/100, skillNo%100, skillType)
 	}
 
-	c.mu.Lock()
-	c1Path := len(c.battleGridPool) > 0
-	c.mu.Unlock()
-	if c1Path && eid == c.account {
-		if err := c.send(cmdBattleFxEF, buildBattleFxEF(c.account, battleFxPlayerState)); err != nil {
-			c.log.Errorf("[#%d] 回 0xEF 玩家状态失败: %v", c.id, err)
-		}
-	}
 	if len(args) >= 27 {
 		c.log.Debugf("[#%d] 0xD7 单位状态：eid=0x%08X 计数=%d 序号=%d（真服不回包）",
 			c.id, eid,
@@ -150,8 +143,11 @@ func handleAtkReportD8(c *Conn, args []byte) {
 		// 怪物打我：伤害同样由服务端算（文档 72 §3.3）。
 		// MOB 表「不良少年」攻=2、玩家防=1 ⇒ 恒 1，与官服 32 次 −1 的实测完全一致。
 		// 2026-12-17 起先判玩家闪避（有效机敏）；闪掉只回 0xEF Miss，不扣血也不发 0xD8。
+		// 2026-12-19 起闪避未中再判易筋經绝内：已学且触发时只承伤 30%，并冒「易筋經」浮字。
 		if !c.tryPlayerDodge() {
-			c.sendCombatAck(c.mobHitDamage())
+			dmg := c.mobHitDamage()
+			dmg, _ = c.tryYiJinJingMitigation(dmg)
+			c.sendCombatAck(dmg)
 		}
 	}
 	// 攻击扣精气神（默认全 0 = 不扣；规则未实测，见 config.ini [vitals]）
@@ -585,7 +581,9 @@ func handleKillReportDF(c *Conn, args []byte) {
 	// 该判据与 0xD8 的 combatAckSide 同源，已由 9 条真帧零例外验证。
 	if side := combatAckSide(args); side == 0 {
 		if !c.tryPlayerDodge() {
-			c.sendCombatAck(c.mobHitDamage())
+			dmg := c.mobHitDamage()
+			dmg, _ = c.tryYiJinJingMitigation(dmg)
+			c.sendCombatAck(dmg)
 		}
 		return
 	} else if side < 0 {

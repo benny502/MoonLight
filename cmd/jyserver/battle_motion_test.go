@@ -180,7 +180,7 @@ func absInt(v int) int {
 
 func TestBuildBattleFxEF(t *testing.T) {
 	truth := testHex(t, "B3 11 05 00 23") // C1 10:41:34.518 S→C 0xEF
-	if got := buildBattleFxEF(playerJYID, battleFxPlayerState); !bytes.Equal(got, truth) {
+	if got := buildBattleFxEF(playerJYID, battleFxYiJinJing); !bytes.Equal(got, truth) {
 		t.Errorf("0xEF = %X，应为 %X", got, truth)
 	}
 }

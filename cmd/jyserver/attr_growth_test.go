@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/binary"
+	"os"
+	"strings"
 	"testing"
 
 	"jyserver/internal/jyevents"
@@ -269,5 +271,134 @@ func TestCharDataWritesGrowthAttrs(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("0x1E %s = %d，期望 %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+// 易筋經绝内：未学不掷不发，学了且触发才减伤 70% 并冒「易筋經」浮字。
+// 回归 2026-12-19 的 bug：旧实现挂在玩家自己的 0xD7 上无条件发 0xEF 0x23，
+// 没门派/没学易筋经的角色攻击时也会冒字。
+func TestYiJinJingRatePct(t *testing.T) {
+	for _, tc := range []struct {
+		level int
+		want  int
+	}{
+		{0, 0}, {1, 5}, {10, 7}, {50, 15}, {250, 50}, {999, 50},
+	} {
+		if got := yiJinJingRatePct(tc.level); got != tc.want {
+			t.Errorf("易筋經 %d 级触发率 = %d%%，期望 %d%%", tc.level, got, tc.want)
+		}
+	}
+}
+
+func TestTryYiJinJingMitigation(t *testing.T) {
+	oldRoll := battleYiJinJingRollFn
+	defer func() { battleYiJinJingRollFn = oldRoll }()
+
+	const account = 101750
+	newConn := func(level int) (*Conn, *captureSock) {
+		sock := &captureSock{}
+		c := &Conn{id: 1, log: &Logger{}, sock: sock, account: account, evState: jyevents.NewState()}
+		c.evState.Skills[skillIDYiJinJing] = level
+		return c, sock
+	}
+
+	// 未学易筋經：不掷随机数、不减伤、不发任何帧。
+	c0, sock0 := newConn(0)
+	battleYiJinJingRollFn = func(int) int {
+		t.Error("未学易筋經时不应掷触发率")
+		return 0
+	}
+	if got, triggered := c0.tryYiJinJingMitigation(100); triggered || got != 100 {
+		t.Fatalf("未学易筋經伤害应原样返回，实际 %d 触发=%v", got, triggered)
+	}
+	if len(sock0.frames) != 0 {
+		t.Errorf("未学易筋經不该发帧，实际 %d 帧", len(sock0.frames))
+	}
+
+	// 已学 100 级（触发率 25%），roll=24 命中：伤害 100 → 30，发 1 帧 5B 0xEF。
+	c1, sock1 := newConn(100)
+	battleYiJinJingRollFn = func(n int) int {
+		if n != 100 {
+			t.Errorf("触发率 roll 应请求 rand.Intn(100)，实际 %d", n)
+		}
+		return 24
+	}
+	got, triggered := c1.tryYiJinJingMitigation(100)
+	if !triggered || got != 30 {
+		t.Fatalf("易筋經触发应承伤 30，实际 %d 触发=%v", got, triggered)
+	}
+	ef := framesByCmd(sock1, cmdBattleFxEF)
+	if len(ef) != 1 {
+		t.Fatalf("易筋經触发应发 1 帧 0xEF，实际 %d", len(ef))
+	}
+	if len(ef[0]) != 5 {
+		t.Fatalf("0xEF 应 5 字节，实际 %d：% X", len(ef[0]), ef[0])
+	}
+	if eid := binary.LittleEndian.Uint32(ef[0][0:4]); eid != account {
+		t.Errorf("0xEF eid = %d，期望玩家账号 %d", eid, account)
+	}
+	if ef[0][4] != battleFxYiJinJing {
+		t.Errorf("0xEF 动作号 = 0x%02X，期望易筋經 0x%02X", ef[0][4], battleFxYiJinJing)
+	}
+
+	// roll 未中：伤害原样，不发帧。
+	c2, sock2 := newConn(100)
+	battleYiJinJingRollFn = func(int) int { return 25 }
+	if got, triggered := c2.tryYiJinJingMitigation(100); triggered || got != 100 {
+		t.Fatalf("未触发时伤害应原样返回，实际 %d 触发=%v", got, triggered)
+	}
+	if len(sock2.frames) != 0 {
+		t.Errorf("未触发不该发帧，实际 %d 帧", len(sock2.frames))
+	}
+}
+
+// 源码级守护：0xD7 处理函数不得再无条件回 0xEF 易筋經浮字。
+func TestUnitStateD7DoesNotSendBattleFx(t *testing.T) {
+	src, err := os.ReadFile("battle.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	start := strings.Index(s, "func handleUnitStateD7(")
+	if start < 0 {
+		t.Fatal("找不到 handleUnitStateD7")
+	}
+	rest := s[start:]
+	end := strings.Index(rest[1:], "\nfunc ")
+	if end < 0 {
+		t.Fatal("找不到 handleUnitStateD7 函数末尾")
+	}
+	body := rest[:end+1]
+	if strings.Contains(body, "buildBattleFxEF") || strings.Contains(body, "cmdBattleFxEF") {
+		t.Fatal("handleUnitStateD7 不应再发 0xEF：易筋經浮字只能在受击路径绝内触发时发")
+	}
+}
+
+// 行为回归：C1 场次（有 0xD9 站位池）里玩家自己的 0xD7 不再回任何 0xEF 浮字。
+// 这是用户实测 bug 的直接触发场景：没学易筋经、攻击时冒「易筋經」。
+func TestUnitStateD7C1PathSendsNoFx(t *testing.T) {
+	const account = 101750
+	sock := &captureSock{}
+	c := &Conn{
+		id:             1,
+		log:            &Logger{},
+		sock:           sock,
+		account:        account,
+		evState:        jyevents.NewState(),
+		battleGridPool: [][2]byte{{10, 10}, {12, 12}}, // C1 路径
+	}
+	// 玩家自己的 28B 0xD7：<u32 eid><u8 type><u8 style><u32 招式编号>...
+	d7 := make([]byte, 28)
+	binary.LittleEndian.PutUint32(d7[0:4], account)
+	d7[4] = 0x02
+	binary.LittleEndian.PutUint32(d7[6:10], 801201)
+
+	handleUnitStateD7(c, d7)
+
+	if ef := framesByCmd(sock, cmdBattleFxEF); len(ef) != 0 {
+		t.Fatalf("0xD7 不应回 0xEF 浮字，实际 %d 帧：% X", len(ef), ef)
+	}
+	if c.battleSkillNo != 801201 || c.battleSkillType != 0x02 {
+		t.Fatalf("0xD7 仍应记录当前招式：no=%d type=%02X", c.battleSkillNo, c.battleSkillType)
 	}
 }
