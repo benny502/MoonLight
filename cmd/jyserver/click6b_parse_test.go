@@ -10,7 +10,6 @@ func TestParseClick6B(t *testing.T) {
 		hex     string
 		mapID   uint16
 		pageID  uint16
-		depth   int16
 		pathN   int
 		options []uint16
 	}{
@@ -19,7 +18,6 @@ func TestParseClick6B(t *testing.T) {
 			hex:     "89 03 00 00 08 0B 01 00 03 00 00 00 73 00 79 86 FD FF 02 00 00 01 00 01 00 00 00",
 			mapID:   2824,
 			pageID:  1,
-			depth:   -3,
 			pathN:   2,
 			options: []uint16{1},
 		},
@@ -28,7 +26,6 @@ func TestParseClick6B(t *testing.T) {
 			hex:     "BE 02 00 00 08 0B 02 00 08 00 00 00 0E 00 3C 58 FE FF 00 02 00 00 00",
 			mapID:   2824,
 			pageID:  2,
-			depth:   -2,
 			pathN:   0,
 			options: []uint16{2},
 		},
@@ -37,7 +34,6 @@ func TestParseClick6B(t *testing.T) {
 			hex:     "F6 03 00 00 1F 05 04 00 22 00 00 00 96 00 87 86 FD FF 02 02 00 03 00 06 00 00 00",
 			mapID:   1311,
 			pageID:  4,
-			depth:   -3,
 			pathN:   2,
 			options: []uint16{6},
 		},
@@ -46,7 +42,6 @@ func TestParseClick6B(t *testing.T) {
 			hex:     "4F 02 00 00 1F 05 06 00 29 00 00 00 C2 01 3C D3 00 00 02 06 00 07 00 08 00 09 00 0A 00 00 00",
 			mapID:   1311,
 			pageID:  6,
-			depth:   0,
 			pathN:   2,
 			options: []uint16{8, 9, 10},
 		},
@@ -57,9 +52,9 @@ func TestParseClick6B(t *testing.T) {
 			t.Fatalf("%s: 十六进制有误: %v", c.name, err)
 		}
 		req := parseClick6B(raw)
-		if req.MapID != c.mapID || req.PageID != c.pageID || req.Depth != c.depth || req.PathN != c.pathN {
-			t.Errorf("%s: 解析出 map=%d 页=%d 层级=%d 走过=%d，期望 %d/%d/%d/%d",
-				c.name, req.MapID, req.PageID, req.Depth, req.PathN, c.mapID, c.pageID, c.depth, c.pathN)
+		if req.MapID != c.mapID || req.PageID != c.pageID || req.PathN != c.pathN {
+			t.Errorf("%s: 解析出 map=%d 页=%d 走过=%d，期望 %d/%d/%d",
+				c.name, req.MapID, req.PageID, req.PathN, c.mapID, c.pageID, c.pathN)
 		}
 		got := req.pageOptions()
 		if len(got) != len(c.options) {
@@ -147,6 +142,99 @@ func TestParseClick6BOfficialTailIsNotOption(t *testing.T) {
 		}
 		if got := buildPage7D(req.PageID, got); string(got) != string(want) {
 			t.Errorf("%s: 0x7D = % x，期望 % x", c.name, got, want)
+		}
+	}
+}
+
+// 9 条官服真帧逐字节回放：客户端侧 internal/jyclient/TestBuildClick6BMatchesOfficialWire
+// 已用反编译 FUN_00ac0510 的算法重算全部字段并逐字节吻合；这里从**服务端**侧断言
+// 同一批帧的解析结果 —— 丢末位 u16 尾巴（0x0BEF/0x0449，连接级恒定，非选项），
+// 其余选项原样保留（含真实的 0「離開」），@18 起只当已走层数、不做门禁。
+// 若哪天有人把「trim trailing zero」或「按 total 做末级门禁」改回来，这组会立刻挂。
+func TestParseClick6BOfficialNineFrames(t *testing.T) {
+	cases := []struct {
+		name    string
+		hex     string
+		mapID   uint16
+		pageID  uint16
+		pathN   int
+		options []uint16
+	}{
+		{
+			name:  "2400/9 普知 首击",
+			hex:   "B0 02 00 00 60 09 09 00 05 00 00 00 C5 01 49 1E 00 00 01 09 00 08 00 00 00 EF 0B",
+			mapID: 2400, pageID: 9, pathN: 1,
+			options: []uint16{9, 8, 0},
+		},
+		{
+			name:  "2400/9 普知 二击（counter/localE/total 均变，选项不变）",
+			hex:   "1C 02 00 00 60 09 09 00 13 00 00 00 23 01 49 1E 00 00 01 09 00 08 00 00 00 EF 0B",
+			mapID: 2400, pageID: 9, pathN: 1,
+			options: []uint16{9, 8, 0},
+		},
+		{
+			name:  "2400/9 普知 三击",
+			hex:   "0B 02 00 00 60 09 09 00 1A 00 00 00 0B 01 49 1E 00 00 01 09 00 08 00 00 00 EF 0B",
+			mapID: 2400, pageID: 9, pathN: 1,
+			options: []uint16{9, 8, 0},
+		},
+		{
+			name:  "5100/1 分支点（尾巴 0449）",
+			hex:   "BD 05 00 00 EC 13 01 00 10 00 00 00 8E 00 CF E6 FE FF 04 00 00 01 00 02 00 18 00 01 00 49 04",
+			mapID: 5100, pageID: 1, pathN: 4,
+			options: []uint16{0, 1, 2, 0x18, 1},
+		},
+		{
+			name:  "5100/2（已走 0）",
+			hex:   "0A 03 00 00 EC 13 02 00 13 00 00 00 96 01 94 79 00 00 00 02 00 03 00 49 04",
+			mapID: 5100, pageID: 2, pathN: 0,
+			options: []uint16{2, 3},
+		},
+		{
+			name:  "5101/54 拜师探针（尾巴 0449）",
+			hex:   "BF 0D 00 00 ED 13 36 00 16 00 00 00 8E 00 A5 ED FE FF 0B 3C 00 3D 00 3E 00 CD 00 CE 00 CF 00 D0 00 D1 00 F5 00 F6 00 FC 00 55 00 49 04",
+			mapID: 5101, pageID: 54, pathN: 11,
+			options: []uint16{0x3C, 0x3D, 0x3E, 0xCD, 0xCE, 0xCF, 0xD0, 0xD1, 0xF5, 0xF6, 0xFC, 0x55},
+		},
+		{
+			name:  "5101/55 拜师执行页",
+			hex:   "79 0B 00 00 ED 13 37 00 1B 00 00 00 8E 01 56 94 00 00 0B 3C 00 3D 00 3E 00 CD 00 CE 00 CF 00 D0 00 D1 00 F5 00 F6 00 FC 00 56 00 57 00 49 04",
+			mapID: 5101, pageID: 55, pathN: 11,
+			options: []uint16{0x3C, 0x3D, 0x3E, 0xCD, 0xCE, 0xCF, 0xD0, 0xD1, 0xF5, 0xF6, 0xFC, 0x56, 0x57},
+		},
+		{
+			name:  "5101/89 分支页",
+			hex:   "9E 06 00 00 ED 13 59 00 1D 00 00 00 38 00 90 E6 FE FF 02 4D 00 5F 00 82 00 49 04",
+			mapID: 5101, pageID: 89, pathN: 2,
+			options: []uint16{0x4D, 0x5F, 0x82},
+		},
+		{
+			name:  "5101/90 分支页",
+			hex:   "E3 03 00 00 ED 13 5A 00 1F 00 00 00 96 01 A7 00 00 00 02 4D 00 5F 00 31 00 49 04",
+			mapID: 5101, pageID: 90, pathN: 2,
+			options: []uint16{0x4D, 0x5F, 0x31},
+		},
+	}
+	for _, c := range cases {
+		raw, err := parseHex(c.hex)
+		if err != nil {
+			t.Fatalf("%s: 十六进制有误: %v", c.name, err)
+		}
+		req := parseClick6B(raw)
+		if req.MapID != c.mapID || req.PageID != c.pageID || req.PathN != c.pathN {
+			t.Errorf("%s: 解析出 map=%d 页=%d 已走=%d，期望 %d/%d/%d",
+				c.name, req.MapID, req.PageID, req.PathN, c.mapID, c.pageID, c.pathN)
+		}
+		if len(req.List) != len(c.options) {
+			t.Errorf("%s: 选项 %v（len=%d），期望 %v（len=%d）",
+				c.name, req.List, len(req.List), c.options, len(c.options))
+			continue
+		}
+		for i := range c.options {
+			if req.List[i] != c.options[i] {
+				t.Errorf("%s: 选项 %v，期望 %v", c.name, req.List, c.options)
+				break
+			}
 		}
 	}
 }

@@ -250,9 +250,12 @@ type Conn struct {
 	admitAskAt  time.Time // 上次发「缴付300两」确认对话的时间
 
 	// 战斗与掉落（C1 接入，见 battle.go / drop.go / battle_scene.go）
-	battleEids []uint32          // 旧名册上报路径：C→S 0xDA 上报的敌人 eid 列表
-	ground     map[uint16]uint16 // 地面物品：key=x<<8|y → itemID，一格一件
-	vipAuto    bool              // 自动拾取是否开启（C→S 0xC7 切换）
+	battleEids    []uint32          // 旧名册上报路径：C→S 0xDA 上报的敌人 eid 列表
+	ground        map[uint16]uint16 // 地面物品：key=x<<8|y → itemID，一格一件
+	vipEnabled    bool              // 本角色 VIP 开关（Web 管理端设置，随存档载入）
+	vipLevel      int               // 本角色 VIP 等级（0..255）
+	vipSecretBook bool              // 自动拾取秘本勾选（官网仅在旧丐帮洞/旧梅庄洞生效；客户端无上行协议，由 Web 端代替）
+	vipAuto       bool              // 自动拾取是否开启（等级 >1 初值，C→S 0xC7 可切换）
 
 	// 主动进战斗（文档 55 §8，见 battle_scene.go）。
 	// 本场名册由服务端在 0xE3 时用 0xD5 下发并保存在这里，
@@ -296,6 +299,9 @@ type Conn struct {
 	vitTickOn bool // 定时器是否已启动（防止重复起协程）
 	vitTickN  int  // 定时器累计拍数（只用于日志降噪）
 	restKind  int  // 当前休息类型：0=无，1=客栈，2=睡袋（见 rest.go）
+
+	// 游戏时间（见 gametime.go）：0x33 周期广播是否已启动（防重复起协程）
+	gameTickOn bool
 
 	// 农夫种地（见 farm.go）：当前种下的种子 + 上次收获时间（防加速）。
 	farmSeed        uint16
@@ -369,7 +375,7 @@ var s2cSharedButHandled = map[byte]bool{
 	0xE4: true,
 	0xE6: true,
 	0xE8: true,
-	0xEF: true, // 文档 42 C1 分支：玩家自己的 0xD7 → 0xEF <eid> 23
+	0xEF: true, // 战斗表现帧：Miss 浮字 / 易筋經绝内浮字（不再由玩家 0xD7 无条件触发）
 	0xF9: true,
 }
 
@@ -815,6 +821,7 @@ func main() {
 	}
 	log.Infof("              宝盒内容 %d 种 / %d 行（按件展开 %d 件；本服自建，固定内容；随机类另行适配）",
 		c["宝盒内容"], giftRows, giftItems)
+	log.Infof("              VIP掉落 %d 行（黄金 VIP 山洞秘本/特殊物品，本服自建，概率为工程取值）", c["VIP掉落"])
 	log.Infof("              升级阈值实测表 %d 点（[learn] need_table=%v；未命中回落 (级+1)³×系数×%d%%，文档 66）",
 		needRowCount(), cfg.NeedTableOn, cfg.LearnNeedPct)
 	log.Infof("              敌方名册一律以客户端 0xDA 场景怪 eid 定稿（所有地图统一，无权威图例外）")
@@ -857,7 +864,7 @@ func main() {
 			keyOut:  serverKey,
 			log:     log,
 			ground:  map[uint16]uint16{},
-			vipAuto: cfg.AutoPickup,
+			vipAuto: cfg.AutoPickup, // 角色 VIP 等级在 0x01 登录时载入并覆盖该初值
 		}
 		log.Infof("[#%d] 新连接来自 %s", id, sock.RemoteAddr())
 		onlineAdd(c) // 登记进在线表，供同图广播（见 online.go）

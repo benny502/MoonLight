@@ -54,13 +54,14 @@ func newClickConn() (*Conn, *captureSock) {
 	return c, sock
 }
 
-// mkClick6B 按 0x6B 布局造一帧：@4 地图 / @6 页 / @16 层级 / @18 已走层数 /
-// @19 起选项表 + 末位 u16 协议尾巴（parseClick6B 会丢掉尾巴）。
-func mkClick6B(mapID, pageID uint16, depth int16, pathN int, list []uint16, tail uint16) []byte {
+// mkClick6B 按 0x6B 布局造一帧：@4 地图 / @6 页 / @16..17 total 高位（客户端自算，
+// 服务端不读，填 -1 只为贴近官服真帧）/ @18 已走层数 / @19 起选项表 +
+// 末位 u16 协议尾巴（parseClick6B 会丢掉尾巴）。
+func mkClick6B(mapID, pageID uint16, totalHigh int16, pathN int, list []uint16, tail uint16) []byte {
 	args := make([]byte, 19+2*(len(list)+1))
 	args[4], args[5] = byte(mapID), byte(mapID>>8)
 	args[6], args[7] = byte(pageID), byte(pageID>>8)
-	args[16], args[17] = byte(depth), byte(depth>>8)
+	args[16], args[17] = byte(totalHigh), byte(totalHigh>>8)
 	args[18] = byte(pathN)
 	off := 19
 	for _, v := range list {
@@ -130,6 +131,44 @@ func TestShaolinProbeRepliesEmptyWithMark(t *testing.T) {
 	handleClick6B(c, mustHex(t, puzhiProbeClickHex))
 	if got := onlyFrame7D(t, sock); len(got) != 0 {
 		t.Fatalf("带标记时少林页70 仍应回空载荷，实际 % X", got)
+	}
+}
+
+// ---- 官服真帧：少林门口普知 2400/9 → 进少林 2401（2026-12-18 抓包 L1）----
+
+// official_puzhi_2400_20261218.pcap 流4 #15 C→S 0x6B（27 字节 args）：
+//
+//	B0 02 00 00 | 60 09 | 09 00 | 05 00 00 00 | C5 01 49 1E | 00 00 | 01 | 09 00 08 00 00 00 | EF 0B
+//	@19 起选项表 [9,8,0] + 末位尾巴 0x0BEF。事件表 2400/9 type=2。
+//
+// 官服 #85 S→C 0x7D 回 `09 00 08 00 00 00`（页9 + 选项 [8,0]），末尾的 0 是真实「離開」选项；
+// 随后 #89 S→C 0x08 `61 09 72 01 8E 03 07` 把角色放进少林 2401。
+// 本服旧代码 parseClick6B 多 trim 了一个 trailing zero → 回 [9,8]，客户端卡门口。
+func TestShaolinPuzhiPage9OfficialWire(t *testing.T) {
+	withEventTable(t)
+	c, sock := newClickConn()
+
+	raw := mustHex(t, "B0 02 00 00 60 09 09 00 05 00 00 00 C5 01 49 1E 00 00 01 09 00 08 00 00 00 EF 0B")
+	req := parseClick6B(raw)
+	if req.MapID != 2400 || req.PageID != 9 {
+		t.Fatalf("真帧解析错：map=%d page=%d", req.MapID, req.PageID)
+	}
+	// 尾巴 0x0BEF 必须丢，但「離開」选项 0 必须保留。
+	wantList := []uint16{9, 8, 0}
+	if len(req.List) != len(wantList) {
+		t.Fatalf("选项列表 = %v，want %v", req.List, wantList)
+	}
+	for i := range wantList {
+		if req.List[i] != wantList[i] {
+			t.Fatalf("选项列表 = %v，want %v", req.List, wantList)
+		}
+	}
+
+	handleClick6B(c, raw)
+
+	want := []byte{0x09, 0x00, 0x08, 0x00, 0x00, 0x00}
+	if got := onlyFrame7D(t, sock); !bytes.Equal(got, want) {
+		t.Fatalf("少林 2400/9 官服真帧 0x7D = % X，want % X", got, want)
 	}
 }
 

@@ -6,7 +6,7 @@ package main
 //   - 和游戏服同一个进程、同一份存档、同一套账号口令；Web 登录不另建账号体系。
 //   - 前端用 Vue 3 的 global build（本地 vendor，离线可用），不引 npm 构建链。
 //   - 端口默认 80，[web] web_port / web_enabled / web_bind 可配；游戏端口走 game_port。
-//   - 目前只做两个功能：派发物品、标记管理。后续功能照 /api/... 继续加。
+//   - 目前做三个功能：派发物品、标记管理、按角色设置 VIP 开关与等级。
 //
 // 口令：游戏登录包本来带明文口令（jyproto.ParseLogin），以前只校验 checksum，
 // 任何人都能按算法重算。现在账号第一次登录时把 SHA-256 摘要写进 account_auth，
@@ -529,6 +529,41 @@ func changeWebMark(account, markID uint32, add bool) error {
 	}})
 }
 
+// ── 角色 VIP ─────────────────────────────────────────────────────────
+
+// webVipData 是管理端读回的状态；effectiveLevel = 关闭时为 0，否则等于 level。
+func webVipData(account uint32, st vipState) map[string]any {
+	online := onlineConnOfAccount(account) != nil
+	return map[string]any{
+		"enabled": st.Enabled, "level": st.Level, "secretBook": st.SecretBook,
+		"effectiveLevel": st.effectiveLevel(), "online": online,
+		"secretBookActive": st.Enabled && vipGoldPlus(st.effectiveLevel()) && st.SecretBook,
+	}
+}
+
+// changeWebVip 先落存档，再把在线角色的会话状态同步过去。
+//
+// 在线时只发 0xA9 等级帧（官服本来就周期性广播，实测落地后可随时发），
+// **绝不重发 0x1E** —— 那帧是登录期一次性重建，中途重发会直接崩客户端。
+// 外号前缀 V<等级>Z0- 因此要到下次登录才刷新，见 docs/VIP功能.md。
+func changeWebVip(account uint32, st vipState) error {
+	st.Level = normalizeVipLevel(st.Level)
+	if err := writeVipState(account, st); err != nil {
+		return err
+	}
+	if c := onlineConnOfAccount(account); c != nil {
+		c.mu.Lock()
+		c.applyVipStateLocked(st)
+		c.mu.Unlock()
+		if err := c.sendVipLevelFrame(st.effectiveLevel()); err != nil {
+			// 存档已经落盘，发包失败只记日志：下次登录还会按存档重发。
+			c.log.Errorf("[#%d] Web 更新 VIP 后发 0xA9 失败: %v", c.id, err)
+		}
+		c.log.Infof("[#%d] Web 更新角色 VIP：开关=%v 等级=%d 秘本=%v", c.id, st.Enabled, st.Level, st.SecretBook)
+	}
+	return nil
+}
+
 // ── HTTP 接口 ────────────────────────────────────────────────────────
 
 func handleWebLogin(w http.ResponseWriter, r *http.Request) {
@@ -677,6 +712,36 @@ func handleWebMarkChange(w http.ResponseWriter, r *http.Request, account uint32)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func handleWebVip(w http.ResponseWriter, r *http.Request, account uint32) {
+	if r.Method == http.MethodPost {
+		var req vipState
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+			return
+		}
+		if req.Level < 0 || req.Level > 255 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "等级必须在 0..255 之间"})
+			return
+		}
+		if err := changeWebVip(account, req); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": webVipData(account, req)})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+		return
+	}
+	st, err := readVipState(account)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": webVipData(account, st)})
+}
+
 func newWebMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/login", handleWebLogin)
@@ -689,6 +754,7 @@ func newWebMux() *http.ServeMux {
 	mux.HandleFunc("/api/marks/owned", withWebAuth(handleWebOwnedMarks))
 	mux.HandleFunc("/api/marks/all", withWebAuth(handleWebAllMarks))
 	mux.HandleFunc("/api/marks/change", withWebAuth(handleWebMarkChange))
+	mux.HandleFunc("/api/vip", withWebAuth(handleWebVip))
 	staticFS, err := fs.Sub(webAssets, "web")
 	if err != nil {
 		if systemLog != nil {

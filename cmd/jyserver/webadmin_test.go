@@ -473,3 +473,122 @@ func TestDeleteWebItemOnlineLeavesUnequipToClient(t *testing.T) {
 		t.Fatalf("不该发 0x18（由客户端 0x16 触发），实际 %d 帧", n)
 	}
 }
+
+// VIP 由 Web 端按角色设置：GET/POST 落存档，配置不再参与。
+func TestWebVipAPI(t *testing.T) {
+	withWebTestStore(t)
+	const acc = uint32(777201)
+	if err := setup.store.SetAuthPassword(acc, passwordHash("pw")); err != nil {
+		t.Fatal(err)
+	}
+
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar}
+	srv := httptest.NewServer(newWebMux())
+	defer srv.Close()
+
+	post := func(body string) (int, map[string]any) {
+		t.Helper()
+		res, err := cli.Post(srv.URL+"/api/vip", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+	get := func() (int, map[string]any) {
+		t.Helper()
+		res, err := cli.Get(srv.URL + "/api/vip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+	dataOf := func(out map[string]any) map[string]any {
+		t.Helper()
+		return out["data"].(map[string]any)
+	}
+
+	if code, _ := get(); code != http.StatusUnauthorized {
+		t.Fatalf("未登录访问 /api/vip 应 401，实际 %d", code)
+	}
+	if code, out := post(`{"enabled":true,"level":6}`); code != http.StatusUnauthorized {
+		t.Fatalf("未登录 POST 应 401，实际 %d / %v", code, out)
+	}
+	res, err := cli.Post(srv.URL+"/api/login", "application/json", strings.NewReader(`{"account":777201,"password":"pw"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("Web 登录失败：%d", res.StatusCode)
+	}
+
+	code, out := get()
+	if code != http.StatusOK || dataOf(out)["enabled"] != false || dataOf(out)["level"] != float64(0) {
+		t.Fatalf("初始应关闭/0：%d / %v", code, out)
+	}
+	code, out = post(`{"enabled":true,"level":6}`)
+	if code != http.StatusOK || dataOf(out)["effectiveLevel"] != float64(6) {
+		t.Fatalf("保存 VIP6 失败：%d / %v", code, out)
+	}
+	code, out = get()
+	if code != http.StatusOK || dataOf(out)["enabled"] != true || dataOf(out)["level"] != float64(6) {
+		t.Fatalf("回读 VIP6 失败：%d / %v", code, out)
+	}
+	p, _, err := setup.store.Load(acc)
+	if err != nil || p.Attrs[attrVipEnabled] != 1 || p.Attrs[attrVipLevel] != 6 {
+		t.Fatalf("VIP 未落角色存档：%v err=%v", p.Attrs, err)
+	}
+
+	if code, out := post(`{"enabled":true,"level":300}`); code != http.StatusBadRequest {
+		t.Fatalf("超界等级应 400，实际 %d / %v", code, out)
+	}
+	if code, out := post(`{"enabled":false,"level":6}`); code != http.StatusOK || dataOf(out)["effectiveLevel"] != float64(0) {
+		t.Fatalf("关闭 VIP 失败：%d / %v", code, out)
+	}
+	p, _, err = setup.store.Load(acc)
+	if err != nil || p.Attrs[attrVipEnabled] != 0 {
+		t.Fatalf("关闭状态未落盘：%v err=%v", p.Attrs, err)
+	}
+}
+
+// 在线角色改 VIP：只发 0xA9，不发 0x1E（中途重发会崩客户端）。
+func TestWebVipOnlineApply(t *testing.T) {
+	withWebTestStore(t)
+	const acc = uint32(777202)
+	sock := &captureSock{}
+	c := &Conn{id: 1, account: acc, authed: true, entered: true, log: &Logger{}, sock: sock,
+		evState: jyevents.NewState(), ground: map[uint16]uint16{}}
+	onlineAdd(c)
+	t.Cleanup(func() { onlineRemove(c) })
+
+	if err := changeWebVip(acc, vipState{Enabled: true, Level: 6}); err != nil {
+		t.Fatal(err)
+	}
+	if frames := framesByCmd(sock, 0xA9); len(frames) != 1 || frames[0][10] != 6 {
+		t.Fatalf("在线角色应收到一条等级 6 的 0xA9，实际 % X", frames)
+	}
+	if n := len(framesByCmd(sock, 0x1E)); n != 0 {
+		t.Fatalf("在线改 VIP 不该发 0x1E，实际 %d 帧", n)
+	}
+	if !c.autoPickupOn() || c.effectiveVipLevel() != 6 {
+		t.Fatalf("在线会话未同步：等级 %d 自动拾取 %v", c.effectiveVipLevel(), c.autoPickupOn())
+	}
+
+	if err := changeWebVip(acc, vipState{Enabled: false, Level: 6}); err != nil {
+		t.Fatal(err)
+	}
+	frames := framesByCmd(sock, 0xA9)
+	if len(frames) != 2 || frames[1][10] != 0 {
+		t.Fatalf("关闭时应发等级 0 的 0xA9，实际 % X", frames)
+	}
+	if c.effectiveVipLevel() != 0 {
+		t.Fatalf("关闭后生效等级应为 0，实际 %d", c.effectiveVipLevel())
+	}
+}

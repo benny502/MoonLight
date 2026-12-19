@@ -77,6 +77,46 @@
           </section>
 
           <section class="card">
+            <h1>角色 VIP</h1>
+            <p class="muted">开关与等级按当前角色单独保存在存档里，不再依赖服务器配置。等级 &gt; 1 开启战斗掉落自动拾取，6..8 才会显示紫钻光影。等级 ≥ 1（黄金）解锁山洞额外掉落。</p>
+            <div class="alert" v-if="vipError">{{ vipError }}</div>
+            <div class="alert ok" v-if="vipOK">{{ vipOK }}</div>
+
+            <div class="vip-row">
+              <label class="switch-label">
+                <input type="checkbox" v-model="vip.enabled">
+                <span>开启 VIP</span>
+              </label>
+              <div class="vip-level">
+                <label>等级（0..255）</label>
+                <input v-model.number="vipLevelInput" type="number" min="0" max="255">
+              </div>
+              <button class="primary" @click="saveVip" :disabled="busy">保存</button>
+            </div>
+            <div class="vip-row">
+              <label class="switch-label">
+                <input type="checkbox" v-model="vip.secretBook">
+                <span>自动拾取秘本（黄金 VIP 起）</span>
+              </label>
+            </div>
+            <div class="hint">官网勾选框只在「丐帮洞(旧洞)」「梅庄洞(旧洞)」生效；本服客户端无上行协议，改由这里按角色设置。特殊物品掉落不需勾选，任意练功山洞都会触发。</div>
+            <div class="vip-chips">
+              <span class="muted">常用：</span>
+              <button class="small" @click="vipLevelInput = 1">1 黄金 / 山洞掉落</button>
+              <button class="small" @click="vipLevelInput = 2">2 白金 / 自动拾取</button>
+              <button class="small" @click="vipLevelInput = 6">6 紫钻一星</button>
+              <button class="small" @click="vipLevelInput = 8">8 紫钻三星</button>
+            </div>
+            <div class="hint">
+              存档状态：{{ vip.enabled ? '开启' : '关闭' }} · 等级 {{ vip.level }} · 生效等级 {{ vip.effectiveLevel }} · 秘本 {{ vip.secretBook ? '已勾选' : '未勾选' }}
+              <span v-if="vip.secretBookActive"> · 秘本拾取生效中（需在两个旧洞练功）</span>
+              <span v-if="vip.online"> · 角色在线（等级帧即时更新）</span>
+              <span v-else> · 角色离线（下次登录生效）</span>
+            </div>
+            <div class="hint">在线时只更新客户端等级帧；私服式外号前缀 V&lt;等级&gt;Z0- 要重登才会刷新（中途重发角色数据包会崩客户端）。</div>
+          </section>
+
+          <section class="card">
             <h1>玩家物品栏 <span class="badge">{{ ownedItems.length }}</span></h1>
             <p class="muted">当前账号所持的全部物品（在线读游戏内账本，离线读存档）。可输入数量删除；删除只清服务端账本，在线背包需重登或关窗重开才会刷新。</p>
             <div class="alert" v-if="ownedItemError">{{ ownedItemError }}</div>

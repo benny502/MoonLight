@@ -577,6 +577,7 @@ func (c *Conn) sendAttrChange(attrs map[string]int) error {
 	mapID, x, y := c.lastMap, c.lastX, c.lastY
 	st := c.evState
 	c.mu.Unlock()
+	title = vipTitleBytes(title, c.effectiveVipLevel()) // 0x1E 是定宽槽；每次重发都要带同一份 VIP 外号
 
 	// 外观必须一起重发：这条 0x1E 是从模板重造的，不打外观补丁的话
 	// 客户端会把角色刷回模板默认（男角色），玩家在游戏里会看到自己变性。

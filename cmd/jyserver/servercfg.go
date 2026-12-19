@@ -55,7 +55,9 @@ type serverConfig struct {
 	PickupMode    pickupMode      // 过滤模式
 	PickupItems   map[uint32]bool // 过滤物品集合
 	PickupSilent  bool            // true 时不刷「VIP自動撿寶﹗」
-	Source        string          // 实际读到的配置文件；空串表示全部走默认值
+
+	// VIP 开关与等级不放在配置文件：由 Web 管理工具按角色写入存档，见 vipstate 相关代码。
+	Source string // 实际读到的配置文件；空串表示全部走默认值
 
 	// SessionKey 是目标会话 XOR 密钥（0 = 自动识别；1..216 任意指定；D9=217 表示 key 0）。
 	//
@@ -820,7 +822,7 @@ func describeConfig() string {
 	for id := range cfg.PickupItems {
 		items = append(items, strconv.FormatUint(uint64(id), 10))
 	}
-	return fmt.Sprintf("日志 %s / 伤害公式 绝对伤害(普攻加算 P×0.44 / 特技乘算 P×0.44×W×gL×gC / 压制封顶1 / 劣势R^0.2) / 打点倍数 %d / 怪物掉落 %d%% / 自动拾取 %v（%s，%d 项过滤，静默 %v）"+
+	return fmt.Sprintf("日志 %s / 伤害公式 绝对伤害(普攻加算 P×0.44 / 特技乘算 P×0.44×W×gL×gC / 压制封顶1 / 劣势R^0.2) / 打点倍数 %d / 怪物掉落 %d%% / 自动拾取 %v（%s，%d 项过滤，静默 %v） / VIP 由各角色在 Web 管理端设置"+
 		" / 状态tick %ds（精+%d 气+%d 神+%d 内+%d，饱食-%d 饮水-%d） / 住店 %v %d两 / 吃药校验 %v"+
 		" / 初始精气神 %d/%d/%d（0=满） / 操作扣精 移%d 小游戏%d 消%d神%d（%s） 攻%d/%d/%d / 灯笼回包 %s / 登录回填 %v"+
 		" / 消点上限 %s（武功%d，每级 +%d/+%d/+%d/+%d，阈值 %d%% 实测表 %v）"+

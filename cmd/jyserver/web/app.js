@@ -23,6 +23,10 @@ createApp({
       ownedMarks: [],
       allMarks: [],
       markQuery: '',
+      vip: { enabled: false, level: 0, secretBook: false, effectiveLevel: 0, online: false, secretBookActive: false },
+      vipLevelInput: 6,
+      vipError: '',
+      vipOK: '',
       recent: [],
     };
   },
@@ -122,18 +126,56 @@ createApp({
       this.ownedItems = [];
       this.ownedMarks = [];
       this.allMarks = [];
+      this.vip = { enabled: false, level: 0, effectiveLevel: 0, online: false };
     },
     async loadData() {
-      const [items, ownedItems, owned, all] = await Promise.all([
+      const [items, ownedItems, owned, all, vip] = await Promise.all([
         this.api('/api/items'),
         this.api('/api/items/owned'),
         this.api('/api/marks/owned'),
         this.api('/api/marks/all'),
+        this.api('/api/vip'),
       ]);
       this.items = items || [];
       this.ownedItems = ownedItems || [];
       this.ownedMarks = owned || [];
       this.allMarks = all || [];
+      this.applyVip(vip);
+    },
+    applyVip(vip) {
+      this.vip = vip || { enabled: false, level: 0, secretBook: false, effectiveLevel: 0, online: false, secretBookActive: false };
+      this.vipLevelInput = this.vip.level || 0;
+    },
+    async saveVip() {
+      this.vipError = '';
+      this.vipOK = '';
+      const level = Number(this.vipLevelInput);
+      if (!Number.isInteger(level) || level < 0 || level > 255) {
+        this.vipError = '等级必须是 0..255 的整数';
+        return;
+      }
+      this.busy = true;
+      try {
+        const saved = await this.api('/api/vip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: !!this.vip.enabled, level, secretBook: !!this.vip.secretBook }),
+        });
+        this.applyVip(saved);
+        this.vipOK = this.vip.enabled
+          ? `已开启 VIP${level}（当前生效等级 ${this.vip.effectiveLevel}）`
+          : '已关闭 VIP';
+        if (this.vip.online) {
+          this.vipOK += this.vip.enabled
+            ? '；在线角色的等级帧已即时更新，外号前缀下次登录生效'
+            : '；在线角色的等级帧已清零，外号前缀下次登录生效';
+        }
+        this.push(this.vipOK);
+      } catch (e) {
+        this.vipError = e.message || '保存失败';
+      } finally {
+        this.busy = false;
+      }
     },
     async giveItem() {
       this.itemError = '';

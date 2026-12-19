@@ -94,6 +94,14 @@ aside { display: flex; flex-direction: column; gap: 20px; }
 .small:hover { border-color: var(--purple); }
 .danger.small { color: var(--red); border-color: #e5b8bf; }
 
+/* ── 角色 VIP ── */
+.vip-row { display: flex; align-items: flex-end; gap: 18px; flex-wrap: wrap; margin-top: 16px; }
+.switch-label { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 14px; color: var(--ink); }
+.switch-label input { width: 16px; height: 16px; }
+.vip-level { width: 160px; }
+.vip-level label { margin-top: 0; }
+.vip-chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+
 /* ── 标记 ── */
 .mark-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 16px; }
 .mark-box { border: 1px solid var(--line); border-radius: 3px; padding: 14px; min-height: 260px; }

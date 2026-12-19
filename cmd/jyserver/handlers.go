@@ -35,6 +35,7 @@ import (
 // 命令字常量
 const (
 	cmdCharData   = 0x1E
+	cmdGameTime   = 0x33 // S→C 游戏时间同步：8 字节 <u32 计数器><u32 计时>，官服每 75s 一条
 	cmdEntityStat = 0x02 // 实体状态流：96 字节/条（id + 地图 + x/y + 90 字节状态）
 	cmdSceneEnts  = 0x40 // 场景实体名册：id + 名字 + 称号 + 8 字节外观
 	cmdSceneMark  = 0x89 // 场景切换标记（sub=1 带 u32 地图/场景 id）
@@ -820,20 +821,25 @@ func handleClick71(c *Conn, args []byte) {
 
 // clickReq 是 C→S 0x6B（点 NPC / 选对话项）的结构化视图。
 //
-// 字段（2026-11-28 复核：私服真机 4 帧 + 本服 2 帧，逐字节对齐）：
+// 字段（2026-12-18 官服反编译 FUN_00ac0510 + 9 条官服真帧逐字节回放定案，
+// 见 docs/无头客户端.md §5、docs/事件机制.md §2）：
 //
-//	@0  u32  会话对象        每次点击都变，不是 NPC 身份
+//	@0  u32  chk        = sum(payload[4:])；客户端自算，服务端不读
 //	@4  u16  地图
-//	@6  u16  页面/事件 id    客户端"我要哪一页"，服务端必须原样回进 0x7D
-//	@8  u32  会话内点击序号  递增，不是身份键（见 clicktable.go 顶部）
-//	@16 i16  客户端字段       语义未定案；早前"层级深度/0=末级"的判断已被实测推翻
-//	                           （见 handleClick6B 注释）。服务端不读它。
-//	@18 u8   已走过的层数
-//	@19 ...  u16 选项 id 列表（末尾 0 是结束标记，中间的 0 = 離開）
+//	@6  u16  页面/事件 id  客户端"我要哪一页"，服务端必须原样回进 0x7D
+//	@8  u32  counter    连接计数器，每次点击 += rand(5)+1；客户端自算，不读
+//	@12 u8   localE     12 分支校验字节；客户端自算，不读
+//	@13 u8   total 符号 非负 1 / 负 0；客户端自算，不读
+//	@14 i32  total      菜单项数值和 + 随机分量；客户端自算，不读
+//	@18 u8   已走过的层数（pathN）
+//	@19 ...  u16 选项 id 列表（0 = 離開，是真实选项；只有末位 u16 是协议尾巴）
+//
+// 服务端只读 @4/@6/@18/@19 起四项。@0/@8/@12..17 全是客户端组包时自行算出的，
+// 服务端既不重算也不校验 —— 解明算法是为了让本端能伪造合法点击（见 internal/jyclient），
+// 不是为了让服务端拿这些字段做门禁。
 type clickReq struct {
 	MapID  uint16
 	PageID uint16
-	Depth  int16
 	PathN  int
 	List   []uint16
 }
@@ -846,9 +852,6 @@ func parseClick6B(args []byte) clickReq {
 	}
 	if len(args) >= 8 {
 		r.PageID = uint16(args[6]) | uint16(args[7])<<8
-	}
-	if len(args) >= 18 {
-		r.Depth = int16(uint16(args[16]) | uint16(args[17])<<8)
 	}
 	if len(args) >= 19 {
 		r.PathN = int(args[18])
@@ -863,10 +866,17 @@ func parseClick6B(args []byte) clickReq {
 	//   官服 0x7D 只回 [6] / [7,8]。
 	// 私服旧帧尾巴是 0（[2,3,6,0] 等），旧代码靠"trim trailing zero"碰巧 works；
 	// 官服尾巴非 0 时那个写法会把 0x049C 当成一个选项多发。
+	//
+	// 2026-12-18 修正（少林 2400/9 普知真帧 official_puzhi_2400_20261218.pcap #15）：
+	//   @19 起 [9,8,0,0x0BEF]，尾巴 0x0BEF 丢掉后列表是 [9,8,0]——
+	//   其中末尾的 0 是**真实的「離開」选项**，不是第二个尾巴。
+	//   旧的 "trim trailing zero" 循环会把它吃掉变成 [9,8]，
+	//   type=2 倒取就回成 [9,8]，0x7D = `09 00 09 00 08 00`，客户端卡在门口进不了少林。
+	//   官服 L1 #85 回的是 `09 00 08 00 00 00`（选项 [8,0]），随后 #89 落 2401。
+	//   私服 ecode `封包[长-3/长-2]`、`[长-5/长-4]` 只倒取 type 个 u16，
+	//   倒数第二的 0 本来就会被取到，故这里**禁止再 trim trailing zero**。
+	//   协议尾巴恒为末位 1 个 u16，丢一次即可；此前多丢的 0 是有效选项。
 	if len(r.List) > 0 {
-		r.List = r.List[:len(r.List)-1]
-	}
-	for len(r.List) > 0 && r.List[len(r.List)-1] == 0 {
 		r.List = r.List[:len(r.List)-1]
 	}
 	if r.PathN > len(r.List) {
@@ -1019,8 +1029,8 @@ func handleClick6B(c *Conn, args []byte) {
 	//   C→S 0x6B 页31(49) 层级0 列表=[] → S→C 0x7D len=2 payload=31 00
 	// 客户端收到零选项就**关闭对话框**。旧代码兜底成 [1,1]，客户端把这两个
 	// 假选项渲染成菜单，跳回拜师页（用户 18:24 实测截图）。选项数必须如实回显。
-	c.log.Debugf("[#%d] 0x6B 选页：map=%d 页=%d 层级=%d 已走=%d 列表=%v 奖励数=%d → 选项 %v（私服 type 倒取，文档72 §34/§36）",
-		c.id, req.MapID, req.PageID, req.Depth, req.PathN, req.List, nOpts, opts)
+	c.log.Debugf("[#%d] 0x6B 选页：map=%d 页=%d 已走=%d 列表=%v 奖励数=%d → 选项 %v（私服 type 倒取，文档72 §34/§36）",
+		c.id, req.MapID, req.PageID, req.PathN, req.List, nOpts, opts)
 
 	// 官服在 0x6B 之后、0x7D 之前先发一条 0x82 状态=9。
 	c.sendAck82(0x09)
@@ -1462,6 +1472,8 @@ func handleLogin(c *Conn, args []byte) {
 	c.authed = true
 	c.account = acc
 	c.mu.Unlock()
+	// VIP 状态挂在角色存档上，必须在 0x01 应答之前载入（外号前缀要用等级）。
+	c.loadVipState()
 
 	// 存档里有角色 → 老号应答（真名/外号/七维）；没有 → 新号应答。
 	// 客户端只看这条应答决定是「直接进图」还是「进摇点建角页」（见 newchar.go）。
@@ -1474,7 +1486,8 @@ func handleLogin(c *Conn, args []byte) {
 	if hasChar {
 		c.log.Infof("[#%d] 存档里有角色：名字=%s 外号=%s 七维=%v",
 			c.id, dispStr(string(pl.Name)), dispStr(string(pl.Title)), baseAttrsOf(pl.Attrs))
-		if err := c.send(jyproto.CmdLogin, buildLoginReplyExisting(pl.Name, pl.Title, baseAttrsOf(pl.Attrs))); err != nil {
+		title := vipTitleBytes(pl.Title, c.effectiveVipLevel()) // 私服 VIP/转身编码只改下发包，不动存档
+		if err := c.send(jyproto.CmdLogin, buildLoginReplyExisting(pl.Name, title, baseAttrsOf(pl.Attrs))); err != nil {
 			c.log.Errorf("[#%d] 回登录响应失败: %v", c.id, err)
 		}
 		c.applyPresetSessionKey()
@@ -1531,6 +1544,8 @@ func handleReady(c *Conn, args []byte) {
 	}
 	// 定时恢复（饱食度 → 精气神），见 regen.go
 	c.startVitalsTick()
+	// 游戏时间：客户端不自走，按官服每 75s 广播 0x33 推进面板时钟（见 gametime.go）
+	c.startGameTimeTick()
 	// 已学武学整表：0xAA（进阶 50 槽）+ 0x70（基本 15 槽）。
 	// 不发这条，消点窗口右栏（等级/熟练度）登录后一直是空的，见 skillsync.go。
 	c.sendSkillList()
@@ -1573,6 +1588,235 @@ func handleReady(c *Conn, args []byte) {
 	// 存档已有标记要同步给客户端：客户端本地标记重登即空，不发就会走付款分支
 	// （paidMarkOf 只在账本侧拦扣钱，改不了客户端对话树）。见 sendLoginMarks。
 	c.sendLoginMarks()
+	// 登录免责声明：每次登录都通过 0x14 sub=03 系统讯息下发。
+	c.sendLoginDisclaimer()
+	// 角色 VIP 等级文本（私服演示，走 0x14 系统讯息）。
+	// 官方客户端的 VIP 等级在实体 +0x323（由 S→C 0xA9 0x97 0x40 写入），
+	// 本段演示文本不等于官服下发；见 docs/VIP功能.md。
+	c.sendVipLoginStatus()
+	// 0xA9 VIP 等级帧不能在此时发——客户端要等收到 S→C 0x08 落地帧
+	// 才创建本地实体（entity+0x38），提前发会因为查不到实体而被丢弃。
+	// 已改到 handleClientInit（客户端 0x31 初始化完成、落地序列之后）发送。
+}
+
+// VIP 状态由 Web 管理工具按角色设置，落在各自存档的属性域里；配置文件不再提供开关。
+//
+// 客户端等级字段是 1 字节，等级 6..8 才走官方紫钻光影分支（见 docs/VIP功能.md §1.2）。
+// 这里只保存角色自己的开关与等级，不再有全局 [vip] / [vipdebug] 合并逻辑。
+const (
+	attrVipEnabled    = "vip.enabled"
+	attrVipLevel      = "vip.level"
+	attrVipSecretBook = "vip.secret_book"
+)
+
+type vipState struct {
+	Enabled    bool `json:"enabled"`
+	Level      int  `json:"level"`
+	SecretBook bool `json:"secret_book"`
+}
+
+func normalizeVipLevel(level int) int {
+	if level < 0 {
+		return 0
+	}
+	if level > 255 {
+		return 255
+	}
+	return level
+}
+
+func (s vipState) effectiveLevel() int {
+	if !s.Enabled {
+		return 0
+	}
+	return normalizeVipLevel(s.Level)
+}
+
+// readVipState 从存档读该角色的 VIP 状态；没有设置过就是关闭、等级 0。
+func readVipState(account uint32) (vipState, error) {
+	if setup.store == nil || account == 0 {
+		return vipState{}, nil
+	}
+	p, ok, err := setup.store.Load(account)
+	if err != nil {
+		return vipState{}, err
+	}
+	if !ok || p == nil {
+		return vipState{}, nil
+	}
+	return vipState{
+		Enabled:    p.Attrs[attrVipEnabled] != 0,
+		Level:      normalizeVipLevel(p.Attrs[attrVipLevel]),
+		SecretBook: p.Attrs[attrVipSecretBook] != 0,
+	}, nil
+}
+
+// writeVipState 只动 VIP 三个属性键，不碰其它存档域（走 UpsertKVs 既有入口）。
+func writeVipState(account uint32, st vipState) error {
+	if setup.store == nil {
+		return fmt.Errorf("存档未初始化")
+	}
+	st.Level = normalizeVipLevel(st.Level)
+	on := 0
+	if st.Enabled {
+		on = 1
+	}
+	book := 0
+	if st.SecretBook {
+		book = 1
+	}
+	return setup.store.UpsertKVs(account, []jystore.KVChange{
+		{Kind: "attr", Key: attrVipEnabled, Val: on},
+		{Kind: "attr", Key: attrVipLevel, Val: st.Level},
+		{Kind: "attr", Key: attrVipSecretBook, Val: book},
+	})
+}
+
+// loadVipState 在登录 0x01 应答之前载入，0x1E 的外号前缀与之后的等级帧都读它。
+func (c *Conn) loadVipState() {
+	st, err := readVipState(c.account)
+	if err != nil {
+		c.log.Errorf("[#%d] 读取角色 VIP 状态失败: %v", c.id, err)
+	}
+	c.mu.Lock()
+	c.applyVipStateLocked(st)
+	c.mu.Unlock()
+	if st.Enabled {
+		c.log.Infof("[#%d] 角色 VIP 已开启：等级 %d", c.id, st.effectiveLevel())
+	}
+}
+
+// applyVipStateLocked 在 c.mu 内把新状态应用到会话；自动拾取回到该等级对应的初值。
+// 正在游戏的玩家由 Web 管理工具改状态时也走这里，但不会重发 0x1E（中途重发会崩客户端）。
+func (c *Conn) applyVipStateLocked(st vipState) {
+	c.vipEnabled = st.Enabled
+	c.vipLevel = normalizeVipLevel(st.Level)
+	c.vipSecretBook = st.SecretBook
+	c.vipAuto = cfg.AutoPickup || autoPickupByVIP(st.effectiveLevel())
+	if c.evState != nil {
+		on := 0
+		if st.Enabled {
+			on = 1
+		}
+		book := 0
+		if st.SecretBook {
+			book = 1
+		}
+		c.evState.Attrs[attrVipEnabled] = on
+		c.evState.Attrs[attrVipLevel] = c.vipLevel
+		c.evState.Attrs[attrVipSecretBook] = book
+	}
+}
+
+func (c *Conn) vipState() vipState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return vipState{Enabled: c.vipEnabled, Level: c.vipLevel, SecretBook: c.vipSecretBook}
+}
+
+func (c *Conn) effectiveVipLevel() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return vipState{Enabled: c.vipEnabled, Level: c.vipLevel}.effectiveLevel()
+}
+
+// vipTitleBytes 按私服格式把 VIP 等级编进外号：`V<等级>Z<转身>-<原外号>`。
+//
+// 证据：至尊服 `窗口1程序集.ecode:2818` 在人物数据回馈时把外号改成这个前缀；
+// 同一字段随后经 0x01 / 0x1E / 0x60 等包下发（`辅助.ecode` 的封包构造器）。
+// 本服尚未实现转身次数，Z 后固定写 0，不伪造未定案字段。
+//
+// 官方客户端还有一条独立路径：实体 +0x323 由 0xA9 写入，等级 6..8 走紫钻光影
+// 分支（`0x814495`）。两条路径一起发：0xA9 给面板/战斗辅助/光影，外号前缀给
+// 按称号解析的客户端版本。外号槽只有 10 字节，超出部分按 Big5 双字节边界截掉。
+func vipTitleBytes(title []byte, lv int) []byte {
+	if lv <= 0 {
+		return title
+	}
+	prefix := []byte(fmt.Sprintf("V%dZ0-", lv))
+	if len(prefix) >= jyproto.CharTitleDataLen {
+		return title
+	}
+	out := make([]byte, 0, jyproto.CharTitleDataLen)
+	out = append(out, prefix...)
+	room := jyproto.CharTitleDataLen - len(prefix)
+	if len(title) > room {
+		room -= room % 2 // Big5 是双字节，不能切半个字
+		if room > 0 {
+			out = append(out, title[:room]...)
+		}
+		return out
+	}
+	return append(out, title...)
+}
+
+// loginDisclaimerText 是登录时下发的免责声明（来源简体，发出前由
+// SanitizeForBig5 转繁体 Big5；文本里的 '*' 等非 Big5 字符不得出现）。
+const loginDisclaimerText = "本单机服务端内容仅用于个人技术学习、研究交流，完全免费，不以任何形式收费。禁止私自转卖、收费运营、公开架设、传播分发以及任何商业用途。游戏相关知识产权归原著作权人所有。若违规转卖或商用，由此产生的一切法律风险与后果，均由使用者自行承担。"
+
+// sendLoginDisclaimer 在登录收尾把免责声明作为系统讯息（0x14 sub=03）下发。
+func (c *Conn) sendLoginDisclaimer() {
+	c.sendSysMsg(loginDisclaimerText)
+}
+
+// sendVipLoginStatus 在登录收尾发 VIP 等级文本（0x14 sub=03，左边聊天栏）。
+//
+// 证据：私服源码字符串「VIP等級﹕{n}級﹗」。官方客户端的 VIP 等级字段是
+// 实体 +0x323（S→C 0xA9 0x97 0x40 写入），与这条聊天文本独立。
+// 赞助/储值点数原来的全局配置已移除，不再拼进登录文本。
+func (c *Conn) sendVipLoginStatus() {
+	level := c.effectiveVipLevel()
+	if level <= 0 {
+		return
+	}
+	c.sendSysMsg(fmt.Sprintf("VIP等級﹕%d級﹗", level))
+	c.log.Infof("[#%d] 角色 VIP 已生效：等级 %d", c.id, level)
+}
+
+// buildVipLevelPayload 构造官服 VIP 等级帧的 0xA9 载荷：
+// 97 40 + 8 字节 ASCII 帐号（右对齐、空格补齐）+ 1 字节等级。
+//
+// 依据（2026-12-18 官方客户端反汇编）：
+//   - S→C 0xA9 → FUN_00622ce8 → FUN_00654f34；case 0x97 再读 1 字节子项，
+//     子项 0x40 从缓冲区读 8 字节 ASCII、atoi 得账号，用 FUN_0075ed80 按实体
+//     +0x38（归属账号）查找，命中后写 entity+0x323 = 下一个字节（VIP 等级）。
+//   - 官方抓包真帧 0xA9 载荷 `97 40 20 20 32 36 35 36 32 35 00` 与该结构逐字节一致
+//     （8 字节 `"  265625"` + 等级 0）。
+//   - 战斗辅助门槛：CMP byte ptr [entity+0x323], 2 → 需 >= 2（白金）。
+func buildVipLevelPayload(account uint32, level byte) []byte {
+	id := fmt.Sprintf("%8d", account)
+	if len(id) > 8 {
+		id = id[len(id)-8:]
+	}
+	p := make([]byte, 0, 11)
+	p = append(p, 0x97, 0x40)
+	p = append(p, id...)
+	p = append(p, level)
+	return p
+}
+
+// sendVipLevelFrame 发一条官方同构的 0xA9 / 0x97 / 0x40 帧，把客户端本地实体的
+// VIP 等级字节（entity+0x323）设成指定等级。等级 0 用于在 Web 端关闭 VIP 时清掉
+// 在线实体的等级；登录时只在等级 >0 才发，没开 VIP 的角色保持原版行为。
+func (c *Conn) sendVipLevelFrame(level int) error {
+	level = normalizeVipLevel(level)
+	payload := buildVipLevelPayload(c.account, byte(level))
+	if err := c.send(0xA9, payload); err != nil {
+		c.log.Errorf("[#%d] 0xA9 VIP 等级帧发送失败: %v", c.id, err)
+		return err
+	}
+	c.log.Infof("[#%d] 0xA9 VIP 等级帧 account=%d level=%d payload=%s",
+		c.id, c.account, level, jyproto.Hex(payload))
+	return nil
+}
+
+// sendCurrentVipLevelFrame 在客户端落地后按角色当前等级发等级帧。
+func (c *Conn) sendCurrentVipLevelFrame() {
+	level := c.effectiveVipLevel()
+	if level <= 0 {
+		return
+	}
+	_ = c.sendVipLevelFrame(level)
 }
 
 // sendLoginFail 回「登录校验不符」（`00 00`）。
@@ -1644,16 +1888,24 @@ func handleClientInit(c *Conn, args []byte) {
 	// 才能保证之后第一次击杀的差值等于本次真实增量。
 	c.sendLoginScoreBurst()
 	c.sendLoginDoorSkill()
+
+	// 此时服务端已下发 0x89(02)/0x08 落地序列，客户端本地实体
+	// （entity+0x38 = 账号）已建立，再发 0xA9 sub=0x97 sub2=0x40 才能命中。
+	c.sendCurrentVipLevelFrame()
 }
 
 // buildCharPayload 用当前客户端的 1413 字节新布局构造 0x1E 载荷。
+//
+// 载荷偏移 1 的游戏时间计数器每次按真实墙钟重算：客户端从 0x1E 读到初值后
+// 自己按 75s/刻 推进，所以重登会拿到本该走到的值而不会停在模板里那一刻。
 //
 // 所有字段都按「距包尾」定位（见 jyproto/chardata_patch.go）：
 // 金钱在 len-778（1413 → 0x27B），名字/称号/坐标在 len-907/890/873。
 // 绝不能退回 NewCharData()+BuildCharData()：那条路用的是旧 1199 字节模板，
 // 字段整体错位 0x155，客户端会把钱显示成 0、名字显示成乱码。
 func buildCharPayload(name, title []byte, mapID, x, y uint16, money int64) ([]byte, error) {
-	p := jyproto.CharPatch{}
+	gt := currentGameTimeCounter()
+	p := jyproto.CharPatch{GameTime: &gt}
 	if len(name) > 0 {
 		p.Name = append([]byte(nil), name...)
 	}
@@ -1689,6 +1941,7 @@ func (c *Conn) sendCharData() {
 	}
 	c.mu.Unlock()
 
+	title = vipTitleBytes(title, c.effectiveVipLevel()) // 外号槽定宽 10B；存档里的 charTitle 不变
 	payload, err := buildCharPayload(name, title, mapID, x, y, money)
 	if err != nil {
 		c.log.Errorf("[#%d] 构造角色数据失败: %v", c.id, err)
@@ -1874,6 +2127,13 @@ func handleDialogDone72(c *Conn, args []byte) {}
 // 造成"关一次菜单连带点一次 NPC"的连锁。这里记下关闭时刻，
 // 让 handleClick6B 把紧随其后的那次点击吃掉。
 func handleUI24(c *Conn, args []byte) {
+	// 设置窗口「储存」发的是 26 字节 `(槽位,开关)×13`，与 2 字节对话框开关
+	// 共用命令字 0x24。原来这里直接 return，导致 VIP 光影重新打开后客户端
+	// 刷不出表现；整表逻辑见 uiflags.go。
+	if len(args) >= uiFlagsMinLen {
+		c.handleUIFlags24(args)
+		return
+	}
 	if len(args) != 2 || args[0] != 0x05 {
 		return
 	}

@@ -34,3 +34,10 @@ docs/
 # 本地工作守则 / 编辑器临时锁文件
 AGENTS.md
 .~lock.*#
+
+# 本地 AI 工作日志与编辑器数据：含工作区专属信息，不进版本库
+.workbuddy-ai/
+.workbuddy/
+
+# 存档回滚副本（bak_* 前缀，含真实账号与角色数据）
+saves/*.bak_*

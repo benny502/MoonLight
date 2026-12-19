@@ -79,6 +79,8 @@ func (c *Conn) dropForKills(eids []uint32) {
 			}
 		}
 	}
+	// 黄金 VIP 山洞额外掉落（秘本 / 特殊物品），与私服原掉落表相互独立。
+	c.dropVipBonus(len(eids))
 }
 
 // mobForEID 把战斗实体 id 解析成 mob_id。
@@ -431,6 +433,10 @@ func handleVipToggleC7(c *Conn, args []byte) {
 	c.log.Infof("[#%d] 自动拾取：暂停", c.id)
 	c.sendSysText("暫停VIP功能﹗")
 }
+
+// autoPickupByVIP 是私服的自动拾取门槛：角色.VIP等级 > 1（白金及以上）。
+// 至尊服 `DFD8.ecode:319` 掉宝后立即按这个条件调 `自动捡宝`，不依赖客户端开关。
+func autoPickupByVIP(level int) bool { return level > 1 }
 
 // autoPickupOn 报告自动拾取是否开启。
 func (c *Conn) autoPickupOn() bool {

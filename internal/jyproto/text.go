@@ -18,7 +18,11 @@ package jyproto
 //	             **没有** 触发过 sub=2，所以这条按 handler 反推的布局实现，
 //	             标签里注明了「未在抓包中验证」。
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
 
 // 0x14 的子命令（实测）。
 const (
@@ -109,4 +113,43 @@ func ParseTextA9(p []byte) (sub byte, text []byte, err error) {
 		return 0, nil, fmt.Errorf("0xA9 载荷至少 1 字节")
 	}
 	return p[0], p[1:], nil
+}
+
+var (
+	big5ReverseOnce sync.Once
+	big5Reverse     map[[2]byte]rune
+)
+
+// FromBig5 把 Big5 字节解成 UTF-8 文本（ToBig5 的逆操作）。
+//
+// 无头客户端用它显示 S→C 0x14 / 0x1A / 0xA9 文本。ASCII 原样透传；
+// 表外双字节按 '?' 输出，不 panic、不截断后续字节。
+func FromBig5(b []byte) string {
+	big5ReverseOnce.Do(func() {
+		big5Reverse = make(map[[2]byte]rune, len(big5Runes))
+		for r, pair := range big5Runes {
+			big5Reverse[pair] = r
+		}
+	})
+	var sb strings.Builder
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c < 0x80 {
+			sb.WriteByte(c)
+			i++
+			continue
+		}
+		if i+1 >= len(b) {
+			sb.WriteByte('?')
+			break
+		}
+		pair := [2]byte{c, b[i+1]}
+		if r, ok := big5Reverse[pair]; ok {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('?')
+		}
+		i += 2
+	}
+	return sb.String()
 }

@@ -39,8 +39,9 @@ const (
 	quizCSVName      = "答题.csv"
 	exchangeCSVName  = "兑换.csv"
 	anticheatCSVName = "防挂验证.csv"
-	giftBoxCSVName   = "宝盒内容.csv" // 本服自建：固定内容宝盒，替代私服 89 个 itemID 硬编码分支
-	feitianCSVName   = "飞天行空.csv" // 从客户端 cityportals.dat 导出，序号 1-based（官服 0x99 真帧定案）
+	giftBoxCSVName   = "宝盒内容.csv"  // 本服自建：固定内容宝盒，替代私服 89 个 itemID 硬编码分支
+	vipDropCSVName   = "VIP掉落.csv" // 本服自建：黄金 VIP 山洞额外掉落（秘本 + 特殊物品）
+	feitianCSVName   = "飞天行空.csv"  // 从客户端 cityportals.dat 导出，序号 1-based（官服 0x99 真帧定案）
 )
 
 func readRows(path string) ([][]string, error) {
@@ -471,6 +472,66 @@ func loadGiftBoxes(t *jydata.Tables, path string) error {
 	return tab.finish(n)
 }
 
+// parseVipDropMapRange 解析 VIP掉落.csv 的「地图范围」列：
+// `*` / 空 = 任意图；`1870-1889` = 闭区间；`1870` = 单张图。
+func parseVipDropMapRange(s string) (uint16, uint16) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "*" {
+		return 0, 0
+	}
+	if i := strings.Index(s, "-"); i > 0 {
+		lo, err1 := strconv.Atoi(strings.TrimSpace(s[:i]))
+		hi, err2 := strconv.Atoi(strings.TrimSpace(s[i+1:]))
+		if err1 == nil && err2 == nil && lo >= 0 && hi >= lo && hi <= 0xFFFF {
+			return uint16(lo), uint16(hi)
+		}
+		return 0, 0
+	}
+	if n, err := strconv.Atoi(s); err == nil && n >= 0 && n <= 0xFFFF {
+		return uint16(n), uint16(n)
+	}
+	return 0, 0
+}
+
+// loadVipDrops 加载黄金 VIP 山洞额外掉落表。
+// 概率是每次击杀的百分比，本服工程取值；官服真值未知，见 docs/VIP功能.md。
+func loadVipDrops(t *jydata.Tables, path string) error {
+	tab, err := openTable(path)
+	if err != nil {
+		return err
+	}
+	n := 0
+	// 这张表的首列是中文类型名，isHeader 会把每一行都当表头，因此只按行号跳表头。
+	for i := 1; i < len(tab.rows); i++ {
+		r := tab.row(i)
+		if len(r.data) < 4 {
+			continue
+		}
+		kind := r.str("类型")
+		if kind != "秘本" && kind != "特殊" {
+			continue
+		}
+		itemID := r.u32("物品ID")
+		if itemID == 0 {
+			continue
+		}
+		chance := int(r.u32("概率"))
+		if chance < 0 {
+			chance = 0
+		}
+		if chance > 100 {
+			chance = 100
+		}
+		lo, hi := parseVipDropMapRange(r.str("地图范围"))
+		t.VipDrops = append(t.VipDrops, jydata.VipDrop{
+			Kind: kind, MapMin: lo, MapMax: hi,
+			ItemID: itemID, Chance: chance, Note: r.str("备注"),
+		})
+		n++
+	}
+	return tab.finish(n)
+}
+
 func loadQuizzes(t *jydata.Tables, path string) error {
 	tab, err := openTable(path)
 	if err != nil {
@@ -609,6 +670,7 @@ func loadTables(dir string) (*jydata.Tables, error) {
 		{exchangeCSVName, loadExchanges},
 		{anticheatCSVName, loadAntiCheats},
 		{giftBoxCSVName, loadGiftBoxes},
+		{vipDropCSVName, loadVipDrops},
 		{feitianCSVName, loadFeitianTargets},
 	}
 	for _, j := range jobs {

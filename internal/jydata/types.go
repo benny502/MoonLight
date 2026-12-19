@@ -174,6 +174,11 @@ type Tables struct {
 	// 和 GiftBoxes 一样按 boxID 索引；没填名字时界面退回「宝盒 <id>」。
 	GiftBoxNames map[uint32]string
 
+	// VIP 山洞掉落：本服自建表，黄金 VIP（等级 >=1）在练功山洞的额外掉落。
+	// 秘本行需同时满足角色勾选「自动拾取秘本」且地图属于旧丐帮洞/旧梅庄洞；
+	// 特殊行不需勾选，任意练功山洞生效。概率是本服工程取值，官服真值未知。
+	VipDrops []VipDrop
+
 	// 飞天行空目标表：官服 C→S 0x99 2D <u32 序号> 里的序号（1-based）
 	// → 目标地图/落点。候选清单本身在客户端 cityportals.dat 本地，
 	// 服务端只需按序号查出坐标并下发 0x08（官服真帧定案，2026-12-09）。
@@ -198,6 +203,18 @@ type GiftBoxItem struct {
 	Count  int
 }
 
+// VipDrop 是 VIP 山洞额外掉落表的一行。
+// Kind 取 "秘本" 或 "特殊"；MapMin/MapMax 为 0 时表示任意练功山洞。
+// Chance 是每次击杀的百分比（0..100），为本服可调的工程参数。
+type VipDrop struct {
+	Kind   string
+	MapMin uint16
+	MapMax uint16
+	ItemID uint32
+	Chance int
+	Note   string
+}
+
 // NewTables 建空索引。
 func NewTables() *Tables {
 	return &Tables{
@@ -213,6 +230,7 @@ func NewTables() *Tables {
 		AntiCheats:     map[uint32]*AntiCheat{},
 		GiftBoxes:      map[uint32][]GiftBoxItem{},
 		GiftBoxNames:   map[uint32]string{},
+		VipDrops:       []VipDrop{},
 		FeitianTargets: map[uint32]*FeitianTarget{},
 	}
 }
@@ -235,6 +253,7 @@ func (t *Tables) Counts() map[string]int {
 		"防挂验证":  len(t.AntiCheats),
 		"宝盒内容":  len(t.GiftBoxes),
 		"宝盒名称":  len(t.GiftBoxNames),
+		"VIP掉落": len(t.VipDrops),
 		"飞天行空":  len(t.FeitianTargets),
 	}
 }
